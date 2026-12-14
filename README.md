@@ -1,4 +1,4 @@
-# HFLink: ARQ chat and file transfer for HF emcomm
+# HFLink: HF emcomm file-sharing network
 
 HFLink is a free, open sound-card data mode with ARQ (automatic repeat request) for HF SSB. It runs on Windows, Linux and macOS, and it keys your radio through **flrig**.
 
