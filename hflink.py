@@ -1,0 +1,5632 @@
+#!/usr/bin/env python3
+"""
+HFLink - an open, VarAC-style ARQ keyboard chat + file transfer mode for HF SSB.
+
+  * Occupies 1250-1750 Hz (1500 Hz center, 500 Hz bandwidth)
+  * Eight speed levels (SL1..SL8) that adapt automatically to conditions
+      SL1  16-MFSK  31.25 baud            (most robust, works below the noise)
+      SL2   8-MFSK  62.5  baud
+      SL3   4-MFSK  125   baud
+      SL4-SL8  16-carrier OFDM, 27.8 baud, pilot-aided coherent detection,
+               QPSK / 16QAM / 64QAM with a K=7 convolutional code (soft Viterbi)
+               SL8 64QAM 3/4 carries about 1700 bps raw
+  * MFSK levels: Reed-Solomon FEC; OFDM levels: soft-decision convolutional code.
+    Every 98-byte chunk has its own CRC, and ACKs list the good chunks, so only
+    damaged chunks are sent again (selective repeat)
+  * ARQ adapts speed from measured SNR and from how many chunks got through
+  * Emcomm use (no CQ): Roll Call with parallel check-ins (7 at a time), network
+    relaying with Find (SNR-based path choice), group roster CSV import,
+    unconnected broadcasts, connected chat, file transfer, automatic station ID
+  * PTT through flrig (XML-RPC), or VOX / serial RTS / serial DTR
+  * Windows, Linux and macOS (Python 3.9+)
+
+Install:  double-click the installer for your system (or pip install -r requirements.txt)
+Run:      python hflink.py
+Protocol is fully described in this source file (public, per FCC 97.309).
+"""
+import binascii
+import calendar
+import json
+import math
+import os
+import queue
+import random
+import struct
+import sys
+import threading
+import time
+import zlib
+from collections import deque
+
+import numpy as np
+from reedsolo import RSCodec, ReedSolomonError
+
+APP = "HFLink"
+VERSION = "1.9.3-dev"
+
+# ------------------------------------------------------------------ modem constants
+FS = 8000                  # internal modem sample rate
+CENTER = 1500.0
+BW = 500.0
+
+COSTAS = [3, 1, 4, 0, 6, 5, 2]        # 7x7 Costas array (same idea as FT8 sync)
+PRE_REPS = 2
+PRE_NSYM = 7 * PRE_REPS
+PRE_SPS = 128                          # 62.5 baud
+PRE_SPACING = 62.5
+PRE_LEN = PRE_NSYM * PRE_SPS           # 1792 samples = 224 ms
+
+HDR_N = 8                              # header always sent in 8-MFSK
+HDR_BYTES = 9
+HDR_NSYM_RS = 9
+HDR_CODED = HDR_BYTES + HDR_NSYM_RS    # 18 bytes
+HDR_SYMS = HDR_CODED * 8 // 3          # 48 symbols
+HDR_LEN = HDR_SYMS * 128               # 6144 samples = 768 ms
+
+AMP_FSK = 0.70
+
+# level table: kind, order, FEC parity ratio, max payload bytes per frame
+LEVELS = {
+    1: dict(kind="mfsk", order=16, r=1.00, maxp=29, name="SL1 16-MFSK"),
+    2: dict(kind="mfsk", order=8, r=0.75, maxp=53, name="SL2 8-MFSK"),
+    3: dict(kind="mfsk", order=4, r=0.50, maxp=101, name="SL3 4-MFSK"),
+    # 16-carrier coherent OFDM with pilots + soft-decision convolutional code.
+    # maxp = payload bytes per frame (multiple of 98-byte chunks), about 8 s of air time
+    4: dict(kind="o2", bps=2, rate="1/2", maxp=392, name="SL4 QPSK 1/2"),
+    5: dict(kind="o2", bps=2, rate="3/4", maxp=588, name="SL5 QPSK 3/4"),
+    6: dict(kind="o2", bps=4, rate="1/2", maxp=784, name="SL6 16QAM 1/2"),
+    7: dict(kind="o2", bps=4, rate="3/4", maxp=1176, name="SL7 16QAM 3/4"),
+    8: dict(kind="o2", bps=6, rate="3/4", maxp=1764, name="SL8 64QAM 3/4"),
+}
+NLEVELS = max(LEVELS)
+# SNR (dB in 2500 Hz) needed for each level, with some margin, from simulation
+LEVEL_SNR = {1: -99, 2: -3.0, 3: 1.0, 4: 4.0, 5: 8.0, 6: 12.0, 7: 16.0, 8: 22.0}
+HDR_SNR_CAP = 6        # the MFSK header SNR estimate stops being accurate around 20 dB
+
+# Roll call / parallel check-ins (WSJT-X style, but no clock sync needed).
+# The net control station (NCS) sends a ROLLCALL frame carrying its roster in order.
+# The 500 Hz passband is split into 7 narrow check-in channels, 70 Hz apart.  Roster
+# position p answers in group p//7, channel p%7, so up to 7 stations check in AT THE
+# SAME TIME without overlapping.  Groups follow each other, timed from the end of the
+# ROLLCALL frame itself (no PC clock / UTC timing).  Stations not on the roster pick
+# a random free position.  Each station measures its frequency offset on the ROLLCALL
+# and pre-corrects its tones (AFC), so check-ins land on the NCS's channel grid.
+# The NCS decodes every narrow signal in the passband, then sends ROLLACK with the
+# list of stations it logged.
+CHECKIN_LEVEL = 2           # level used for ROLLCALL / ROLLACK frames
+CHECKIN_TEXT_MAX = 8        # status text in a narrow check-in
+ROSTER_MAX = 49             # 7 groups x 7 channels
+ROLLCALL_GAP = 1.0          # seconds from end of ROLLCALL to start of group 1
+
+NB_SPS = 1024               # 7.8125 baud
+NB_SPACING = FS / NB_SPS    # 7.8125 Hz tone spacing
+NB_TONES = 8                # 8-FSK, 62.5 Hz wide
+NB_CHANNELS = 7
+NB_CH_SPACING = 70.0
+NB_DATA_BYTES = 12          # callsign (10) + status (8), packed base-40
+NB_RS = 14
+NB_CODED = NB_DATA_BYTES + 2 + NB_RS            # + CRC16 = 28 bytes
+NB_DATA_SYMS = math.ceil(NB_CODED * 8 / 3)      # 75
+NB_NSYM = 7 + NB_DATA_SYMS + 7                  # Costas sync at start and end
+NB_LEN = NB_NSYM * NB_SPS                       # 11.4 s
+JS8_PERIOD = 15.0           # JS8 'Normal' transmit period: HFLink starts announcements on it too
+NB_GROUP = JS8_PERIOD                           # seconds per roll-call group (11.4 s signal + guard)
+NB_CHARS = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/.-"
+
+# Network (relay) mode.
+# FIND  = "ORIG|TARGET|qid|hops_left|relay1,relay2"   flooded by stations with Network ON
+# FOUND = "FROM|TO|ORIG|TARGET|qid|relay1,relay2"     route reply, passed back hop by hop
+# Messages for a station we can't reach directly are wrapped in a routed envelope
+# (b"R" + JSON header + b"\n" + message) and sent over normal ARQ links, one hop at
+# a time; each relay stores the message and forwards it (store-and-forward).
+HEARD_FRESH = 2 * 3600      # a station heard directly in the last 2 h counts as reachable
+NB_REPORT_N = 3             # stations listed in one SNR report / HFL? answer / Call Out
+# how long ago a station was heard, in a report (4 bits): upper edges in minutes
+AGE_EDGES_MIN = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 720]
+WEAK_DIRECT_SNR = 3.0       # a known path with a hop weaker than this is re-checked with Find
+HOP_OVERHEAD_S = 20.0       # connect + disconnect time per hop, used when comparing paths
+EDGE_STALE_S = 600.0        # if one direction of a link was measured this much earlier than the
+                            # other, the newer measurement decides (old news can't veto fresh)
+DEAD_LINK_S = 1800.0        # a hop that didn't answer is avoided for this long
+ONE_WAY_MARGIN = 3.0        # dB taken off a hop measured in one direction only
+REACH_SNR = -6.0            # a hop at least this good counts as a usable path (data works to ~-9 dB)
+TARGET_WINDOW_S = 6.0       # after a FIND, only the target answers for this long
+TARGET_REPEAT_S = 12.0      # the target repeats its answer once, after the relays' window opened
+FIND_WAIT_S = 45.0          # how long a search waits for answers
+FIND_DECIDE_S = 20.0        # after the first Find answer, wait this long for better paths
+ROUTE_FRESH = 3600
+FWD_RETRIES = 3
+# rough net speed (bps) of one ARQ hop at a given SNR, from simulation
+SPEED_TABLE = [(22, 1080), (16, 730), (12, 490), (8, 370), (4, 220), (1, 90), (-3, 47), (-9, 25)]
+
+
+def est_bps(snr):
+    for t, bps in SPEED_TABLE:
+        if snr >= t:
+            return bps
+    return 5
+
+
+def path_bps(snrs):
+    """Store-and-forward: hops are sent one after another."""
+    return 1.0 / sum(1.0 / est_bps(x) for x in snrs) if snrs else 0
+
+
+def path_time(snrs, nbytes=3000):
+    """Estimated seconds to deliver nbytes over this path (each hop in turn, plus link setup)."""
+    return sum(nbytes * 8.0 / est_bps(x) + HOP_OVERHEAD_S for x in snrs) if snrs else 1e9
+
+
+def fmt_hops(calls, snrs):
+    return calls[0] + "".join(" > %s (%+d dB)" % (c, round(s)) for c, s in zip(calls[1:], snrs))
+
+
+def parse_hops(txt):
+    out = []
+    for e in [x for x in txt.split(",") if x]:
+        c, _, v = e.partition(":")
+        try:
+            out.append((c, float(v)))
+        except ValueError:
+            out.append((c, -20.0))
+    return out
+
+# frame types
+(T_RESERVED, T_ROLLCALL, T_CONREQ, T_CONACK, T_DATA, T_ACK, T_NAK, T_DISC, T_DISCACK, T_ID, T_UNPROTO,
+ T_CHECKIN, T_ROLLACK, T_FIND, T_FOUND) = range(1, 16)
+TNAMES = {T_FIND: "FIND", T_FOUND: "FOUND", T_ROLLCALL: "ROLLCALL", T_CHECKIN: "CHECKIN", T_ROLLACK: "ROLLACK", T_CONREQ: "CONREQ", T_CONACK: "CONACK", T_DATA: "DATA",
+          T_ACK: "ACK", T_NAK: "NAK", T_DISC: "DISC", T_DISCACK: "DISCACK", T_ID: "ID",
+          T_UNPROTO: "UNPROTO"}
+# header flags (low nibble of byte 1)
+F_FOLLOW = 1   # another frame follows in this same transmission
+F_LAST = 2     # last frame of an application message
+F_MORE = 4     # sender has more queued data
+
+
+def gray(v):
+    return v ^ (v >> 1)
+
+
+def inv_gray(g):
+    v = 0
+    while g:
+        v ^= g
+        g >>= 1
+    return v
+
+
+def mfsk_params(order):
+    spacing = BW / order
+    sps = int(round(FS / spacing))
+    freqs = CENTER - BW / 2 + spacing * (np.arange(order) + 0.5)
+    return spacing, sps, freqs
+
+
+def pre_freq(t):
+    return CENTER + (t - 3) * PRE_SPACING
+
+
+_RS = {}
+
+
+def rs(nsym):
+    if nsym not in _RS:
+        _RS[nsym] = RSCodec(nsym)
+    return _RS[nsym]
+
+
+# ------------------------------------------------------------------ FEC
+def block_plan(D, r):
+    kmax = int(254 / (1 + r))
+    nb = max(1, math.ceil(D / kmax))
+    sizes = [D // nb + (1 if i < D % nb else 0) for i in range(nb)]
+    nsyms = [max(8, math.ceil(k * r)) for k in sizes]
+    return sizes, nsyms
+
+
+def interleave(blocks):
+    out = bytearray()
+    for j in range(max(len(b) for b in blocks)):
+        for b in blocks:
+            if j < len(b):
+                out.append(b[j])
+    return bytes(out)
+
+
+def deinterleave(seq, lens):
+    blocks = [[] for _ in lens]
+    i = 0
+    for j in range(max(lens)):
+        for bi, L in enumerate(lens):
+            if j < L:
+                blocks[bi].append(seq[i])
+                i += 1
+    return blocks
+
+
+def fec_encode(payload, r):
+    data = payload + struct.pack(">I", zlib.crc32(payload) & 0xFFFFFFFF)
+    sizes, nsyms = block_plan(len(data), r)
+    blocks, p = [], 0
+    for k, ns in zip(sizes, nsyms):
+        blocks.append(bytes(rs(ns).encode(data[p:p + k])))
+        p += k
+    return interleave(blocks)
+
+
+def coded_len(plen, r):
+    sizes, nsyms = block_plan(plen + 4, r)
+    return sum(sizes) + sum(nsyms)
+
+
+def rs_decode_soft(blk, conf, ns):
+    """Try plain RS decode, then retry marking the least reliable bytes as erasures."""
+    codec = rs(ns)
+    order = np.argsort(conf)
+    for ne in (0, ns // 2, (3 * ns) // 4, ns - 1):
+        try:
+            if ne == 0:
+                return bytes(codec.decode(bytearray(blk))[0])
+            er = sorted(int(e) for e in order[:ne])
+            return bytes(codec.decode(bytearray(blk), erase_pos=er)[0])
+        except (ReedSolomonError, ZeroDivisionError, IndexError, ValueError):
+            continue
+    return None
+
+
+def fec_decode(coded, conf, plen, r):
+    sizes, nsyms = block_plan(plen + 4, r)
+    lens = [k + n for k, n in zip(sizes, nsyms)]
+    bl = deinterleave(list(coded), lens)
+    cf = deinterleave(list(conf), lens)
+    data = b""
+    for b, c, ns in zip(bl, cf, nsyms):
+        d = rs_decode_soft(bytes(b), np.array(c), ns)
+        if d is None:
+            return None
+        data += d
+    payload, crc = data[:-4], data[-4:]
+    if struct.unpack(">I", crc)[0] != (zlib.crc32(payload) & 0xFFFFFFFF):
+        return None
+    return payload
+
+
+def bytes_to_bits(b):
+    return np.unpackbits(np.frombuffer(bytes(b), dtype=np.uint8))
+
+
+def bits_to_values(bits, bps):
+    pad = (-len(bits)) % bps
+    bits = np.concatenate([bits, np.zeros(pad, np.uint8)])
+    w = 1 << np.arange(bps - 1, -1, -1)
+    return (bits.reshape(-1, bps) * w).sum(1)
+
+
+def values_to_bits(vals, bps):
+    vals = np.asarray(vals, dtype=np.int64)
+    return ((vals[:, None] >> np.arange(bps - 1, -1, -1)) & 1).astype(np.uint8).ravel()
+
+
+# ------------------------------------------------------------------ modulator
+class ToneWriter:
+    """Continuous-phase FSK writer."""
+
+    def __init__(self):
+        self.ph = 0.0
+        self.parts = []
+
+    def tone(self, f, n, amp=AMP_FSK):
+        k = np.arange(n)
+        self.parts.append(amp * np.sin(self.ph + 2 * np.pi * f * k / FS))
+        self.ph = (self.ph + 2 * np.pi * f * n / FS) % (2 * np.pi)
+
+    def raw(self, x):
+        self.parts.append(x)
+
+    def get(self):
+        return np.concatenate(self.parts) if self.parts else np.zeros(0)
+
+
+def mfsk_mod(tw, data_bytes, order):
+    bps = int(math.log2(order))
+    _, sps, freqs = mfsk_params(order)
+    for v in bits_to_values(bytes_to_bits(data_bytes), bps):
+        tw.tone(freqs[inv_gray(int(v))], sps)
+
+
+# ------------------------------------------------------------------ high-speed modem (SL4-SL8)
+# Convolutional code K=7 (133,171) with puncturing, soft-decision Viterbi.
+CC_G = (0o133, 0o171)
+CC_TAPS = [np.array([(g >> (6 - i)) & 1 for i in range(7)], np.uint8) for g in CC_G]
+PUNCT = {"1/2": np.array([[1], [1]]), "2/3": np.array([[1, 1], [1, 0]]), "3/4": np.array([[1, 1, 0], [1, 0, 1]])}
+RATE_VAL = {"1/2": 0.5, "2/3": 2 / 3, "3/4": 0.75}
+
+
+def _cc_mask(n, rate):
+    P = PUNCT[rate]
+    reps = -(-n // P.shape[1])
+    return np.stack([np.tile(P[0], reps)[:n], np.tile(P[1], reps)[:n]], 1).astype(bool)
+
+
+def cc_len(nbits, rate):
+    return int(_cc_mask(nbits + 6, rate).sum())
+
+
+def cc_encode(bits, rate):
+    u = np.concatenate([np.asarray(bits, np.uint8), np.zeros(6, np.uint8)])
+    c0 = np.convolve(u, CC_TAPS[0])[:len(u)] % 2
+    c1 = np.convolve(u, CC_TAPS[1])[:len(u)] % 2
+    return np.stack([c0, c1], 1)[_cc_mask(len(u), rate)].astype(np.uint8)
+
+
+def _vit_tables():
+    pred = np.zeros((64, 2), np.int64)
+    s0 = np.zeros((64, 2))
+    s1 = np.zeros((64, 2))
+    for ns in range(64):
+        for b in range(2):
+            s = ((ns & 31) << 1) | b
+            reg = ((ns >> 5) << 6) | s
+            pred[ns, b] = s
+            s0[ns, b] = 1 - 2 * (bin(reg & CC_G[0]).count("1") & 1)
+            s1[ns, b] = 1 - 2 * (bin(reg & CC_G[1]).count("1") & 1)
+    return pred, s0, s1
+
+
+VIT_PRED, VIT_S0, VIT_S1 = _vit_tables()
+
+
+def cc_decode(llr, nbits, rate):
+    """llr > 0 means bit 0. Returns decoded bits (uint8)."""
+    n = nbits + 6
+    full = np.zeros((n, 2))
+    full[_cc_mask(n, rate)] = llr
+    pm = np.full(64, -1e9)
+    pm[0] = 0.0
+    dec = np.zeros((n, 64), np.uint8)
+    ar = np.arange(64)
+    for t in range(n):
+        cand = pm[VIT_PRED] + VIT_S0 * full[t, 0] + VIT_S1 * full[t, 1]
+        ch = (cand[:, 1] > cand[:, 0]).astype(np.uint8)
+        dec[t] = ch
+        pm = cand[ar, ch]
+        pm -= pm.max()
+    out = np.zeros(n, np.uint8)
+    s = 0
+    for t in range(n - 1, -1, -1):
+        out[t] = s >> 5
+        s = ((s & 31) << 1) | dec[t, s]
+    return out[:nbits]
+
+
+# QAM with Gray mapping per axis
+def _axis(nb):
+    M = 2 ** nb
+    lv = np.arange(-(M - 1), M, 2).astype(float)
+    vals = np.array([gray(i) for i in range(M)])       # value carried by level i
+    return lv, vals
+
+
+QAM_AXIS = {1: _axis(1), 2: _axis(2), 3: _axis(3)}
+QAM_SCALE = {bps: 1 / np.sqrt(2 * np.mean(QAM_AXIS[bps // 2][0] ** 2)) for bps in (2, 4, 6)}
+
+
+def qam_map(bits, bps):
+    nb = bps // 2
+    lv, vals = QAM_AXIS[nb]
+    inv = np.argsort(vals)                 # value -> level index
+    b = bits.reshape(-1, bps)
+    w = 1 << np.arange(nb - 1, -1, -1)
+    vi = (b[:, :nb] * w).sum(1)
+    vq = (b[:, nb:] * w).sum(1)
+    return (lv[inv[vi]] + 1j * lv[inv[vq]]) * QAM_SCALE[bps]
+
+
+def qam_llr(z, wgt, bps):
+    """Max-log LLRs (>0 = bit 0) for equalized symbols z with weights |H|^2/sigma^2."""
+    nb = bps // 2
+    lv, vals = QAM_AXIS[nb]
+    lv = lv * QAM_SCALE[bps]
+    out = []
+    for comp in (z.real, z.imag):
+        d = (comp[:, None] - lv[None, :]) ** 2
+        for j in range(nb):
+            bit = (vals >> (nb - 1 - j)) & 1
+            out.append((d[:, bit == 1].min(1) - d[:, bit == 0].min(1)) * wgt)
+    return np.stack(out, 1).ravel()
+
+
+O2_N, O2_CP = 256, 32
+O2_SYM = O2_N + O2_CP                    # 288 samples = 36 ms
+O2_BINS = np.arange(41, 57)              # 16 carriers, 1281.25 - 1750 Hz, 31.25 Hz apart
+O2_NC = len(O2_BINS)
+O2_PILOT_EVERY = 9                       # pilot symbol, then 8 data symbols
+O2_PILOT = np.exp(1j * (np.pi / 4 + np.pi / 2 * np.array([0, 2, 1, 3, 3, 0, 2, 1, 1, 3, 0, 2, 2, 1, 3, 0])))
+CHUNK = 98                               # payload chunk; each gets a CRC-16
+RMS_O2 = 0.30
+
+
+def o2_layout(nd):
+    """Total symbols and pilot positions for nd data symbols."""
+    body = nd + -(-nd // (O2_PILOT_EVERY - 1))
+    total = body + 1
+    pil = [m for m in range(body) if m % O2_PILOT_EVERY == 0] + [total - 1]
+    return total, np.array(pil)
+
+
+def o2_chunks(plen):
+    return [CHUNK] * (plen // CHUNK) + ([plen % CHUNK] if plen % CHUNK else [])
+
+
+def o2_ndata(plen, bps, rate):
+    ncoded = cc_len((plen + 2 * len(o2_chunks(plen))) * 8, rate)
+    return -(-ncoded // (O2_NC * bps)), ncoded
+
+
+def _o2_perm(n):
+    return np.random.default_rng(n).permutation(n)
+
+
+def o2_mod(payload, bps, rate):
+    raw = b""
+    p = 0
+    for c in o2_chunks(len(payload)):
+        piece = payload[p:p + c]
+        raw += piece + struct.pack(">H", binascii.crc_hqx(piece, 0xFFFF))
+        p += c
+    coded = cc_encode(bytes_to_bits(raw), rate)
+    nd, ncoded = o2_ndata(len(payload), bps, rate)
+    bits = np.zeros(nd * O2_NC * bps, np.uint8)
+    bits[_o2_perm(ncoded)] = coded            # interleave over the whole frame
+    if len(bits) > ncoded:                     # fill bits: pseudo-random, not zeros
+        bits[ncoded:] = np.random.default_rng(7).integers(0, 2, len(bits) - ncoded)
+    data = qam_map(bits, bps).reshape(nd, O2_NC)
+    total, pil = o2_layout(nd)
+    X = np.zeros((total, O2_NC), complex)
+    isp = np.zeros(total, bool)
+    isp[pil] = True
+    X[isp] = O2_PILOT
+    X[~isp] = data
+    n = np.arange(O2_SYM) - O2_CP
+    basis = np.exp(2j * np.pi * O2_BINS[:, None] * n[None, :] / O2_N)     # (16, 288)
+    x = np.real(X @ basis).ravel()
+    x *= RMS_O2 / (np.sqrt(np.mean(x ** 2)) + 1e-12)
+    return np.clip(x, -0.97, 0.97)
+
+
+def o2_samples(plen, bps, rate):
+    nd, _ = o2_ndata(plen, bps, rate)
+    return o2_layout(nd)[0] * O2_SYM
+
+
+def o2_demod(x, abs_start, plen, bps, rate, foff):
+    """Returns list of (ok, chunk_bytes) and an SNR estimate (dB, per carrier)."""
+    nd, ncoded = o2_ndata(plen, bps, rate)
+    total, pil = o2_layout(nd)
+    n = np.arange(O2_N)
+    Y = np.zeros((total, O2_NC), complex)
+    for m in range(total):
+        o = m * O2_SYM + O2_CP // 2
+        seg = x[o:o + O2_N] * np.exp(-2j * np.pi * foff * (abs_start + o + n) / FS)
+        Y[m] = np.fft.fft(seg)[O2_BINS]
+    Hp = Y[pil] / O2_PILOT
+    # common phase drift (residual frequency error) from pilot to pilot
+    if len(pil) > 1:
+        z = 0
+        for i in range(len(pil) - 1):
+            d = pil[i + 1] - pil[i]
+            c = np.sum(Hp[i + 1] * np.conj(Hp[i]))
+            z = z + abs(c) * np.exp(1j * np.angle(c) / d)
+        w = np.angle(z)
+    else:
+        w = 0.0
+    rot = np.exp(-1j * w * np.arange(total))[:, None]
+    Y = Y * rot
+    Hp = Y[pil] / O2_PILOT
+    isp = np.zeros(total, bool)
+    isp[pil] = True
+    dm = np.nonzero(~isp)[0]
+    H = np.zeros((len(dm), O2_NC), complex)
+    for k in range(O2_NC):
+        H[:, k] = np.interp(dm, pil, Hp[:, k].real) + 1j * np.interp(dm, pil, Hp[:, k].imag)
+    Z = Y[dm] / (H + 1e-12)
+    g = np.abs(H) ** 2
+    # noise from decisions
+    zf = Z.ravel()
+    lv, _ = QAM_AXIS[bps // 2]
+    lv = lv * QAM_SCALE[bps]
+    hard = lv[np.argmin(np.abs(zf.real[:, None] - lv), 1)] + 1j * lv[np.argmin(np.abs(zf.imag[:, None] - lv), 1)]
+    sig2 = max(np.mean(g.ravel() * np.abs(zf - hard) ** 2), 1e-9)
+    snr = 10 * math.log10(np.mean(g) / sig2 + 1e-12)
+    llr = qam_llr(zf, (g.ravel() / sig2), bps)
+    llr = np.clip(llr, -50, 50)
+    dl = llr[_o2_perm(ncoded)]
+    bits = cc_decode(dl, (plen + 2 * len(o2_chunks(plen))) * 8, rate)
+    raw = np.packbits(bits).tobytes()
+    out, p = [], 0
+    for c in o2_chunks(plen):
+        piece, crc = raw[p:p + c], raw[p + c:p + c + 2]
+        ok = len(crc) == 2 and struct.unpack(">H", crc)[0] == binascii.crc_hqx(piece, 0xFFFF)
+        out.append((ok, piece))
+        p += c + 2
+    return out, snr
+
+
+def header_bytes(htype, lvl, flags, sid, seq, plen, aux):
+    h = struct.pack(">BBBBHB", htype, ((lvl & 15) << 4) | (flags & 15), sid & 255, seq & 255, plen, aux & 255)
+    return h + struct.pack(">H", binascii.crc_hqx(h, 0xFFFF))
+
+
+def payload_samples(lvl, plen):
+    if plen == 0:
+        return 0
+    L = LEVELS[lvl]
+    if L["kind"] == "o2":
+        return o2_samples(plen, L["bps"], L["rate"])
+    nbits = coded_len(plen, L["r"]) * 8
+    bps = int(math.log2(L["order"]))
+    return math.ceil(nbits / bps) * mfsk_params(L["order"])[1]
+
+
+def build_frame(htype, lvl, flags, sid, seq, aux=0, payload=b""):
+    """Return 8 kHz audio for one frame: preamble + header + payload."""
+    tw = ToneWriter()
+    for s in range(PRE_NSYM):
+        tw.tone(pre_freq(COSTAS[s % 7]), PRE_SPS)
+    if htype == T_ACK:      # ACK: plen+aux fields carry a 24-bit bitmap of good chunks
+        hb = header_bytes(htype, lvl, flags, sid, seq, (aux >> 8) & 0xFFFF, aux & 255)
+        payload = b""
+    else:
+        hb = header_bytes(htype, lvl, flags, sid, seq, len(payload), aux)
+    mfsk_mod(tw, bytes(rs(HDR_NSYM_RS).encode(hb)), HDR_N)
+    if payload:
+        L = LEVELS[lvl]
+        if L["kind"] == "o2":
+            tw.raw(o2_mod(payload, L["bps"], L["rate"]))
+        else:
+            mfsk_mod(tw, fec_encode(payload, L["r"]), L["order"])
+    x = tw.get()
+    ramp = int(0.005 * FS)
+    w = np.ones(len(x))
+    w[:ramp] = np.linspace(0, 1, ramp)
+    w[-ramp:] = np.linspace(1, 0, ramp)
+    return (x * w).astype(np.float32)
+
+
+def frame_airtime(lvl, plen):
+    return (PRE_LEN + HDR_LEN + payload_samples(lvl, plen)) / FS
+
+
+# ------------------------------------------------------------------ FCC Part 97 compliance
+# RTTY/data segments (MHz) by license class, 47 CFR 97.301 / 97.305(c). 60 m is excluded
+# (channelized, special rules, no automatic control).
+DATA_SEGMENTS = {
+    "Extra": [(1.800, 2.000), (3.500, 3.600), (7.000, 7.125), (10.100, 10.150), (14.000, 14.150),
+              (18.068, 18.110), (21.000, 21.200), (24.890, 24.930), (28.000, 28.300), (50.100, 54.000),
+              (144.100, 148.000)],
+    "General": [(1.800, 2.000), (3.525, 3.600), (7.025, 7.125), (10.100, 10.150), (14.025, 14.150),
+                (18.068, 18.110), (21.025, 21.200), (24.890, 24.930), (28.000, 28.300), (50.100, 54.000),
+                (144.100, 148.000)],
+    "Technician": [(28.000, 28.300), (50.100, 54.000), (144.100, 148.000)],
+}
+DATA_SEGMENTS["Advanced"] = DATA_SEGMENTS["General"]
+# 97.221(b): segments where a station may be AUTOMATICALLY controlled (unattended) on HF;
+# 6 m and shorter are also allowed.
+ACDS_SEGMENTS = [(3.585, 3.600), (7.100, 7.105), (10.140, 10.150), (14.0950, 14.0995), (14.1005, 14.112),
+                 (18.105, 18.110), (21.090, 21.100), (24.925, 24.930), (28.120, 28.189)]
+SIG_LO_HZ, SIG_HI_HZ = CENTER - BW / 2, CENTER + BW / 2      # our signal, audio Hz above the USB dial
+
+# ------------------------------------------------------------------ Canada (ISED)
+# RBR-4 Schedule I: amateur bands and MAXIMUM BANDWIDTH (Hz). Canada has no regulated
+# data sub-bands: any mode may be used anywhere in the band within the bandwidth limit
+# (the RAC band plan is voluntary). Below 30 MHz needs Basic with Honours, Morse Code or
+# Advanced (Basic alone = above 30 MHz only).
+CA_BANDS = [(1.800, 2.000, 6000), (3.500, 4.000, 6000), (5.3515, 5.3665, 2800), (7.000, 7.300, 6000),
+            (10.100, 10.150, 1000), (14.000, 14.350, 6000), (18.068, 18.168, 6000), (21.000, 21.450, 6000),
+            (24.890, 24.990, 6000), (28.000, 29.700, 20000), (50.000, 54.000, 30000),
+            (144.000, 148.000, 30000)]
+CA_60M_CHANNELS = [5.332, 5.348, 5.373, 5.405]     # centre frequencies, 2.8 kHz bandwidth
+US_CLASSES = ["Extra", "Advanced", "General", "Technician"]
+CA_CLASSES = ["Basic with Honours", "Basic + Morse", "Basic + Advanced", "Basic only"]
+
+# Country rule sets. The choice decides which licence classes are offered, which rules are
+# checked before transmitting and which rules are cited in prompts. The modem, protocol and
+# network are identical for every country, so stations under different rules interoperate.
+COUNTRIES = {
+    "US": dict(name="United States (FCC Part 97)", short="FCC", classes=US_CLASSES, default="General",
+               emergency=["97.403", "97.405", "MARS", "INTL"]),
+    "CA": dict(name="Canada (ISED: Radiocommunication Regulations, RBR-4)", short="ISED", classes=CA_CLASSES,
+               default="Basic with Honours", emergency=["CA48", "INTL"]),
+}
+
+# What each country's rules say and what HFLink does about it (shown in Settings > Rules...).
+RULES_TEXT = {
+    "US": [
+        ("Bandwidth - 97.307(f)", "HF data up to 2.8 kHz. HFLink is 500 Hz wide."),
+        ("Data segments - 97.305", "Checked against your licence class before every transmission, using the "
+                                   "dial frequency and mode from flrig."),
+        ("Automatic control - 97.221", "HFLink doesn't guess whether you're at the station. What it does on its "
+                                       "own (relaying, answering roll calls, Call Out timer) is set by you in "
+                                       "Settings; automatic-control rules are the operator's responsibility."),
+        ("Station ID - 97.119", "Callsign in every link, roll call, check-in, Find and broadcast frame. The "
+                                "separate ID (default every 10 min and at the end) is set in Settings."),
+        ("No encryption - 97.113(a)(4)", "HFLink never encrypts. What you send is your responsibility."),
+        ("Public technique - 97.309(a)(4)", "PROTOCOL.md and the source code are included."),
+        ("Emergencies - 97.403 / 97.405", "EMERGENCY button, with a warning, your chosen provision and a log."),
+    ],
+    "CA": [
+        ("Bands and bandwidth - RBR-4 Schedule I", "No legal data sub-bands: any part of a band within its "
+                                                   "bandwidth limit (1 kHz on 30 m). HFLink is 500 Hz wide. "
+                                                   "Please follow the voluntary RAC band plan."),
+        ("Qualification below 30 MHz - RBR-4", "Basic only: no HF. Honours, Morse or Advanced: all HF bands."),
+        ("Station ID - RBR-4", "Start and end of each exchange and at least every 30 min. HFLink IDs every "
+                               "frame type; the separate ID interval is set in Settings."),
+        ("Retransmission - RBR-4 s.11", "Automatic retransmission below 29.5 MHz only of signals from "
+                                        "HF-qualified operators. Relaying is on only when you turn Network ON."),
+        ("Codes and ciphers - Regs s.47", "Only codes that are not secret. HFLink's codes are public "
+                                          "(PROTOCOL.md)."),
+        ("Emergencies - Regs s.48", "Emergency messages for a person, government or relief organization, "
+                                    "amateur stations only. EMERGENCY button, with a warning and a log."),
+    ],
+}
+
+
+def country(cfg):
+    c = cfg.get("country")
+    if c in COUNTRIES:
+        return c
+    return "CA" if str(cfg.get("license_class", "")).startswith("Canada") else "US"
+
+
+BANDS = [("160m", 1.8, 2.0), ("80m", 3.5, 4.0), ("60m", 5.25, 5.45), ("40m", 7.0, 7.3), ("30m", 10.1, 10.15),
+         ("20m", 14.0, 14.35), ("17m", 18.068, 18.168), ("15m", 21.0, 21.45), ("12m", 24.89, 24.99),
+         ("10m", 28.0, 29.7), ("6m", 50.0, 54.0), ("2m", 144.0, 148.0)]
+
+
+def fmt_age(sec):
+    sec = max(0.0, float(sec or 0))
+    if sec < 90:
+        return "now"
+    if sec < 5400:
+        return "%d min ago" % round(sec / 60)
+    return "%.0f h ago" % (sec / 3600)
+
+
+def js8_entries(ents):
+    """Heard list for a JS8 message: 'CALL SNR HHMM' (UTC) x up to 3, e.g. 'W7MID -05 1830'."""
+    out = []
+    for c, snr, age in ents:
+        t = time.gmtime(time.time() - age)
+        out.append("%s %+03d %02d%02d" % (c, int(round(snr)), t.tm_hour, t.tm_min))
+    return " ".join(out)
+
+
+def band_of(hz):
+    """Band name ('40m') for a dial frequency in Hz, or None."""
+    try:
+        mhz = float(hz) / 1e6
+    except (TypeError, ValueError):
+        return None
+    for name, lo, hi in BANDS:
+        if lo <= mhz <= hi:
+            return name
+    return None
+
+
+def is_canada(cfg):
+    return country(cfg) == "CA"
+
+
+def canadian_call(call):
+    c = str(call or "").upper()
+    return c[:2] in ("VA", "VE", "VO", "VY", "CY", "CF", "CG", "CH", "CJ", "CK", "CZ", "XJ", "XK", "XL", "XM",
+                     "XN", "XO")
+
+
+def ca_band_ok(cfg, lo, hi):
+    """(ok, reason) for a Canadian operator: inside an RBR-4 band, within its bandwidth, and
+    qualified for HF."""
+    bw_hz = (hi - lo) * 1e6
+    if hi <= 30.0 and cfg.get("license_class") in ("Basic only", "Canada: Basic only"):
+        return False, ("Basic Qualification alone does not permit transmitting below 30 MHz (RBR-4 s.3; needs "
+                       "Honours, Morse Code or Advanced). Change 'Licence' in Settings if you hold one of those.")
+    for a, b, maxbw in CA_BANDS:
+        if a <= lo and hi <= b:
+            if bw_hz > maxbw:
+                return False, "signal is wider than the %d Hz RBR-4 limit for this band" % maxbw
+            return True, ""
+    for c in CA_60M_CHANNELS:
+        if c - 0.0014 <= lo and hi <= c + 0.0014:
+            return True, ""
+    return False, ("signal would be at %.4f-%.4f MHz, outside the Canadian amateur bands (RBR-4 Schedule I). "
+                   "Move the dial." % (lo, hi))
+
+
+def rf_span(dial_hz):
+    """RF range (MHz) our signal occupies for a USB dial frequency in Hz."""
+    return (dial_hz + SIG_LO_HZ) / 1e6, (dial_hz + SIG_HI_HZ) / 1e6
+
+
+def in_segments(lo, hi, segs):
+    return any(a <= lo and hi <= b for a, b in segs)
+
+
+def tx_check(cfg, dial_hz, mode, attended=True):
+    """Decide whether we may transmit. Returns (policy, reason):
+       'ok'    - anything may be sent
+       'block' - nothing may be sent (wrong band/segment/mode for the licence)
+    HFLink never decides whether the operator is at the station: what the station does on its
+    own is set by the operator in Settings, and the operator is responsible for it."""
+    if cfg.get("audio_mode") == "lan":
+        return "ok", ""
+    if emergency_active(cfg):
+        # operator invoked an emergency provision (see EMERGENCY_BASES); band/segment and
+        # automatic-control limits are lifted. Station ID is still sent.
+        return "ok", ""
+    if dial_hz is None:
+        if cfg.get("freq_unknown") == "allow":
+            return "ok", ""
+        return "block", ("can't read the dial frequency from flrig, so HFLink can't confirm you're in a "
+                         "data segment (Settings: 'If the frequency is unknown')")
+    m = str(mode or "").upper()
+    if "LSB" in m or m.endswith("-L") or m in ("CW", "CW-R", "AM", "FM", "WFM", "RTTY", "RTTY-R"):
+        return "block", "radio is in %s mode; HFLink needs USB / DATA-U" % mode
+    lo, hi = rf_span(dial_hz)
+    if is_canada(cfg):
+        ok, why = ca_band_ok(cfg, lo, hi)
+        if not ok:
+            return "block", why
+        return "ok", ""
+    cls = cfg.get("license_class", "General")
+    if not in_segments(lo, hi, DATA_SEGMENTS.get(cls, DATA_SEGMENTS["General"])):
+        return "block", ("signal would be at %.4f-%.4f MHz, outside the RTTY/data segments for %s %s licensee "
+                         "(97.305). Move the dial." % (lo, hi, "an" if cls[0] in "AEIOU" else "a", cls))
+    return "ok", ""
+
+
+# Emergency traffic override. The operator must choose the provision it relies on.
+EMERGENCY_BASES = {
+    "97.403": ("FCC 47 CFR 97.403 - essential communication for the immediate safety of human life and "
+               "immediate protection of property, when normal communication systems are not available."),
+    "97.405": ("FCC 47 CFR 97.405 - this station is in distress (any means to attract attention, make known "
+               "its condition and location and obtain assistance), or is assisting a station in distress."),
+    "MARS": ("MARS - I hold a Military Auxiliary Radio System license and am operating on an assigned MARS "
+             "frequency under MARS (DoD) authority, not Part 97."),
+    "CA48": ("Canada: Radiocommunication Regulations s. 48 - I am passing messages about a real emergency on "
+             "behalf of a person, government or relief organization, to amateur stations only. (s. 48 permits "
+             "the traffic; it does not extend the RBR-4 bands - leaving the bands needs the distress basis.)"),
+    "INTL": ("Station in distress / safety of life, any country: ITU Radio Regulations No. 4.9 and the "
+             "equivalent provision of my country's rules (any means to attract attention and obtain help)."),
+}
+
+
+def app_home(cfg=None):
+    """HFLink's data folder (the folder holding 'received'), e.g. ~/HFLink."""
+    rx = (cfg or {}).get("rx_dir") or os.path.join(os.path.expanduser("~"), "HFLink", "received")
+    return os.path.dirname(rx)
+
+
+def emergency_log(cfg, text):
+    p = os.path.join(os.path.dirname(cfg.get("rx_dir", os.path.expanduser("~"))), "emergency_log.txt")
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("%s UTC  %s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()), cfg.get("call"), text))
+    except OSError:
+        pass
+    return p
+
+
+def emergency_active(cfg):
+    try:
+        v = float(cfg.get("emergency_until", 0) or 0)
+        return v == -1 or v > time.time()          # -1 = until the operator ends it
+    except (TypeError, ValueError):
+        return False
+
+
+# ------------------------------------------------------------------ narrow check-in modem
+def nb_channel_base(k):
+    """Frequency of tone 0 for check-in channel k (0..6)."""
+    return CENTER + (k - 3) * NB_CH_SPACING - 3.5 * NB_SPACING
+
+
+def nb_clean(text, n):
+    t = "".join(c if c in NB_CHARS else " " for c in str(text).upper())
+    return t[:n]
+
+
+def nb_pack(call, status):
+    v = 0
+    for c in nb_clean(call, 10).ljust(10) + nb_clean(status, CHECKIN_TEXT_MAX).ljust(CHECKIN_TEXT_MAX):
+        v = v * 40 + NB_CHARS.index(c)
+    d = v.to_bytes(NB_DATA_BYTES, "big")
+    d += struct.pack(">H", binascii.crc_hqx(d, 0xFFFF))
+    return bytes(rs(NB_RS).encode(d))
+
+
+NB_REPORT_BASE = 40 ** (10 + CHECKIN_TEXT_MAX)   # values above every check-in = SNR report
+
+
+def call_hash(call):
+    """16-bit callsign hash used in SNR reports (0 is reserved for 'empty')."""
+    return (zlib.crc32(str(call).upper().encode()) & 0xFFFF) or 1
+
+
+def _age_code(age_s):
+    m = max(0.0, float(age_s or 0)) / 60.0
+    for i, e in enumerate(AGE_EDGES_MIN):
+        if m < e:
+            return i
+    return len(AGE_EDGES_MIN)
+
+
+def _age_seconds(code):
+    lo = AGE_EDGES_MIN[code - 1] if code > 0 else 0
+    hi = AGE_EDGES_MIN[code] if code < len(AGE_EDGES_MIN) else 1440
+    return 60.0 * (lo + hi) / 2
+
+
+def nb_pack_report(reporter, entries):
+    """Report (HFL? answer, roll-call report, Call Out): reporter hash + up to 3 x
+    (heard-station hash 16 bits, SNR 5 bits in 2 dB steps, how long ago 4 bits).
+    Fits the same 12 data bytes as a check-in: values above 40^18, marker bit 92."""
+    v = (1 << 16) | call_hash(reporter)          # the 1 becomes the marker bit
+    for i in range(NB_REPORT_N):
+        if i < len(entries):
+            c, snr = entries[i][0], entries[i][1]
+            age = entries[i][2] if len(entries[i]) > 2 else 0
+            sc = max(0, min(31, int(round((float(snr) + 30) / 2))))
+            e = (call_hash(c) << 9) | (sc << 4) | _age_code(age)
+        else:
+            e = 0
+        v = (v << 25) | e
+    v += NB_REPORT_BASE
+    d = v.to_bytes(NB_DATA_BYTES, "big")
+    d += struct.pack(">H", binascii.crc_hqx(d, 0xFFFF))
+    return bytes(rs(NB_RS).encode(d))
+
+
+def nb_unpack(d):
+    if struct.unpack(">H", d[NB_DATA_BYTES:NB_DATA_BYTES + 2])[0] != binascii.crc_hqx(d[:NB_DATA_BYTES], 0xFFFF):
+        return None
+    v = int.from_bytes(d[:NB_DATA_BYTES], "big")
+    if v >= NB_REPORT_BASE:
+        v -= NB_REPORT_BASE
+        ents = []
+        if v >> (16 + 25 * NB_REPORT_N) == 1:        # current format (with times)
+            for i in range(NB_REPORT_N):
+                e = (v >> (25 * (NB_REPORT_N - 1 - i))) & 0x1FFFFFF
+                if e:
+                    ents.append((e >> 9, ((e >> 4) & 31) * 2 - 30, _age_seconds(e & 15)))
+            rep = (v >> (25 * NB_REPORT_N)) & 0xFFFF
+            return ("#R%04X" % rep, ents)
+        for i in range(NB_REPORT_N):                 # 1.9.x format (no times)
+            e = (v >> (22 * (NB_REPORT_N - 1 - i))) & 0x3FFFFF
+            if e:
+                ents.append((e >> 6, (e & 63) - 30, 0.0))
+        rep = v >> (22 * NB_REPORT_N)
+        if rep >> 16:
+            return None
+        return ("#R%04X" % rep, ents)
+    chars = []
+    for _ in range(10 + CHECKIN_TEXT_MAX):
+        v, r = divmod(v, 40)
+        chars.append(NB_CHARS[r])
+    if v:
+        return None
+    t = "".join(reversed(chars))
+    call = t[:10].strip()
+    return (call, t[10:].strip()) if valid_call(call) else None
+
+
+def nb_build(call, status, chan, afc=0.0, coded=None):
+    """Narrow check-in (or SNR report, if coded is given) on channel chan, shifted by afc Hz."""
+    coded = coded if coded is not None else nb_pack(call, status)
+    vals = bits_to_values(bytes_to_bits(coded), 3)
+    tones = list(COSTAS) + [inv_gray(int(v)) for v in vals] + list(COSTAS)
+    f0 = nb_channel_base(chan) + afc
+    tw = ToneWriter()
+    for t in tones:
+        tw.tone(f0 + t * NB_SPACING, NB_SPS)
+    x = tw.get()
+    ramp = int(0.01 * FS)
+    x[:ramp] *= np.linspace(0, 1, ramp)
+    x[-ramp:] *= np.linspace(1, 0, ramp)
+    return x.astype(np.float32)
+
+
+def nb_snr(x, s0, f0, d):
+    r = nb_fit(x, s0, f0, d)
+    return None if r is None else r["snr"]
+
+
+def nb_subtract(x, fit):
+    """Remove a decoded narrow signal from x (in place), symbol by symbol: least-squares fit of
+    the known tone (amplitude and phase) in each symbol window. Lets the decoder find a weak
+    station right next to a strong one."""
+    N = NB_SPS
+    n = np.arange(N)
+    for i, t in enumerate(fit["tones"]):
+        a = fit["start"] + i * N
+        if a < 0 or a + N > len(x):
+            continue
+        w = 2 * np.pi * (fit["f"] + t * NB_SPACING) * n / FS
+        c, s_ = np.cos(w), np.sin(w)
+        seg = x[a:a + N]
+        A = np.dot(seg, c) / np.dot(c, c)
+        B = np.dot(seg, s_) / np.dot(s_, s_)
+        x[a:a + N] = seg - (A * c + B * s_).astype(np.float32)
+
+
+def nb_fit(x, s0, f0, d):
+    """Accurate SNR (dB in 2500 Hz) of a decoded narrow signal. The tones that were sent are
+    rebuilt from the decoded data d; timing and frequency are refined so the symbol windows line
+    up exactly (no leakage from neighbouring symbols); noise is the median power of tone bins at
+    least two tones away from the one being sent (robust to a signal in the next channel).
+    Returns None if the signal isn't fully inside x."""
+    N = NB_SPS
+    vals = bits_to_values(bytes_to_bits(bytes(rs(NB_RS).encode(bytearray(d)))), 3)
+    tones = np.array(list(COSTAS) + [inv_gray(int(v)) for v in vals] + list(COSTAS))
+    nsym = len(tones)
+    n = np.arange(N)
+    x = np.asarray(x, np.float32)
+    seq = tones * NB_SPACING
+
+    def segs(start):
+        if start < 0 or start + nsym * N > len(x):
+            return None
+        return x[start:start + nsym * N].reshape(nsym, N)
+
+    def phas(f):
+        return np.exp(-2j * np.pi * np.outer(f + seq, n) / FS).astype(np.complex64)
+
+    def energy(sg, ph):
+        return float(np.sum(np.abs(np.einsum("ij,ij->i", sg, ph)) ** 2))
+
+    ph0 = phas(f0)
+    best = None
+    for step, span in ((16, NB_SPS // 8), (2, 16)):
+        c = s0 if best is None else best[1]
+        for dd in range(-span, span + 1, step):
+            sg = segs(c + dd)
+            if sg is not None:
+                e = energy(sg, ph0)
+                if best is None or e > best[0]:
+                    best = (e, c + dd)
+    if best is None:
+        return None
+    sg = segs(best[1])
+    em, e0, ep = energy(sg, phas(f0 - 1.0)), best[0], energy(sg, phas(f0 + 1.0))
+    den = em - 2 * e0 + ep
+    df = 0.5 * (em - ep) / den if den < 0 else 0.0
+    fb = f0 + max(-1.5, min(1.5, df))
+    # Hann-windowed tone powers: a strong signal in the next channel then only reaches our edge
+    # tones (which the median ignores), and our own tone has nothing beyond +-1 tone
+    pt = np.exp(-2j * np.pi * np.outer(fb + np.arange(NB_TONES) * NB_SPACING, n) / FS).astype(np.complex64)
+    P = np.abs((sg * np.hanning(N).astype(np.float32)) @ pt.T) ** 2    # (nsym, 8) power per tone
+    ps = P[np.arange(nsym), tones].mean()
+    far = np.abs(np.arange(NB_TONES)[None, :] - tones[:, None]) >= 2
+    pn = float(np.median(P[far])) / math.log(2) + 1e-12             # median of noise power = mean x ln2
+    # Hann: coherent gain 1/2, noise gain 3/8 -> SNR(2500 Hz) = 4.8 * Ps / (N * Pn)
+    snr = 10 * math.log10(max(ps - pn, 1e-9 * pn) / pn * 4.8 / N)
+    return dict(snr=snr, start=best[1], f=fb, tones=tones)
+
+
+def nb_decode(x, max_sigs=12, _second=False, _seen=None):
+    """Find and decode every narrow check-in in x (any frequency in the passband).
+    Returns list of dict(call, status, snr, freq). After a first pass, the signals found are
+    subtracted and the rest is decoded again, so a weak station next to a strong one is found."""
+    hop, nfft = NB_SPS // 4, 2 * NB_SPS            # 32 ms steps, 3.9 Hz bins
+    x = np.asarray(x, np.float32)
+    nfr = (len(x) - NB_SPS) // hop + 1
+    M = nfr - 4 * (NB_NSYM - 1)
+    if M < 1:
+        return []
+    binhz = FS / nfft
+    bmin = int((CENTER - BW / 2 - 25) / binhz)
+    bmax = int((CENTER + BW / 2 + 25) / binhz)
+    frames = np.lib.stride_tricks.sliding_window_view(x, NB_SPS)[::hop][:nfr]
+    S = np.fft.rfft(frames, nfft, axis=1)[:, bmin:bmax]
+    P = (S.real ** 2 + S.imag ** 2).astype(np.float64)
+    nb = P.shape[1] - 2 * (NB_TONES - 1)
+    sync = [(s, COSTAS[s]) for s in range(7)] + [(7 + NB_DATA_SYMS + s, COSTAS[s]) for s in range(7)]
+    num = np.zeros((M, nb))
+    den = np.zeros((M, nb))
+    for si, c in sync:
+        rows = P[4 * si: 4 * si + M]
+        num += rows[:, 2 * c: 2 * c + nb]
+        for k in range(NB_TONES):
+            den += rows[:, 2 * k: 2 * k + nb]
+    score = num / (den / NB_TONES + 1e-12)
+    out, seen = [], (_seen if _seen is not None else set())
+    fits = []
+    for _ in range(max_sigs):
+        t0, b0 = np.unravel_index(np.argmax(score), score.shape)
+        if score[t0, b0] < 2.2:
+            break
+        lo, hi = max(0, b0 - 9), min(nb, b0 + 10)
+        score[:, lo:hi] = 0                       # one signal per ~35 Hz
+        idx = 4 * (7 + np.arange(NB_DATA_SYMS)) + t0
+        tp = P[idx][:, b0 + 2 * np.arange(NB_TONES)]
+        pos = np.argmax(tp, 1)
+        srt = np.sort(tp, 1)
+        conf = (srt[:, -1] - srt[:, -2]) / (srt[:, -1] + 1e-12)
+        vals = [gray(int(p)) for p in pos]
+        bits = values_to_bits(vals, 3)[:NB_CODED * 8]
+        coded = np.packbits(bits).tobytes()
+        bconf = np.repeat(conf, 3)[:NB_CODED * 8].reshape(-1, 8).min(1)
+        d = rs_decode_soft(coded, bconf, NB_RS)
+        if d is None:
+            continue
+        res = nb_unpack(d)
+        if res is None or res[0] in seen:
+            continue
+        seen.add(res[0])
+        fit = nb_fit(x, int(t0) * hop, (bmin + b0) * binhz, d)
+        snr = fit["snr"] if fit else None
+        if fit:
+            fits.append(fit)
+        if snr is None:                           # signal cut off at the edge of x: rough estimate
+            sig = srt[:, -1].mean()
+            noise = srt[:, :-1].mean() + 1e-12
+            snr = 10 * math.log10(max(sig - noise, 1e-9) / noise * 3.2 / NB_SPS)
+        f = (bmin + b0) * binhz + 3.5 * NB_SPACING
+        if res[0].startswith("#R"):
+            out.append(dict(report=True, rep=int(res[0][2:], 16), entries=res[1], snr=snr, freq=f))
+        else:
+            out.append(dict(call=res[0], status=res[1], snr=snr, freq=f))
+    if not _second and fits and max(f_["snr"] for f_ in fits) > 3.0:
+        xr = x.copy()
+        for f_ in fits:
+            nb_subtract(xr, f_)
+        out += nb_decode(xr, max_sigs, _second=True, _seen=seen)
+    return out
+
+
+# ------------------------------------------------------------------ demodulator
+class Frame:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    def __repr__(self):
+        return "<%s lvl=%d sid=%d seq=%d plen=%d ok=%s snr=%.1f>" % (
+            TNAMES.get(self.type, self.type), self.lvl, self.sid, self.seq, self.plen,
+            self.payload is not None, self.snr)
+
+
+def mfsk_demod(x, order, foff):
+    """x: samples exactly nsym*sps long. Returns values, per-symbol confidence, power matrix."""
+    _, sps, freqs = mfsk_params(order)
+    nsym = len(x) // sps
+    X = x[:nsym * sps].reshape(nsym, sps)
+    n = np.arange(sps)
+    E = np.exp(-2j * np.pi * (freqs[:, None] + foff) * n[None, :] / FS)
+    P = np.abs(X @ E.T) ** 2
+    idx = np.argmax(P, 1)
+    srt = np.sort(P, 1)
+    conf = (srt[:, -1] - srt[:, -2]) / (srt[:, -1] + 1e-12)
+    vals = np.array([gray(int(i)) for i in idx])
+    return vals, conf, P
+
+
+class Receiver:
+    """Streaming receiver: finds preambles, decodes header + payload."""
+
+    THRESH = 2.4
+
+    def __init__(self):
+        self.buf = np.zeros(0, np.float32)
+        self.base = 0
+        self.search_pos = 0
+        self.state = "search"
+        self.cand = None
+        self.hdr = None
+        self.costas_seq = np.array([COSTAS[s % 7] for s in range(PRE_NSYM)])
+        self.want_payload = None      # optional filter(header) -> bool
+
+    @property
+    def end(self):
+        return self.base + len(self.buf)
+
+    @property
+    def busy(self):
+        return self.state != "search"
+
+    def reset(self):
+        self.base = self.end
+        self.buf = np.zeros(0, np.float32)
+        self.search_pos = self.base
+        self.state = "search"
+        self.cand = self.hdr = None
+
+    def seg(self, a, n):
+        i = a - self.base
+        if i < 0:
+            return None
+        s = self.buf[i:i + n]
+        return s if len(s) == n else None
+
+    def feed(self, x):
+        self.buf = np.concatenate([self.buf, np.asarray(x, np.float32)])
+        out = []
+        while True:
+            if self.state == "search":
+                c = self._search()
+                if c is None:
+                    break
+                self.cand = self._refine(*c)
+                self.state = "hdr"
+            if self.state == "hdr":
+                pos, foff = self.cand
+                hpos = pos + PRE_LEN
+                if self.end < hpos + HDR_LEN + 64:
+                    break
+                h = self._header(hpos, foff)
+                if h is None:
+                    self.search_pos = pos + 512
+                    self.state = "search"
+                    continue
+                self.hdr = h
+                self.state = "pay"
+            if self.state == "pay":
+                h = self.hdr
+                if self.end < h.ppos + h.nsamp + 64:
+                    break
+                if h.plen and self.want_payload is not None and not self.want_payload(h):
+                    h.payload, h.skipped = None, True      # not for us: skip the (costly) decode
+                else:
+                    h.payload = self._payload(h) if h.plen else b""
+                out.append(h)
+                self.search_pos = h.ppos + h.nsamp - 256
+                self.state = "search"
+                self.hdr = None
+        keep = self.search_pos - 2048
+        if self.cand is not None and self.state != "search":
+            keep = min(keep, self.cand[0] - 2048)
+        if keep > self.base:
+            cut = min(keep - self.base, len(self.buf))
+            self.buf = self.buf[cut:]
+            self.base += cut
+        return out
+
+    def _search(self):
+        start = self.search_pos - self.base
+        if start < 0:
+            start = 0
+            self.search_pos = self.base
+        x = self.buf[start:len(self.buf) - 32]
+        nfr = (len(x) - 128) // 16 + 1
+        M = nfr - 8 * (PRE_NSYM - 1)
+        if M <= 16:
+            return None
+        idx = np.arange(nfr)[:, None] * 16 + np.arange(128)
+        S = np.fft.rfft(x[idx], 512, axis=1)[:, 60:135]
+        P = S.real ** 2 + S.imag ** 2
+        rows = np.arange(M)[:, None] + 8 * np.arange(PRE_NSYM)[None, :]
+        scores = np.zeros((7, M))
+        for ki, k in enumerate(range(-3, 4)):
+            T = P[:, 36 + (np.arange(7) - 3) * 4 + k]
+            num = T[rows, self.costas_seq[None, :]].sum(1)
+            den = T[rows].sum(axis=(1, 2)) / 7 + 1e-12
+            scores[ki] = num / den
+        smax = scores.max(0)
+        above = np.nonzero(smax > self.THRESH)[0]
+        if len(above) == 0:
+            self.search_pos += (M - 16) * 16
+            return None
+        i0 = above[0]
+        if i0 + 16 > M:
+            self.search_pos += i0 * 16
+            return None
+        sub = scores[:, i0:i0 + 16]
+        ki, di = np.unravel_index(np.argmax(sub), sub.shape)
+        return self.search_pos + (i0 + di) * 16, (ki - 3) * 15.625
+
+    def _pre_metric(self, pos, foff, fine=False):
+        x = self.seg(pos, PRE_LEN)
+        if x is None:
+            return -1, 0
+        X = x.reshape(PRE_NSYM, PRE_SPS)
+        f = np.array([pre_freq(t) for t in self.costas_seq]) + foff
+        n = np.arange(PRE_SPS)
+        E = np.exp(-2j * np.pi * f[:, None] * n[None, :] / FS)
+        if not fine:
+            return np.sum(np.abs(np.sum(X * E, 1)) ** 2), 0
+        h = PRE_SPS // 2
+        A1 = np.sum(X[:, :h] * E[:, :h], 1)
+        A2 = np.sum(X[:, h:] * E[:, h:], 1)
+        z = np.sum(A2 * np.conj(A1))
+        return 0, np.angle(z) * FS / (2 * np.pi * h)
+
+    def _refine(self, pos, foff):
+        def tbest(p, f, span, step):
+            best = (-1, p)
+            for d in range(-span, span + 1, step):
+                e, _ = self._pre_metric(p + d, f)
+                if e > best[0]:
+                    best = (e, p + d)
+            return best[1]
+        pos = tbest(pos, foff, 12, 2)
+        for _ in range(2):
+            _, df = self._pre_metric(pos, foff, fine=True)
+            foff += df
+        pos = tbest(pos, foff, 3, 1)
+        return pos, foff
+
+    def _header(self, hpos, foff):
+        x = self.seg(hpos, HDR_LEN)
+        if x is None:
+            return None
+        vals, conf, P = mfsk_demod(x, HDR_N, foff)
+        bits = values_to_bits(vals, 3)[:HDR_CODED * 8]
+        coded = np.packbits(bits).tobytes()
+        bconf = np.repeat(conf, 3)[:HDR_CODED * 8].reshape(-1, 8).min(1)
+        h = rs_decode_soft(coded, bconf, HDR_NSYM_RS)
+        if h is None or len(h) != HDR_BYTES:
+            return None
+        if struct.unpack(">H", h[7:9])[0] != binascii.crc_hqx(h[:7], 0xFFFF):
+            return None
+        htype, lf, sid, seq, plen, aux = struct.unpack(">BBBBHB", h[:7])
+        lvl, flags = lf >> 4, lf & 15
+        bitmap = 0
+        if htype == T_ACK:
+            bitmap, plen, aux = (plen << 8) | aux, 0, 0
+        if htype not in TNAMES or plen > 2400 or (plen and lvl not in LEVELS):
+            return None
+        srt = np.sort(P, 1)
+        sig = np.mean(srt[:, -1])
+        noise = np.mean(srt[:, :-1]) + 1e-12
+        R = max(sig - noise, 1e-9) / noise
+        snr = 10 * math.log10(3.2 * R / 128)
+        ppos = hpos + HDR_LEN
+        return Frame(type=htype, lvl=lvl, flags=flags, sid=sid, seq=seq, plen=plen, aux=aux,
+                     snr=snr, foff=foff, ppos=ppos, bitmap=bitmap, chunks=[], o2snr=None,
+                     nsamp=payload_samples(lvl, plen) if plen else 0, payload=None)
+
+    def _payload(self, h):
+        """Decode the payload. Sets h.chunks = [(ok, bytes)]; returns the whole payload or None."""
+        L = LEVELS[h.lvl]
+        x = self.seg(h.ppos, h.nsamp)
+        if x is None:
+            return None
+        if L["kind"] == "o2":
+            h.chunks, h.o2snr = o2_demod(x, h.ppos, h.plen, L["bps"], L["rate"], h.foff)
+            return b"".join(c for _, c in h.chunks) if all(ok for ok, _ in h.chunks) else None
+        bps = int(math.log2(L["order"]))
+        nbytes = coded_len(h.plen, L["r"])
+        vals, conf, _ = mfsk_demod(x, L["order"], h.foff)
+        bits = values_to_bits(vals, bps)[:nbytes * 8]
+        if len(bits) < nbytes * 8:
+            return None
+        coded = np.packbits(bits).tobytes()
+        bconf = np.repeat(conf, bps)[:nbytes * 8].reshape(-1, 8).min(1)
+        p = fec_decode(coded, bconf, h.plen, L["r"])
+        h.chunks = [(p is not None, p or b"")]
+        return p
+
+
+# ------------------------------------------------------------------ protocol engine
+def level_for_snr(snr):
+    lvl = 1
+    for L, t in LEVEL_SNR.items():
+        if snr >= t:
+            lvl = L
+    return lvl
+
+
+def re_call(payload):
+    """First callsign in a payload like 'W1AW>N0CALL' or 'W1AW|...'."""
+    s = payload.decode("utf-8", "replace")
+    for sep in (">", "|"):
+        s = s.split(sep, 1)[0]
+    return s
+
+
+def valid_call(c):
+    c = c.strip().upper()
+    return c if 3 <= len(c) <= 10 and all(ch.isalnum() or ch == "/" for ch in c) else None
+
+
+class Engine:
+    """Protocol state machine. Time is passed in, so it runs the same live or in simulation.
+
+    Driver contract:
+      feed(samples_8k, now)  -- received audio (not while transmitting)
+      poll_tx(now)           -- returns 8 kHz audio to transmit, or None
+      tx_done(now)           -- call when that transmission has finished
+    """
+
+    MAX_RETRIES = 8
+    CONNECT_TRIES = 6
+    REPLY_DELAY = 0.3
+    FOLLOW_WAIT = 2.0
+    ID_INTERVAL = 570               # default; Settings 'Station ID every (min)' overrides it
+
+    def __init__(self, cfg, emit=None):
+        self.cfg = cfg
+        self.emit = emit or (lambda ev, **kw: None)
+        self.rx = Receiver()
+        self.rx.want_payload = self._want_payload
+        self.ctrlq = deque()          # unconnected frames waiting (CQ, beacon, unproto)
+        self.msgq = deque()           # outgoing application messages
+        self.energy = deque(maxlen=5)
+        self.noise_floor = None
+        self.tx_busy = False
+        self.last_id = -1e9
+        self.msg_counter = random.randint(0, 255)
+        self.roster = [c for c in (cfg.get("roster") or []) if valid_call(c)]
+        self.checkin_at = None        # time of our check-in slot
+        self.checkin_ncs = None
+        self.checkin_chan = 0
+        self.report_at = None         # time of our SNR report slot (roll call with sound-off)
+        self.rc_seen = set()          # stations heard checking in during the current roll call
+        self.nbm = None               # always-on narrow-channel listener (Call Outs, missed roll calls)
+        self.nb_seen = {}             # narrow decodes already handled (key -> time)
+        self.nb_txq = []              # narrow transmissions waiting for their JS8 period
+        self.hidden_rc = None         # heard roll-call replies without hearing the roll call itself
+        self.last_callout = -1e9
+        self.rc_start_at = 0.0        # roll call waits for the next JS8 period
+        self.rc_gap = ROLLCALL_GAP
+        self.checkin_afc = 0.0
+        self.nb = None                # narrow check-in window we are listening to
+        self.heard = {}               # call -> (time, snr) heard directly        } for the band
+        self.links = {}               # (from, to) -> (snr, time): "to" heard "from" at snr } in use
+        self.band = None              # current band ('40m'); readings on another band don't count
+        self._bands = {}              # band -> (heard, links, routes, dead)
+        self._station_emit = {}       # call -> last time we told the GUI about it
+        self.seen_q = {}              # FIND query id -> copies heard
+        self.timed = []               # [fire_at, frame, qid, meta] delayed FIND/FOUND frames
+        self.find_pending = {}        # target -> dict(qid, until)
+        self.js8_find = {}            # target -> qid of a search sent through JS8Call
+        self.js8 = None               # JS8Link when JS8Call is running
+        self.js8_out = []             # [(send_at, text, meta)] replies waiting for their moment
+        self.js8_queries = {}         # caller -> time we heard its HFL?
+        self.js8_hidden = None        # heard HFL answers without hearing the HFL? itself
+        self.js8_last_hfl = -1e9
+        self.routes = {}              # target -> (relays, time)        (per band)
+        self.waiting = {}             # target -> [items waiting for a route]
+        self.fwdq = []                # items to deliver: dict(next, body, tries, not_before, ...)
+        self.auto_batch = None        # items being delivered on the current auto link
+        self.now_feed = 0.0
+        self.policy = None            # callable(now) -> (policy, reason); see tx_check()
+        self.restricted = False       # unattended outside 97.221(b) segments: respond only
+        self._last_why = None
+        self.id_pending = False
+        self.failed = []              # Outbox: messages that could not be delivered (never dropped)
+        self.dead = {}                # (a, b) sorted pair -> time until which that hop is avoided
+        self._oid = 0
+        self.force_tx = False         # operator said "transmit anyway" (busy channel)
+        self.busy_since = None
+        self._prompted = set()        # prompts already shown for the current situation
+        self.rc_active = False        # we are NCS and listening to slots
+        self.rc_until = 0.0
+        self.rc_heard = {}
+        self.rc_pending = None
+        self._reset_session()
+        self.state = "idle"
+
+    # ---------------------------------------------------------- helpers
+    @property
+    def mycall(self):
+        return self.cfg.get("call", "N0CALL").upper()
+
+    def _reset_session(self):
+        self.peer = None
+        self.sid = 0
+        self.seq = random.randint(0, 255)
+        self.cur = None               # dict(id, data, ptr)
+        self.outstanding = {}         # seq -> (off, ln)
+        self.unacked = False
+        self.need_ack = None
+        self.need_nak = False
+        self.peer_rec = None          # level recommended by peer
+        self.pending_ctrl = []
+        self.reply_at = None
+        self.await_until = None
+        self.await_kind = None
+        self.retries = 0
+        self.want_disc = False
+        self.rx_msgs = {}
+        self.we_initiated = False
+        self.delivered = deque(maxlen=32)
+        self.tx_level = int(self.cfg.get("start_level", 2))
+        self.last_activity = 0.0
+        self.next_unsolicited = 0.0
+        self.link_snr = None
+
+    def max_level(self):
+        return int(self.cfg.get("max_level", NLEVELS))
+
+    def status(self):
+        return dict(state=self.state, peer=self.peer, level=self.tx_level,
+                    snr=self.link_snr, busy=self.channel_busy(), queued=len(self.msgq) + (1 if self.cur else 0) + len(self.fwdq),
+                    network=self.network_on)
+
+    def channel_busy(self):
+        if self.rx.busy:
+            return True
+        if self.js8 is not None and self.js8.ptt:      # JS8Call is transmitting on this radio
+            return True
+        if not self.energy or self.noise_floor is None:
+            return False
+        return np.mean(self.energy) > 3.0 * self.noise_floor
+
+    def _set_state(self, s):
+        self.state = s
+        self.emit("status", **self.status())
+
+    # ---------------------------------------------------------- user commands
+    def cmd_connect(self, call, now):
+        call = valid_call(call)
+        if not call or self.state != "idle":
+            return
+        self._reset_session()
+        self.peer = call
+        self.we_initiated = True
+        self.sid = random.randint(1, 255)
+        self.retries = 0
+        self._set_state("connecting")
+        self.next_unsolicited = now
+        self.emit("log", text="Calling %s ..." % call)
+
+    def cmd_disconnect(self, now):
+        if self.state in ("connected", "connecting"):
+            if self.state == "connecting":
+                self._link_down("Connect cancelled")
+                return
+            self.want_disc = True
+            self.msgq.clear()
+            self.cur = None
+            self.unacked = False
+            self.outstanding = {}
+            self.next_unsolicited = now
+
+    def cmd_abort(self, now):
+        self._link_down("Aborted")
+
+    def _next_msg_id(self):
+        self.msg_counter = (self.msg_counter + 1) & 255
+        return self.msg_counter
+
+    def cmd_send_text(self, text):
+        self._queue_msg(b"T" + text.encode("utf-8"))
+
+    def cmd_send_file(self, name, data):
+        nb = os.path.basename(name).encode("utf-8")[:200]
+        self._queue_msg(b"F" + bytes([len(nb)]) + nb + data)
+
+    def _queue_msg(self, body, item=None):
+        z = zlib.compress(body, 9)
+        msg = (b"\x01" + z) if len(z) < len(body) else (b"\x00" + body)
+        self.msgq.append((msg, item))
+        self.emit("status", **self.status())
+
+    # ---------------------------------------------------------- network / relay
+    @property
+    def network_on(self):
+        return bool(self.cfg.get("network", False))
+
+    def set_band(self, band, quiet=False):
+        """Switch Stations heard / links / routes to another band. Each band keeps its own:
+        propagation on 20 m tonight says nothing about 40 m."""
+        if not band or band == self.band:
+            return
+        if self.band is not None:
+            self._bands[self.band] = (self.heard, self.links, self.routes, self.dead)
+        self.heard, self.links, self.routes, self.dead = self._bands.get(band, ({}, {}, {}, {}))
+        old, self.band = self.band, band
+        self._station_emit = {}
+        if quiet:
+            return
+        self.emit("band", band=band, old=old)
+        if old is not None:
+            self.emit("log", text="Band %s: using Stations heard for %s (%d stations)" % (band, band, len(self.heard)))
+
+    def _hear(self, call, snr, now):
+        """Every properly decoded HFLink transmission lands here (whoever it was meant for)."""
+        call = valid_call(call or "")
+        if call and call != self.mycall:
+            self.heard[call] = (now, snr)
+            self.links[(call, self.mycall)] = (snr, now)
+            if call not in self.roster:
+                self.learn(call)
+            last = self._station_emit.get(call)
+            if last is None or now - last > 5:
+                self._station_emit[call] = now
+                self.emit("station", call=call, snr=snr, text="")
+
+    def seed_heard(self, entries, now):
+        """Load a Stations heard list (e.g. from the Virtual Net): [(call, snr, seconds ago)] and
+        optional links [(a, b, snr, seconds ago)] meaning b hears a at snr."""
+        for e in entries.get("heard", []):
+            c, snr, age = e[0], float(e[1]), float(e[2])
+            c = valid_call(c)
+            if c and c != self.mycall:
+                self.heard[c] = (now - age, snr)
+                self.links[(c, self.mycall)] = (snr, now - age)
+                self.emit("station", call=c, snr=snr, text="")
+        for e in entries.get("links", []):
+            self._link(e[0], e[1], float(e[2]), now - float(e[3]))
+
+    def _link(self, a, b, snr, now):
+        if a and b and a != b:
+            self.links[(a, b)] = (snr, now)
+
+    def _edge(self, a, b, now):
+        """SNR to use for the hop a<->b, or None if unknown, stale or recently dead.
+        Both directions matter (each side must decode the other), so normally the weaker one
+        counts - but a measurement much older than the other direction's doesn't override it."""
+        k = (a, b) if a < b else (b, a)
+        if self.dead.get(k, 0) > now:
+            return None
+        ms = [m for m in (self.links.get((a, b)), self.links.get((b, a)))
+              if m is not None and now - m[1] <= HEARD_FRESH]
+        if not ms:
+            return None
+        newest = max(t for _, t in ms)
+        ms = [m for m in ms if newest - m[1] <= EDGE_STALE_S]
+        if len(ms) == 1:                 # only one direction measured: the other may be worse
+            return ms[0][0] - ONE_WAY_MARGIN
+        return min(snr for snr, _ in ms)
+
+    def _direct_ok(self, dst, now):
+        """(ok, snr, minutes ago): dst is in Stations heard recently enough and strongly
+        enough to send to it directly, without searching the network."""
+        h = self.heard.get(dst)
+        if not h or now - h[0] > HEARD_FRESH:
+            return False, None, None
+        e = self._edge(self.mycall, dst, now)
+        return (e is not None and e >= WEAK_DIRECT_SNR), e, (now - h[0]) / 60.0
+
+    def suggest_path(self, target, now):
+        """Best path to target from the SNRs we know (our own receptions plus every
+        route we've overheard). Links are treated as two-way; the weaker known
+        direction is used. Returns (calls, snrs, est_bps) or None."""
+        edge = {}
+        for k in {(a, b) if a < b else (b, a) for (a, b) in self.links}:
+            v = self._edge(k[0], k[1], now)
+            if v is not None and v >= -9.0:          # weaker than ~-9 dB carries no data
+                edge[k] = v
+        nbr = {}
+        for (a, b), snr in edge.items():
+            nbr.setdefault(a, []).append((b, snr))
+            nbr.setdefault(b, []).append((a, snr))
+        import heapq
+        best = {self.mycall: 0.0}
+        prev = {}
+        pq = [(0.0, self.mycall)]
+        while pq:
+            cost, u = heapq.heappop(pq)
+            if u == target:
+                break
+            if cost > best.get(u, 1e9):
+                continue
+            for v, snr in nbr.get(u, []):
+                c2 = cost + path_time([snr])
+                if c2 < best.get(v, 1e9):
+                    best[v] = c2
+                    prev[v] = (u, snr)
+                    heapq.heappush(pq, (c2, v))
+        if target not in prev:
+            return None
+        calls, snrs, x = [target], [], target
+        while x != self.mycall:
+            p, snr = prev[x]
+            snrs.insert(0, snr)
+            calls.insert(0, p)
+            x = p
+        return calls, snrs, path_bps(snrs)
+
+    def cmd_suggest(self, target, now):
+        target = valid_call(target)
+        if not target:
+            return
+        p = self.suggest_path(target, now)
+        if p:
+            self.emit("suggest", target=target, text=fmt_hops(p[0], p[1]), bps=p[2], known=True)
+        else:
+            self.emit("suggest", target=target, text="", bps=0, known=False)
+
+    def reachable_direct(self, call, now):
+        h = self.heard.get(call)
+        return h is not None and now - h[0] < HEARD_FRESH
+
+    def cmd_find(self, target, now):
+        target = valid_call(target)
+        if not target or target == self.mycall:
+            return
+        hops = int(self.cfg.get("max_hops", 3))
+        qid = "%04X" % random.randint(0, 0xFFFF)
+        self.seen_q[qid] = 1
+        prev = self.find_pending.get(target)
+        tries = prev["tries"] + 1 if prev else 1
+        self.find_pending[target] = dict(qid=qid, until=now + FIND_WAIT_S, answers=[], decide=None,
+                                         tries=tries, fallback=prev.get("fallback") if prev else None)
+        if tries == 1:
+            self.cmd_suggest(target, now)
+        if self.js8_ok():
+            self.js8_send("%s HL30 %s" % (self.js8_group(), target), now)
+            self.js8_find[target] = qid
+            self.emit("log", text="Searching the network for %s through JS8Call..." % target)
+            return
+        p = "%s|%s|%s|%d|" % (self.mycall, target, qid, hops)
+        self.ctrlq.append((T_FIND, 1, p.encode()))
+        self.emit("log", text="Searching the network for %s: stations with a path to it will answer..." % target)
+
+    @staticmethod
+    def pack_message(subject, text, files):
+        """Message with attachments: b"M" + JSON header + b"\n" + attachment bytes."""
+        meta = dict(subj=subject or "", text=text or "",
+                    files=[dict(name=os.path.basename(n)[:120], size=len(d)) for n, d in files])
+        return b"M" + json.dumps(meta, separators=(",", ":")).encode("utf-8") + b"\n" + b"".join(d for _, d in files)
+
+    def cmd_send_msg(self, dst, subject, text, files, now=0.0):
+        """Send a message (with optional attachments) to dst. No manual connect needed:
+        HFLink connects by itself (directly or through relays), delivers and disconnects."""
+        dst = valid_call(dst)
+        if not dst:
+            return
+        inner = self.pack_message(subject, text, files)
+        what = subject or (text[:30] + ("..." if len(text) > 30 else "")) or "message"
+        if files:
+            what += " + %d attachment%s" % (len(files), "" if len(files) == 1 else "s")
+        if self.state == "connected" and self.peer == dst:
+            self._queue_msg(inner)            # already linked to that station
+            return
+        self._submit(dst, inner, "%s to %s" % (what, dst), now)
+
+    def cmd_send_net(self, dst, kind, a, b=None, now=0.0):
+        """Deliver a text (kind T) or file (kind F) to dst, through relays if needed."""
+        if kind == "T":
+            self.cmd_send_msg(dst, "", a, [], now)
+        else:
+            self.cmd_send_msg(dst, "", "", [(a, b)], now)
+
+    # ---------------------------------------------------------- Outbox
+    def _new_oid(self):
+        self._oid += 1
+        return self._oid
+
+    def outbox(self):
+        rows = []
+        for i in self.fwdq:
+            rows.append(dict(oid=i["oid"], desc=i["desc"], status="queued (next hop %s)" % i.get("next")))
+        for i in self.auto_batch or []:
+            if not i.get("done"):
+                rows.append(dict(oid=i["oid"], desc=i["desc"], status="sending to %s" % i.get("next")))
+        for dst, items in self.waiting.items():
+            for i in items:
+                rows.append(dict(oid=i["oid"], desc=i["desc"], status="searching for %s" % dst))
+        for i in self.failed:
+            rows.append(dict(oid=i["oid"], desc=i["desc"], status="FAILED: " + i.get("why", "")))
+        return rows
+
+    def _outbox_changed(self):
+        self.emit("outbox", rows=self.outbox())
+
+    def _fail(self, item, why):
+        item["why"] = why
+        if item not in self.failed:
+            self.failed.append(item)
+        self.emit("outbox_fail", desc=item["desc"], why=why)
+        self._outbox_changed()
+
+    def cmd_retry(self, oid, now):
+        for item in list(self.failed):
+            if item["oid"] == oid:
+                self.failed.remove(item)
+                item["tries"] = 0
+                item["not_before"] = now
+                dst = item["hdr"]["dst"]
+                route = self._route_to(dst, now) if item["hdr"].get("src") == self.mycall else None
+                if route is not None:
+                    self._enqueue_fwd(item, route)
+                elif item.get("next") and item["hdr"].get("src") != self.mycall:
+                    self.fwdq.append(item)              # relay: try the same next hop again
+                else:
+                    self.waiting.setdefault(dst, []).append(item)
+                    if dst not in self.find_pending:
+                        self.cmd_find(dst, now)
+                self.emit("log", text="Retrying: %s" % item["desc"])
+        self._outbox_changed()
+
+    def cmd_delete(self, oid, now=0):
+        self.failed = [i for i in self.failed if i["oid"] != oid]
+        self.fwdq = [i for i in self.fwdq if i["oid"] != oid]
+        for d in list(self.waiting):
+            self.waiting[d] = [i for i in self.waiting[d] if i["oid"] != oid]
+            if not self.waiting[d]:
+                del self.waiting[d]
+        self._outbox_changed()
+
+    def cmd_force_tx(self, now=0):
+        self.force_tx = True
+
+    def has_own_traffic(self):
+        return bool(self.msgq or self.cur or self.fwdq or self.ctrlq or self.state == "connecting"
+                    or self.want_disc)
+
+    def _prompt_once(self, key, ev, **kw):
+        if key not in self._prompted:
+            self._prompted.add(key)
+            self.emit(ev, **kw)
+
+    def _submit(self, dst, inner, desc, now):
+        hdr = dict(src=self.mycall, dst=dst, id="%06X" % random.randint(0, 0xFFFFFF), hops=[])
+        item = dict(hdr=hdr, inner=inner, tries=0, not_before=now, desc=desc, oid=self._new_oid())
+        route = self._route_to(dst, now)
+        weak = self._weak_path(dst, now) if route is not None else None
+        if route is not None and weak is None:
+            ok, e, mins = self._direct_ok(dst, now)
+            if route == [] and ok:
+                self.emit("log", text="Sending directly to %s (path %+.0f dB, heard %.0f min ago)" % (dst, e, mins))
+            self._enqueue_fwd(item, route)
+        else:
+            # unknown, or only a weak path known (e.g. a far station that checked in at -6 dB):
+            # ask the network, then pick the fastest of the answers and the path we already know
+            self.waiting.setdefault(dst, []).append(item)
+            if dst not in self.find_pending:
+                if weak is not None:
+                    self.emit("log", text="Known path to %s is weak (%s); checking for a better one"
+                              % (dst, fmt_hops(weak[0], weak[1])))
+                self.cmd_find(dst, now)
+                if weak is not None:
+                    self.find_pending[dst]["fallback"] = (weak[0][1:-1], weak[1])
+        self._outbox_changed()
+
+    def _route_dead(self, relays, dst, now):
+        hops = [self.mycall] + list(relays) + [dst]
+        return any(self.dead.get(tuple(sorted(hops[i:i + 2])), 0) > now for i in range(len(hops) - 1))
+
+    def _weak_path(self, dst, now):
+        """(calls, snrs) if the path we'd use to dst has a hop weaker than WEAK_DIRECT_SNR,
+        else None. Stations heard well directly, and paths confirmed by a recent Find, are trusted."""
+        if self._direct_ok(dst, now)[0]:
+            return None
+        r = self.routes.get(dst)
+        if r and now - r[1] < ROUTE_FRESH and not self._route_dead(r[0], dst, now):
+            return None
+        p = self.suggest_path(dst, now)
+        if p and min(p[1]) < WEAK_DIRECT_SNR:
+            return p[0], p[1]
+        return None
+
+    def _route_to(self, dst, now):
+        r = self.routes.get(dst)
+        ok, _, _ = self._direct_ok(dst, now)
+        if ok and (not r or self.heard[dst][0] >= r[1]):
+            return []                   # heard it well, more recently than any search result: go direct
+        if r and now - r[1] < ROUTE_FRESH and not self._route_dead(r[0], dst, now):
+            return list(r[0])
+        p = self.suggest_path(dst, now)
+        if p:
+            return p[0][1:-1]           # relays only
+        return None
+
+    def _enqueue_fwd(self, item, route):
+        item["next"] = route[0] if route else item["hdr"]["dst"]
+        item["hdr"]["via"] = route[1:] if route else []
+        self.fwdq.append(item)
+        self.emit("log", text="Queued %s via %s" % (item["desc"], " > ".join(route + [item["hdr"]["dst"]])))
+        self.emit("status", **self.status())
+
+    @staticmethod
+    def _routed_body(item):
+        return b"R" + json.dumps(item["hdr"], separators=(",", ":")).encode() + b"\n" + item["inner"]
+
+    def my_path(self, target, now):
+        """Our own measured path to target on this band: (relays, snrs) with every hop at least
+        REACH_SNR, or None. Direct first, then through stations we know."""
+        e = self._edge(self.mycall, target, now)
+        if e is not None and e >= REACH_SNR and self.dead.get(tuple(sorted((self.mycall, target))), 0) <= now:
+            return [], [e]
+        p = self.suggest_path(target, now)
+        if p and min(p[1]) >= REACH_SNR:
+            return list(p[0][1:-1]), list(p[1])
+        return None
+
+    def _on_find(self, f, now):
+        """Someone is searching. Only stations with a measured path answer (strongest first);
+        stations without one stay quiet. The target answers first, then repeats once."""
+        try:
+            orig, target, qid, hops, path = f.payload.decode().split("|", 4)
+            hops = int(hops)
+        except ValueError:
+            return
+        hp = parse_hops(path)                   # [(relay, snr it heard the previous hop at)]
+        calls = [orig] + [c for c, _ in hp]
+        for i, (c, snr) in enumerate(hp):       # learn links from the search itself
+            self._link(calls[i], c, snr, now)
+        sender = calls[-1]
+        self._hear(sender, f.snr, now)
+        if orig == self.mycall:
+            return
+        if qid in self.seen_q:
+            self.seen_q[qid] += 1
+            return
+        self.seen_q[qid] = 1
+        if len(self.seen_q) > 500:
+            self.seen_q.pop(next(iter(self.seen_q)))
+        relays = [c for c, _ in hp]
+        # how well we hear the sender: our Stations heard value if we have a fresh one (a reading
+        # taken while other stations were transmitting can be far too low)
+        e_in = self._edge(sender, self.mycall, now)
+        first = e_in if e_in is not None else f.snr
+        if target == self.mycall:
+            p = ("%s|%s|%s|%s|%s|%s|%d" % (self.mycall, sender, orig, target, qid, path, round(first))).encode()
+            self.timed.append([now + random.uniform(0.3, 1.5), (T_FOUND, 1, p), None, None])
+            self.timed.append([now + TARGET_REPEAT_S + random.uniform(0, 2.0), (T_FOUND, 1, p), None,
+                               ("repeat", qid)])
+            self.emit("log", text="%s is looking for us; answering" % orig)
+            return
+        if not self.network_on or self.mycall in relays:
+            return
+        mp = self.my_path(target, now)
+        if mp is None:
+            return                              # no measured path: stay quiet
+        rel, snrs = mp
+        entries = [x for x in path.split(",") if x] + ["%s:%d" % (self.mycall, round(first))]
+        entries += ["%s:%d" % (r, round(snrs[i])) for i, r in enumerate(rel)]
+        whole = [first] + snrs
+        t_mine = path_time(whole)
+        p = ("%s|%s|%s|%s|%s|%s|%d" % (self.mycall, sender, orig, target, qid, ",".join(entries),
+                                       round(snrs[-1]))).encode()
+        delay = TARGET_WINDOW_S + min(16.0, t_mine / 20.0) + random.uniform(0, 1.5)
+        self.timed.append([now + delay, (T_FOUND, 1, p), None, ("found", qid, t_mine)])
+        self.emit("log", text="%s is looking for %s; we have a path (%s), answering in %.0f s"
+                  % (orig, target, fmt_hops([self.mycall] + rel + [target], snrs), delay))
+
+    def _on_found(self, f, now):
+        try:
+            frm, to, orig, target, qid, route, tsnr = f.payload.decode().split("|", 6)
+            tsnr = float(tsnr)
+        except ValueError:
+            return
+        self._hear(frm, f.snr, now)
+        hp = parse_hops(route)
+        calls = [orig] + [c for c, _ in hp] + [target]
+        snrs = [x for _, x in hp] + [tsnr]
+        for i in range(len(snrs)):              # every overheard answer teaches us links
+            self._link(calls[i], calls[i + 1], snrs[i], now)
+        if to != self.mycall:
+            # someone else offered a path for the same search: if it's at least as good as the
+            # one we're about to offer, stay quiet
+            their = path_time(snrs)
+            for tm in list(self.timed):
+                m = tm[3] if len(tm) > 3 else None
+                if m and m[0] == "found" and m[1] == qid and their <= m[2] * 1.05:
+                    self.timed.remove(tm)
+                    self.emit("log", text="%s already offered an equal or better path; not answering" % frm)
+            return
+        relays = [c for c, _ in hp]
+        if orig == self.mycall:
+            fp = self.find_pending.get(target)
+            if fp is None:
+                return
+            # our own Stations heard knows the first hop better than a reading taken mid-search
+            mine = self._edge(self.mycall, relays[0] if relays else target, now)
+            if mine is not None:
+                snrs = [mine] + snrs[1:]
+            fp["answers"].append((relays, snrs))
+            if fp["decide"] is None:
+                fp["decide"] = now + FIND_DECIDE_S   # wait for other (maybe better) paths
+            return
+        if self.mycall in relays:            # pass it back toward the originator
+            i = relays.index(self.mycall)
+            back = relays[i - 1] if i > 0 else orig
+            p = "%s|%s|%s|%s|%s|%s|%d" % (self.mycall, back, orig, target, qid, route, round(tsnr))
+            self.timed.append([now + random.uniform(0.3, 2.0), (T_FOUND, 1, p.encode()), None, None])
+
+    def _net_tick(self, now):
+        for target, fp in list(self.find_pending.items()):
+            nbytes = max(500, sum(len(i["inner"]) for i in self.waiting.get(target, [])))
+            if fp["answers"] and (now >= fp["decide"] or now > fp["until"]):
+                del self.find_pending[target]
+                cands = [a for a in list(fp["answers"]) + ([fp["fallback"]] if fp.get("fallback") else [])
+                         if not self._route_dead(a[0], target, now)]
+                if not cands:
+                    fp["answers"], fp["decide"] = [], None
+                    self.find_pending[target] = fp
+                    continue
+                relays, snrs = min(cands, key=lambda a: (path_time(a[1], nbytes), len(a[0])))
+                self.routes[target] = (relays, now)
+                calls = [self.mycall] + relays + [target]
+                for i, x in enumerate(snrs):
+                    self._link(calls[i], calls[i + 1], x, now)
+                self.emit("route", target=target, route=list(relays), text=fmt_hops(calls, snrs),
+                          bps=path_bps(snrs), n=len(fp["answers"]))
+                for item in self.waiting.pop(target, []):
+                    self._enqueue_fwd(item, list(relays))
+            elif now > fp["until"] and fp.get("fallback") and fp["tries"] >= 1:
+                del self.find_pending[target]
+                relays, snrs = fp["fallback"]
+                self.emit("log", text="No better path to %s found; using the known one" % target)
+                for item in self.waiting.pop(target, []):
+                    self._enqueue_fwd(item, list(relays))
+            elif now > fp["until"]:
+                if fp["tries"] < 2:
+                    self.emit("log", text="No answer yet for %s; searching again" % target)
+                    self.cmd_find(target, now)
+                    continue
+                del self.find_pending[target]
+                items = self.waiting.pop(target, [])
+                for item in items:
+                    self._fail(item, "no station reported a path to %s (try HFL? or ask %s to Call Out)"
+                               % (target, target))
+                self.emit("route_fail", target=target, dropped=0, kept=len(items))
+
+    def _start_fwd(self, now):
+        """Idle and something to deliver: connect to the next hop."""
+        ready = [i for i in self.fwdq if i["not_before"] <= now]
+        if not ready:
+            return False
+        hop = ready[0]["next"]
+        batch = [i for i in ready if i["next"] == hop]
+        for i in batch:
+            self.fwdq.remove(i)
+        self.cmd_connect(hop, now)
+        if self.state != "connecting":
+            self.fwdq.extend(batch)
+            return False
+        self.auto_batch = batch
+        self.emit("log", text="Delivering %d message(s) to %s" % (len(batch), hop))
+        self._outbox_changed()
+        return True
+
+    def _auto_connected(self):
+        for item in self.auto_batch or []:
+            item["done"] = False
+            item["answered"] = True       # the hop answered: the path is real
+            self._queue_msg(self._routed_body(item), item)
+
+    def _auto_link_down(self, now):
+        batch, self.auto_batch = self.auto_batch, None
+        for item in batch or []:
+            if item.get("done"):
+                continue
+            item["tries"] += 1
+            if ((item["tries"] >= FWD_RETRIES or not item.get("answered"))
+                    and item["hdr"].get("src") == self.mycall and not item.get("searched")):
+                # our own message and the path we knew didn't answer (one full connect attempt
+                # with no reply at all, or repeated drops): avoid that hop for a while and look
+                # for another path before giving up
+                hop = item["next"]
+                self.dead[tuple(sorted((self.mycall, hop)))] = now + DEAD_LINK_S
+                self.routes.pop(item["hdr"]["dst"], None)
+                item["searched"], item["tries"] = True, 0
+                dst = item["hdr"]["dst"]
+                self.emit("log", text="%s did not answer; searching the network for another path to %s"
+                          % (hop, dst))
+                self.waiting.setdefault(dst, []).append(item)
+                if dst not in self.find_pending:
+                    self.cmd_find(dst, now)
+                continue
+            if item["tries"] >= FWD_RETRIES:
+                self.emit("relay_fail", desc=item["desc"], hop=item["next"])
+                self.routes.pop(item["hdr"]["dst"], None)
+                self._fail(item, "next hop %s did not answer (%d tries)" % (item["next"], item["tries"]))
+                src = item["hdr"].get("src")
+                if src and src != self.mycall:        # we are a relay: tell the sender
+                    note = ("[%s relay] Could not deliver your message to %s: %s did not answer. "
+                            "It is held at %s and will be retried when the operator chooses."
+                            % (self.mycall, item["hdr"]["dst"], item["next"], self.mycall))
+                    self._submit(src, b"T" + note.encode("utf-8"), "delivery notice to %s" % src, now)
+            else:
+                item["not_before"] = now + 90 * item["tries"] + random.uniform(0, 30)
+                self.fwdq.append(item)
+                self.emit("log", text="Could not deliver %s to %s, will retry" % (item["desc"], item["next"]))
+        self._outbox_changed()
+
+    def _on_routed(self, body, now):
+        try:
+            hj, inner = body[1:].split(b"\n", 1)
+            hdr = json.loads(hj)
+        except Exception:
+            self.emit("log", text="Damaged relay message")
+            return
+        if hdr.get("dst") == self.mycall:
+            path = hdr.get("hops", [])
+            self._deliver(inner, hdr.get("src", "?"), path)
+            return
+        if not self.network_on:
+            self.emit("log", text="Refused relay for %s (Network is OFF)" % hdr.get("dst"))
+            self._queue_msg(b"T" + ("[%s] Network is OFF here; could not relay to %s"
+                                    % (self.mycall, hdr.get("dst"))).encode())
+            return
+        if len(hdr.get("hops", [])) >= 6:
+            return
+        via = hdr.get("via", [])
+        hdr["hops"] = hdr.get("hops", []) + [self.mycall]
+        nxt = via[0] if via else hdr["dst"]
+        hdr["via"] = via[1:]
+        item = dict(hdr=hdr, inner=inner, tries=0, not_before=now + 3, next=nxt, oid=self._new_oid(),
+                    desc="relay %s>%s" % (hdr.get("src"), hdr.get("dst")))
+        self.fwdq.append(item)
+        self.emit("log", text="Relaying message from %s to %s (next hop %s)" % (hdr.get("src"), hdr["dst"], nxt))
+
+    def _deliver(self, body, src, via=None):
+        via = via or []
+        if body[:1] == b"M":
+            try:
+                hj, rest = body[1:].split(b"\n", 1)
+                meta = json.loads(hj)
+                files, p = [], 0
+                for f in meta.get("files", []):
+                    files.append((f["name"], rest[p:p + f["size"]]))
+                    p += f["size"]
+            except Exception:
+                self.emit("log", text="Received a damaged message")
+                return
+            self.emit("message", src=src, via=via, subject=meta.get("subj", ""), text=meta.get("text", ""),
+                      files=files)
+            return
+        if body[:1] == b"T":
+            self.emit("chat", src=src, text=body[1:].decode("utf-8", "replace"), via=via)
+        elif body[:1] == b"F":
+            nl = body[1]
+            name = body[2:2 + nl].decode("utf-8", "replace")
+            self.emit("file", src=src, name=name, data=body[2 + nl:], via=via)
+
+    # ---------------------------------------------------------- roll call
+    def learn(self, call):
+        call = valid_call(call or "")
+        if call and call != self.mycall and call not in self.roster:
+            self.roster.append(call)
+            self.emit("roster", roster=list(self.roster))
+
+    def forget(self, call):
+        if call in self.roster:
+            self.roster.remove(call)
+            self.emit("roster", roster=list(self.roster))
+
+    def cmd_rollcall(self, text="", roster=None, reports=None):
+        if self.state != "idle" or self.rc_active or self.rc_pending:
+            return
+        if reports is None:
+            reports = bool(self.cfg.get("rc_reports", True))
+        roster = [c for c in (roster if roster is not None else self.roster) if c != self.mycall]
+        if len(roster) > ROSTER_MAX:
+            self.emit("log", text="Roster has %d stations; only the first %d fit in one roll call"
+                      % (len(roster), ROSTER_MAX))
+        roster = roster[:ROSTER_MAX]
+        nopen = max(1, int(self.cfg.get("open_slots", 7)))
+        text = (text or "Stations please check in").replace("|", "/")[:60]
+        p = "%s|%d|%s|%s" % (self.mycall, nopen, ",".join(roster), text)
+        # flags: S = HFL? (everyone also sends the last 3 HFLink stations it heard);
+        # G = ms from the end of this frame to group 1 (filled in when sent, so the groups
+        # start on JS8 periods). Receivers just follow the frame: no clock needed.
+        p += "|%sG00000" % ("S," if reports else "")
+        self.rc_pending = (roster, nopen, reports)
+        self.rc_start_at = self.now_feed + self.period_wait()
+        self.rc_heard = {}
+        p = p.encode("utf-8")
+        # small roll calls go out at SL1 (most robust); big rosters at SL2 to keep them short
+        self.ctrlq.append((T_ROLLCALL, 1 if len(p) <= 64 else CHECKIN_LEVEL, p))
+        groups = math.ceil((len(roster) + nopen) / NB_CHANNELS)
+        self.emit("log", text="Roll call: %d roster + %d open positions = %d group(s) of 7%s, about %.0f s"
+                  % (len(roster), nopen, groups, " + HFL? answers" if reports else "",
+                     groups * NB_GROUP * (2 if reports else 1) + 8))
+
+    def cmd_forget(self, call):
+        self.forget(call)
+
+    def cmd_move(self, call, d):
+        if call in self.roster:
+            i = self.roster.index(call)
+            j = max(0, min(len(self.roster) - 1, i + d))
+            self.roster[i], self.roster[j] = self.roster[j], self.roster[i]
+            self.emit("roster", roster=list(self.roster))
+
+    def cmd_unproto(self, dst, text):
+        p = ("%s>%s|%s" % (self.mycall, (dst or "ALL").upper(), text)).encode("utf-8")[:240]
+        self.ctrlq.append((T_UNPROTO, 2, p))
+
+    # ---------------------------------------------------------- receive side
+    def feed(self, x, now):
+        x = np.asarray(x, np.float32)
+        if len(x) >= 256:
+            S = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+            f = np.fft.rfftfreq(len(x), 1 / FS)
+            inb = S[(f > 1250) & (f < 1750)].mean()
+            self.energy.append(inb)
+            outb = np.concatenate([S[(f > 600) & (f < 1000)], S[(f > 2000) & (f < 2400)]]).mean()
+            nf = min(inb, outb)
+            self.noise_floor = nf if self.noise_floor is None else 0.98 * self.noise_floor + 0.02 * nf
+        if self.channel_busy():
+            # listen before talk: after the channel clears, wait a random 1-4 s
+            # before starting anything of our own, so waiting stations don't all
+            # key up the moment the frequency goes quiet.
+            self.next_unsolicited = max(self.next_unsolicited, now + random.uniform(1.0, 4.0))
+        self.now_feed = now
+        if self.nb is not None:
+            self._nb_feed(x, now)
+            self.nbm = None
+        else:
+            self._nbm_feed(x, now)
+        for fr in self.rx.feed(x):
+            self._on_frame(fr, now)
+
+    def _parse_calls(self, p):
+        try:
+            s = p.decode("utf-8", "replace")
+            a, b = s.split(">", 1)
+            return a.strip().upper(), b.strip().upper()
+        except Exception:
+            return None, None
+
+    def _want_payload(self, h):
+        """Data frames of other stations' connections are not ours: don't decode them."""
+        if h.type == T_DATA:
+            return self.state in ("connected", "disconnecting", "connecting") and h.sid == self.sid
+        return True
+
+    def _on_frame(self, f, now):
+        if getattr(f, "skipped", False):
+            self.emit("heard", type=TNAMES[f.type], lvl=f.lvl, snr=f.snr, foff=f.foff, ok=True, sid=f.sid)
+            return
+        ok = f.payload is not None
+        self.emit("heard", type=TNAMES[f.type], lvl=f.lvl, snr=f.snr, foff=f.foff, ok=ok, sid=f.sid)
+        t = f.type
+        if t == T_FIND and ok:
+            self._on_find(f, now)
+            return
+        if t == T_FOUND and ok:
+            self._on_found(f, now)
+            return
+        if ok and t in (T_ROLLCALL, T_ID, T_UNPROTO, T_CONREQ, T_CONACK, T_DISC, T_DISCACK, T_ROLLACK):
+            try:
+                self._hear(re_call(f.payload), f.snr, now)
+            except Exception:
+                pass
+        if t == T_ID and ok:
+            call = f.payload.decode("utf-8", "replace").partition("|")[0]
+            self.emit("station", call=call, snr=f.snr, text="ID")
+            return
+        if t == T_ROLLCALL and ok:
+            self._on_rollcall(f, now)
+            return
+        if t == T_CHECKIN and ok:
+            s = f.payload.decode("utf-8", "replace")
+            call, _, text = s.partition("|")
+            call = valid_call(call)
+            if not call:
+                return
+            logged = self.rc_active
+            if logged:
+                self.rc_heard[call] = (text, f.snr)
+                self.learn(call)
+            self.emit("checkin", call=call, text=text, snr=f.snr, logged=logged)
+            return
+        if t == T_ROLLACK and ok:
+            s = f.payload.decode("utf-8", "replace")
+            ncs, _, lst = s.partition("|")
+            calls = [c for c in lst.split(",") if c]
+            if self.checkin_ncs and ncs.upper() == self.checkin_ncs:
+                self.emit("rollack", ncs=ncs, logged=self.mycall in calls, calls=calls)
+                self.checkin_ncs = None
+            else:
+                self.emit("log", text="%s logged check-ins: %s" % (ncs, ", ".join(calls) or "none"))
+            return
+        if t == T_UNPROTO and ok:
+            s = f.payload.decode("utf-8", "replace")
+            hdr, _, text = s.partition("|")
+            src, _, dst = hdr.partition(">")
+            self.learn(src)
+            w = text.upper().split()
+            if w and w[0] == "HL40" and dst.upper() == self.mycall and len(w) > 1:
+                self.emit("meet_request", call=src, freq=w[1], via="HFLink")
+                return
+            if w and w[0] == "HL41" and dst.upper() == self.mycall:
+                self.emit("meet_ok", call=src)
+                self.emit("log", text="%s: OK, going to the HFLink frequency" % src)
+                return
+            self.emit("unproto", src=src, dst=dst, text=text, snr=f.snr,
+                      tome=dst.upper() in (self.mycall, "ALL"))
+            return
+        if t == T_CONREQ and ok:
+            src, dst = self._parse_calls(f.payload)
+            if dst != self.mycall:
+                self.emit("log", text="%s is calling %s" % (src, dst))
+                return
+            if self.state == "idle" or (self.state == "connected" and self.peer == src and self.sid == f.sid):
+                if self.state == "idle":
+                    self._reset_session()
+                    self.peer, self.sid = src, f.sid
+                    self.tx_level = max(1, min(level_for_snr(f.snr), HDR_SNR_CAP, self.max_level()))
+                    self.learn(src)
+                    self.last_id = now
+                    self._set_state("connected")
+                    self.emit("connected", peer=src)
+                self.link_snr = f.snr
+                self.pending_ctrl = [(T_CONACK, ("%s>%s" % (self.mycall, src)).encode())]
+                self.reply_at = now + self.REPLY_DELAY
+            return
+        # everything below belongs to a session
+        if self.state not in ("connected", "connecting", "disconnecting") or f.sid != self.sid:
+            return
+        self.last_activity = now
+        self.link_snr = f.snr
+        self._hear(self.peer, f.snr, now)
+        if t in (T_CONACK, T_ACK, T_DATA) and ok:
+            # the peer decoded what we sent: the link works both ways right now
+            self.links[(self.mycall, self.peer)] = (f.snr, now)
+            self.dead.pop(tuple(sorted((self.mycall, self.peer))), None)
+        self.await_until = None   # the peer took its turn
+        if t == T_CONACK and ok and self.state == "connecting":
+            self.tx_level = max(1, min(level_for_snr(f.snr), HDR_SNR_CAP, self.max_level()))
+            self._set_state("connected")
+            self.last_id = now
+            self.retries = 0
+            self.emit("connected", peer=self.peer)
+            if self.auto_batch:
+                self._auto_connected()
+        elif t == T_DATA:
+            bitmap = 0
+            for j, (cok, c) in enumerate(f.chunks or []):
+                if cok and self._rx_chunk(c):
+                    bitmap |= 1 << j
+            n = max(1, len(f.chunks or []))
+            good = bin(bitmap).count("1")
+            if LEVELS.get(f.lvl, {}).get("kind") == "o2" and f.o2snr is not None:
+                rec = level_for_snr(f.o2snr)
+            else:
+                rec = min(level_for_snr(f.snr), HDR_SNR_CAP)
+            if good < n:            # some chunks were lost: don't ask for more speed
+                rec = min(rec, f.lvl if good >= 0.6 * n else max(1, f.lvl - 1))
+            if bitmap:
+                self.need_ack = (f.seq, rec, bitmap)
+                self.need_nak = False
+            else:
+                self.need_nak = True
+                self.need_ack = None
+        elif t == T_ACK:
+            if f.seq in self.outstanding and self.cur is not None:
+                blocks = self.outstanding[f.seq]
+                good = 0
+                for j, (off, ln) in enumerate(blocks):
+                    if f.bitmap >> j & 1:
+                        self.cur["done"][off:off + ln] = b"\x01" * ln
+                        good += 1
+                self.outstanding = {}
+                self.unacked = False
+                self.retries = 0
+                rec = f.lvl if f.lvl in LEVELS else 1
+                frac = good / max(1, len(blocks))
+                if frac >= 1.0:
+                    self.tx_level = min(rec, self.tx_level + 2)
+                elif frac >= 0.6:
+                    self.tx_level = min(rec, self.tx_level)
+                else:
+                    self.tx_level = min(rec, self.tx_level - 1)
+                self.tx_level = max(1, min(self.tx_level, self.max_level()))
+                sent = self.cur["done"].count(1)
+                self.emit("tx_progress", sent=sent, total=len(self.cur["data"]))
+                if sent >= len(self.cur["data"]):
+                    self.emit("sent", msg=self._describe(self.cur["data"]))
+                    if self.cur.get("item") is not None:
+                        self.cur["item"]["done"] = True
+                        self.emit("relay_sent", desc=self.cur["item"]["desc"], hop=self.peer)
+                        self._outbox_changed()
+                    self.cur = None
+        elif t == T_NAK:
+            self.tx_level = max(1, self.tx_level - 1)
+        elif t == T_DISC:
+            self.pending_ctrl = [(T_DISCACK, ("%s>%s" % (self.mycall, self.peer)).encode())]
+            self.want_disc = False
+            self.state = "closing"     # send DISCACK, then idle
+        elif t == T_DISCACK and self.state == "disconnecting":
+            self._link_down("Disconnected")
+            return
+        if t in (T_DATA, T_ACK, T_NAK, T_CONACK, T_DISC):
+            self.reply_at = now + (self.FOLLOW_WAIT if f.flags & F_FOLLOW else self.REPLY_DELAY)
+        self.emit("status", **self.status())
+
+    def _on_rollcall(self, f, now):
+        try:
+            parts = f.payload.decode("utf-8", "replace").split("|", 4)
+            ncs, nopen, lst, text = parts[:4]
+            nopen = max(1, int(nopen))
+        except ValueError:
+            return
+        flags = parts[4].split(",") if len(parts) > 4 else []
+        reports = "S" in flags
+        gap = ROLLCALL_GAP
+        for fl in flags:
+            if fl.startswith("G") and fl[1:].isdigit():
+                gap = int(fl[1:]) / 1000.0
+        ncs = ncs.upper()
+        roster = [c for c in lst.split(",") if c]
+        self.learn(ncs)
+        for c in roster:
+            self.learn(c)
+        self.emit("rollcall", ncs=ncs, text=text, roster=roster, snr=f.snr)
+        groups = math.ceil((len(roster) + nopen) / NB_CHANNELS)
+        t0 = now + gap
+        self.rc_calls = set(roster) | {ncs}
+        self.hidden_rc = None
+        self._hear(ncs, f.snr, now)
+        if self.state == "idle":
+            # listen to everyone's check-ins and SNR reports (cheap: ~10 ms per group)
+            self.rc_seen = set()
+            self.rc_mentions = {}
+            self._nb_start(t0, groups * (2 if reports else 1), ncs)
+        if not self.cfg.get("auto_checkin", True) or self.state != "idle" or ncs == self.mycall:
+            return
+        if self.mycall in roster:
+            p = roster.index(self.mycall)
+            how = "roster position %d" % (p + 1)
+        else:
+            free = list(range(len(roster), groups * NB_CHANNELS))
+            p = random.choice(free)
+            how = "a free position (not on %s's roster yet)" % ncs
+        g, k = divmod(p, NB_CHANNELS)
+        # stations checking in at the same time as us: we can't hear them during this roll call,
+        # but that doesn't mean the caller can't (don't rank them as 'far' in our report)
+        self.rc_mygroup = set(roster[g * NB_CHANNELS:(g + 1) * NB_CHANNELS])
+        self.checkin_at = t0 + g * NB_GROUP + 0.2
+        self.report_at = (t0 + (groups + g) * NB_GROUP + 0.2) if reports else None
+        self.checkin_chan = k
+        self.checkin_afc = float(f.foff)     # pre-correct so we land on the NCS's grid
+        self.checkin_ncs = ncs
+        self.emit("log", text="Roll call from %s: checking in as %s, group %d channel %d (%.0f Hz), in %.0f s"
+                  % (ncs, how, g + 1, k + 1, CENTER + (k - 3) * NB_CH_SPACING, self.checkin_at - now))
+
+    def _nb_start(self, t0, groups, ncs, is_ncs=False):
+        self.nb = dict(t0=t0, groups=groups, next=0, ncs=ncs, is_ncs=is_ncs,
+                       buf_t0=t0 - 1.5, buf=np.zeros(0, np.float32))
+
+    def _nb_feed(self, x, now):
+        nb = self.nb
+        start = now - len(x) / FS
+        idx = int(round((start - nb["buf_t0"]) * FS))
+        if idx < 0:
+            x = x[-idx:] if -idx < len(x) else x[:0]
+            idx = 0
+        gap = idx - len(nb["buf"])
+        if gap > 0:     # we were transmitting; keep the timeline
+            nb["buf"] = np.concatenate([nb["buf"], np.zeros(gap, np.float32)])
+        nb["buf"] = np.concatenate([nb["buf"], x])
+        g = nb["next"]
+        g_end = nb["t0"] + (g + 1) * NB_GROUP
+        if now >= g_end + 0.8:
+            a = int(max(0.0, nb["t0"] + g * NB_GROUP - 1.2 - nb["buf_t0"]) * FS)
+            b = int((g_end + 0.8 - nb["buf_t0"]) * FS)
+            for r in nb_decode(nb["buf"][a:b]):
+                self._nb_result(r)
+            nb["next"] += 1
+            # drop audio we no longer need
+            keep_from = nb["t0"] + nb["next"] * NB_GROUP - 1.5
+            cut = int((keep_from - nb["buf_t0"]) * FS)
+            if cut > 0:
+                nb["buf"] = nb["buf"][cut:]
+                nb["buf_t0"] += cut / FS
+            if nb["next"] >= nb["groups"]:
+                self.nb = None
+                if not nb["is_ncs"]:
+                    self.emit("log", text="Roll call check-in window from %s is over" % nb["ncs"])
+
+    def js8_ok(self):
+        j = getattr(self, "js8", None)
+        return bool(j is not None and j.connected)
+
+    def js8_group(self):
+        g = str(self.cfg.get("js8_group", "@HFLINK") or "@HFLINK").strip().upper()
+        return g if g.startswith("@") else "@" + g
+
+    def js8_send(self, text, now=None):
+        j = getattr(self, "js8", None)
+        if j is not None and j.connected:
+            j.send(text)
+            self.emit("tx_frame", type="JS8", lvl=0, plen=len(text))
+            self.emit("log", text="JS8Call TX: %s" % text)
+
+    def _js8_tick(self, now):
+        j = self.js8
+        if j is None:
+            return
+        while j.inbox:
+            try:
+                self._js8_msg(j.inbox.popleft(), now)
+            except Exception as e:
+                self.emit("log", text="JS8 message not understood (%s)" % e)
+        for item in [o for o in self.js8_out if o[0] <= now]:
+            self.js8_out.remove(item)
+            if self.js8_ok():
+                self.js8_send(item[1], now)
+        if (self.js8_hidden is not None and now - self.js8_last_hfl > 45 and now - self.last_callout > 300
+                and self.cfg.get("callout_after_missed", True)):
+            self.js8_hidden = None
+            self.cmd_callout(now, why="heard HFL? answers without hearing the HFL? itself")
+
+    def _js8_msg(self, m, now):
+        """A directed message JS8Call decoded. Only HFLink commands count: stations that don't
+        send them aren't HFLink stations and never go into Stations heard."""
+        text = str(m.get("text", "")).replace("\u2662", " ").strip()
+        frm = valid_call(m.get("frm") or text.split(":", 1)[0])
+        body = text.split(":", 1)[1] if ":" in text[:16] else text
+        toks = body.upper().split()
+        idx = next((i for i, t in enumerate(toks) if t in HFL_CMDS), None)
+        if not frm or idx is None or frm == self.mycall:
+            return
+        cmd, args = toks[idx], toks[idx + 1:]
+        to = toks[0] if idx > 0 else ""
+        try:
+            snr = float(m.get("snr") or 0)
+        except (TypeError, ValueError):
+            snr = 0.0
+        jb = band_of(m.get("dial"))
+        keep = self.band
+        if jb and jb != self.band:
+            self.set_band(jb, quiet=True)             # it was heard on JS8Call's band
+        try:
+            self._js8_cmd(frm, to, cmd, args, snr, now)
+        finally:
+            if keep and self.band != keep:
+                self.set_band(keep, quiet=True)
+
+    def _js8_cmd(self, frm, to, cmd, args, snr, now):
+        self._hear(frm, snr, now)
+        self.learn(frm)
+        P = JS8_PERIOD
+        if cmd == "HFL?":
+            self.js8_queries[frm] = now
+            self.js8_last_hfl = now
+            self.emit("log", text="%s asked HFL? (JS8, %+.0f dB)" % (frm, snr))
+            if self.cfg.get("auto_hfl", True):
+                txt = "%s HFL %s" % (frm, js8_entries(self.last_heard(now, exclude=(frm,))))
+                self.js8_out.append((now + random.randint(0, 3) * P + random.uniform(0, 2), txt.strip(), None))
+        elif cmd in ("HFL", "HL20"):
+            ents = parse_js8_entries(args)
+            for c, s_, age in ents:
+                if c != frm:
+                    self._link(c, frm, s_, now - age)
+            self.emit("report", call=frm, text=", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents))
+            self.emit("log", text="%s %s %s" % (frm, "Call Out:" if cmd == "HL20" else "hears",
+                                                ", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents)
+                                                or "(nobody yet)"))
+            if cmd == "HL20":
+                self.emit("callout", call=frm, snr=snr)
+            else:
+                self.js8_last_hfl = now
+                q = valid_call(to)
+                if q and q != self.mycall and now - self.js8_queries.get(q, -1e9) > 180:
+                    self.js8_hidden = now          # answers to an HFL? we never heard
+        elif cmd == "HL30" and args:
+            target = valid_call(args[0])
+            if not target:
+                return
+            if target == self.mycall:
+                self.js8_out.append((now + random.uniform(0, 1), "%s HL31 %s" % (frm, self.mycall), None))
+                self.emit("log", text="%s is looking for us (JS8); answering" % frm)
+            elif self.network_on:
+                mp = self.my_path(target, now)
+                if mp:
+                    rel, snrs = mp
+                    hops = " ".join("%s %+03d" % (c, round(x)) for c, x in zip(rel + [target], snrs))
+                    t_mine = path_time([snr] + snrs)
+                    self.js8_out.append((now + (1 + min(3, int(t_mine / 60))) * P + random.uniform(0, 2),
+                                         "%s HL31 %s %s" % (frm, target, hops), ("found", target, frm, t_mine)))
+                    self.emit("log", text="%s is looking for %s (JS8); we have a path, answering" % (frm, target))
+        elif cmd == "HL31" and args:
+            target = valid_call(args[0])
+            pairs = args[1:]
+            hops = []
+            for i in range(0, len(pairs) - 1, 2):
+                c = valid_call(pairs[i])
+                try:
+                    hops.append((c, float(pairs[i + 1])))
+                except ValueError:
+                    pass
+            prev = frm
+            for c, x in hops:                     # every overheard answer teaches us links
+                if c:
+                    self._link(prev, c, x, now)
+                    prev = c
+            if to != self.mycall:
+                # someone offered a path to the same caller: if it's as good as ours, stay quiet
+                for o in list(self.js8_out):
+                    if o[2] and o[2][0] == "found" and o[2][1] == target and o[2][2] == to:
+                        if path_time([snr] + [x for _, x in hops]) <= o[2][3] * 1.05:
+                            self.js8_out.remove(o)
+                return
+            fp = self.find_pending.get(target)
+            if fp is None:
+                return
+            first = self._edge(self.mycall, frm, now)
+            first = snr if first is None else first
+            if not hops:                          # the target itself answered
+                relays, snrs = [], [first]
+            else:
+                relays = [frm] + [c for c, _ in hops[:-1]]
+                snrs = [first] + [x for _, x in hops]
+            fp["answers"].append((relays, snrs))
+            if fp["decide"] is None:
+                fp["decide"] = now + FIND_DECIDE_S + 2 * P
+        elif cmd == "HL40" and to == self.mycall and args:
+            self.emit("meet_request", call=frm, freq=args[0], via="JS8")
+        elif cmd == "HL41" and to == self.mycall:
+            self.emit("meet_ok", call=frm)
+            self.emit("log", text="%s: OK, going to the HFLink frequency" % frm)
+
+    def cmd_set_band(self, band):
+        self.set_band(band)
+
+    def cmd_meet(self, call, freq, now=None):
+        """HL40: ask a station to meet us on an HFLink frequency for a file transfer."""
+        call = valid_call(call)
+        if not call:
+            return
+        if self.js8_ok():
+            self.js8_send("%s HL40 %s" % (call, freq), now)
+        else:
+            self.cmd_unproto(call, "HL40 %s" % freq)
+        self.emit("log", text="Asked %s to meet on %s" % (call, freq))
+
+    def cmd_meet_ok(self, call, now=None):
+        call = valid_call(call)
+        if not call:
+            return
+        if self.js8_ok():
+            self.js8_send("%s HL41" % call, now)
+        else:
+            self.cmd_unproto(call, "HL41")
+
+    def cmd_hfl(self, now=None):
+        """HFL?: every HFLink station that hears it answers with the last 3 HFLink stations it
+        heard. Through JS8Call when it's running, otherwise HFLink's own roll call."""
+        now = self.now_feed if now is None else now
+        if self.js8_ok():
+            self.js8_queries[self.mycall] = now
+            self.js8_send("%s HFL?" % self.js8_group(), now)
+            self.emit("log", text="HFL? sent through JS8Call: HFLink stations will answer over the next minute")
+            return
+        self.cmd_rollcall(text="HFL?", reports=True)
+
+    def period_wait(self):
+        """Seconds until the next JS8 transmit period (15 s on the PC clock), if the operator
+        wants HFLink's announcements on JS8 timing. Receiving never depends on it."""
+        if not self.cfg.get("js8_timing", True):
+            return 0.0
+        w = (-time.time()) % JS8_PERIOD
+        return 0.0 if w < 0.2 or w > JS8_PERIOD - 0.05 else w
+
+    def last_heard(self, now, n=NB_REPORT_N, exclude=()):
+        """The last n HFLink stations heard on this band: [(call, snr, seconds ago)]."""
+        rows = sorted(((c, h[1], now - h[0]) for c, h in self.heard.items()
+                       if c not in exclude and c != self.mycall and now - h[0] < 24 * 3600),
+                      key=lambda e: e[2])
+        return rows[:n]
+
+    def cmd_callout(self, now=None, why=""):
+        """Call Out: tell everyone listening that we're here and who we hear (last 3 HFLink
+        stations, SNR and time). One short transmission; everyone who decodes it learns the links."""
+        now = self.now_feed if now is None else now
+        ents = self.last_heard(now)
+        self.last_callout = now
+        if self.js8_ok():
+            self.js8_send("%s HL20 %s" % (self.js8_group(), js8_entries(ents)), now)
+            self.emit("log", text="Call Out sent through JS8Call%s" % (" (%s)" % why if why else ""))
+            return
+        a, b = random.sample(range(NB_CHANNELS), 2)
+        sig = 0.7 * nb_build(self.mycall, "CO", a) + 0.7 * nb_build(
+            self.mycall, "", b, coded=nb_pack_report(self.mycall, ents))
+        self.nb_txq.append(dict(at=now + self.period_wait(), audio=sig.astype(np.float32), label="CALLOUT",
+                                text="Call Out: %s" % (", ".join("%s %+d" % (c, round(x)) for c, x, _ in ents)
+                                                       or "no stations heard yet")))
+        self.emit("log", text="Call Out queued for the next %s period%s" % (
+            "JS8" if self.cfg.get("js8_timing", True) else "transmit", (" (%s)" % why) if why else ""))
+
+    def _nbm_feed(self, x, now):
+        """Always-on narrow listener: decodes the last 17 s every 4 s, so Call Outs and roll calls
+        we missed the start of are heard any time. No clock timing needed to decode."""
+        m = self.nbm
+        start = now - len(x) / FS
+        if m is None or abs(start - m["end"]) > 0.3:
+            m = self.nbm = dict(buf=np.zeros(0, np.float32), end=start, last=now)
+        m["buf"] = np.concatenate([m["buf"], x])[-int(17 * FS):]
+        m["end"] = now
+        if now - m["last"] < 4.0 or len(m["buf"]) < NB_LEN:
+            return
+        m["last"] = now
+        res = nb_decode(m["buf"])
+        res.sort(key=lambda r: bool(r.get("report")))       # check-ins first: they name the caller
+        for r in res:
+            self._nb_result(r, via_monitor=True)
+
+    def _resolve_hash(self, h):
+        """Callsign for a 16-bit report hash, from every call we know (None if unknown/ambiguous)."""
+        cands = set(self.heard) | set(self.roster) | getattr(self, "rc_calls", set())
+        for a, b in self.links:
+            cands.add(a)
+            cands.add(b)
+        cands.add(self.mycall)
+        hit = [c for c in cands if call_hash(c) == h]
+        return hit[0] if len(hit) == 1 else None
+
+    def _report_entries(self, now):
+        """HFL? answer: the last 3 HFLink stations we heard, with SNR and time."""
+        return self.last_heard(now, exclude=(getattr(self, "checkin_ncs", None),))
+
+    def _nb_result(self, r, via_monitor=False):
+        now = self.now_feed
+        key = ("R", r["rep"], tuple(e[0] for e in r["entries"])) if r.get("report") else ("C", r["call"], r["status"])
+        for k in [k for k, t in self.nb_seen.items() if now - t > 40]:
+            del self.nb_seen[k]
+        if key in self.nb_seen:
+            return
+        self.nb_seen[key] = now
+        in_rc = self.nb is not None or self.rc_active
+        if r.get("report"):
+            rep = self._resolve_hash(r["rep"])
+            if rep is None or rep == self.mycall:
+                return
+            self._hear(rep, r["snr"], now)
+            got = []
+            for e in r["entries"]:
+                h, snr = e[0], e[1]
+                age = e[2] if len(e) > 2 else 0.0
+                c = self._resolve_hash(h)
+                if c and c != rep:
+                    self._link(c, rep, float(snr), now - age)       # rep heard c at snr, age s ago
+                    self.rc_mentions = getattr(self, "rc_mentions", {})
+                    self.rc_mentions[c] = self.rc_mentions.get(c, 0) + 1
+                    got.append("%s %+d (%s)" % (c, snr, fmt_age(age)))
+            if got:
+                self.emit("report", call=rep, text=", ".join(got))
+                self.emit("log", text="%s hears %s" % (rep, ", ".join(got)))
+            if via_monitor and not in_rc and rep not in getattr(self, "co_calls", {}):
+                self.hidden_rc = now          # answers to a roll call whose start we didn't hear
+            return
+        call = r["call"]
+        if call == self.mycall:
+            return
+        if r["status"].strip() == "CO":       # someone's Call Out
+            self.co_calls = getattr(self, "co_calls", {})
+            self.co_calls[call] = now
+            self._hear(call, r["snr"], now)
+            self.learn(call)
+            self.emit("callout", call=call, snr=r["snr"])
+            self.emit("log", text="Call Out from %s (%+.0f dB)" % (call, r["snr"]))
+            return
+        self.rc_seen.add(call)
+        if via_monitor and not in_rc:
+            self.hidden_rc = now
+        logged = bool(self.nb and self.nb["is_ncs"] and self.rc_active)
+        if logged:
+            self.rc_heard[call] = (r["status"], r["snr"])
+        self._hear(call, r["snr"], self.now_feed)
+        self.learn(call)
+        self.emit("checkin", call=call, text=r["status"], snr=r["snr"], logged=logged, freq=r["freq"])
+
+    def _describe(self, msg):
+        try:
+            body = zlib.decompress(msg[1:]) if msg[0] == 1 else msg[1:]
+        except Exception:
+            return "?"
+        if body[:1] == b"R":
+            try:
+                return "message for " + json.loads(body[1:].split(b"\n", 1)[0])["dst"]
+            except Exception:
+                return "message"
+        if body[:1] == b"M":
+            try:
+                m = json.loads(body[1:].split(b"\n", 1)[0])
+                return "message: %s%s" % (m.get("subj") or m.get("text", "")[:40],
+                                          (" + %d attachment(s)" % len(m["files"])) if m.get("files") else "")
+            except Exception:
+                return "message"
+        if body[:1] == b"T":
+            return "text: " + body[1:].decode("utf-8", "replace")[:60]
+        return "file: " + body[2:2 + body[1]].decode("utf-8", "replace")
+
+    def _rx_chunk(self, c):
+        """One chunk: [msg id][offset 23 bits + LAST bit][length][data]. Returns True if valid."""
+        if len(c) < 5:
+            return False
+        mid = c[0]
+        ow = int.from_bytes(c[1:4], "big")
+        off, last, n = ow & 0x7FFFFF, (ow >> 23) & 1, c[4]
+        data = c[5:5 + n]
+        if len(data) != n:
+            return False
+        if mid in self.delivered:
+            return True
+        m = self.rx_msgs.get(mid)
+        if m is None:
+            m = self.rx_msgs[mid] = dict(buf=bytearray(), cov=bytearray(), total=None)
+        end = off + n
+        if len(m["buf"]) < end:
+            m["buf"].extend(b"\0" * (end - len(m["buf"])))
+            m["cov"].extend(b"\0" * (end - len(m["cov"])))
+        m["buf"][off:end] = data
+        m["cov"][off:end] = b"\x01" * n
+        if last:
+            m["total"] = end
+        self.emit("rx_progress", got=m["cov"].count(1))
+        if m["total"] is not None and m["cov"][:m["total"]].find(0) == -1 and len(m["cov"]) >= m["total"]:
+            raw = bytes(m["buf"][:m["total"]])
+            del self.rx_msgs[mid]
+            self.delivered.append(mid)
+            try:
+                body = zlib.decompress(raw[1:]) if raw[0] == 1 else raw[1:]
+            except Exception:
+                self.emit("log", text="Received a damaged message (decompress failed)")
+                return True
+            if body[:1] == b"R":
+                self._on_routed(body, self.now_feed)
+            else:
+                self._deliver(body, self.peer)
+        return True
+
+    # ---------------------------------------------------------- transmit side
+    def _link_down(self, why):
+        peer = self.peer
+        self._reset_session()
+        self.msgq.clear()
+        self.state = "idle"
+        if self.auto_batch is not None:
+            self._auto_link_down(self.now_hint)
+        self.emit("disconnected", peer=peer, why=why)
+        self.emit("status", **self.status())
+
+    def _data_frame(self):
+        """Next DATA frame: chunks of not-yet-acknowledged bytes of the current message."""
+        if self.cur is None:
+            if not self.msgq:
+                return None
+            msg, item = self.msgq.popleft()
+            self.cur = dict(id=self._next_msg_id(), data=msg, done=bytearray(len(msg)), item=item)
+        if not self.unacked:
+            self.outstanding = {}
+        self.unacked = True
+        lvl = max(1, min(self.tx_level, self.max_level()))
+        L = LEVELS[lvl]
+        data, done = self.cur["data"], self.cur["done"]
+        if L["kind"] == "o2":
+            nmax, per = L["maxp"] // CHUNK, CHUNK - 5
+        else:
+            nmax, per = 1, L["maxp"] - 5
+        per = min(per, 255)
+        chunks, blocks = [], []
+        pos = done.find(0)
+        while pos != -1 and pos < len(data) and len(chunks) < nmax:
+            nxt = done.find(1, pos)
+            end = min(len(data) if nxt == -1 else nxt, pos + per)
+            last = end >= len(data)
+            ow = pos | (0x800000 if last else 0)
+            chunks.append(bytes([self.cur["id"]]) + ow.to_bytes(3, "big") + bytes([end - pos]) + data[pos:end])
+            blocks.append((pos, end - pos))
+            pos = done.find(0, end)
+        if not chunks:
+            return None
+        if L["kind"] == "o2":
+            payload = b"".join(c.ljust(CHUNK, b"\0") for c in chunks[:-1]) + chunks[-1]
+        else:
+            payload = chunks[0]
+        self.seq = (self.seq + 1) & 255
+        self.outstanding[self.seq] = blocks
+        flags = F_MORE if (pos != -1 and pos < len(data)) or self.msgq else 0
+        return (T_DATA, lvl, flags, self.seq, 0, payload)
+
+    def _session_turn(self, now, after_peer):
+        """Build the list of frames for our turn in a connected session."""
+        fr = []
+        if self.restricted and self.we_initiated and self.state == "connected" and not self.want_disc:
+            # operator went away during a link we started: finish it (ACK, then disconnect)
+            self.emit("log", text="Operator away: ending our link to %s (FCC 97.221)" % self.peer)
+            self.unacked = False
+            self.outstanding = {}
+            self.cur = None
+            self.want_disc = True
+        for t, p in self.pending_ctrl:
+            fr.append((t, 1, 0, 0, 0, p))
+        self.pending_ctrl = []
+        if self.state == "closing":
+            return fr
+        if self.need_ack is not None:
+            seq, rec, bitmap = self.need_ack
+            fr.append((T_ACK, min(rec, self.max_level()), 0, seq, bitmap, b""))
+            self.need_ack = None
+        if self.want_disc and not self.unacked:
+            fr.append((T_DISC, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode()))
+            self.state = "disconnecting"
+            self.retries = 0
+            self.await_kind = "disc"
+            return fr
+        if after_peer and self.unacked:
+            self.tx_level = max(1, self.tx_level - 1)   # peer's turn had no ACK for us
+        d = self._data_frame() if self.state == "connected" else None
+        if d:
+            fr.append(d)
+            self.await_kind = "data"
+        elif self.need_nak:
+            fr.append((T_NAK, 1, 0, 0, 0, b""))
+        self.need_nak = False
+        return fr
+
+    now_hint = 0.0
+
+    def poll_tx(self, now):
+        self.now_hint = now
+        self._js8_tick(now)
+        if self.tx_busy:
+            return None
+        pol, why = self.policy(now) if self.policy else ("ok", "")
+        if why != self._last_why:
+            self._last_why = why
+            if why:
+                self.emit("log", text=("NOT TRANSMITTING: " if pol == "block" else "") + why)
+            self.emit("txpolicy", policy=pol, why=why)
+        if pol == "block":
+            if self.has_own_traffic() or self.reply_at is not None or self.await_until is not None:
+                self._prompt_once("block:" + why, "tx_blocked", why=why)
+            return None
+        self._prompted = {k for k in self._prompted if not k.startswith("block:")}
+        self.restricted = False
+        frames, expect = [], False
+        rx_busy = self.rx.busy
+        # station identification at the end of a link (97.119(a)), if the operator wants it
+        if self.id_pending and not self.cfg.get("id_at_end", True):
+            self.id_pending = False
+        if self.id_pending and self.state == "idle" and not rx_busy and not self.channel_busy():
+            self.id_pending = False
+            self.last_id = now
+            return self._render([(T_ID, 2, 0, 0, 0, ("%s|ID" % self.mycall).encode())])
+        # our check-in position (roll call): narrow signal on our channel
+        if self.checkin_at is not None and now >= self.checkin_at:
+            self.checkin_at = None
+            if self.state != "idle":
+                return None
+            st = str(self.cfg.get("checkin_text", ""))
+            audio = nb_build(self.mycall, st, self.checkin_chan, self.checkin_afc)
+            self._expect = False
+            self.tx_busy = True
+            self.last_id = now
+            self.emit("tx_frame", type="CHECKIN", lvl=0, plen=0)
+            self.emit("ptt", on=True)
+            return np.concatenate([audio, np.zeros(int(0.04 * FS), np.float32)])
+        # our SNR report slot (roll call with sound-off)
+        if self.report_at is not None and now >= self.report_at:
+            self.report_at = None
+            if self.state != "idle":
+                return None
+            ents = self._report_entries(now)
+            audio = nb_build(self.mycall, "", self.checkin_chan, self.checkin_afc,
+                             coded=nb_pack_report(self.mycall, ents))
+            self.tx_busy = True
+            self.last_id = now
+            self.emit("tx_frame", type="REPORT", lvl=0, plen=0)
+            self.emit("log", text="Sent HFL? answer: %s" % (", ".join("%s %+d (%s)" % (c, round(x), fmt_age(ag))
+                                                                      for c, x, ag in ents)
+                                                            or "no other stations heard"))
+            self.emit("ptt", on=True)
+            return np.concatenate([audio, np.zeros(int(0.04 * FS), np.float32)])
+        # we are NCS: all slots are over, send the list of who was logged
+        if self.rc_active and self.nb is None and now >= self.rc_until:
+            self.rc_active = False
+            calls = list(self.rc_heard.keys())
+            self.emit("rollcall_done", heard=dict(self.rc_heard),
+                      missing=[c for c in self.rc_roster if c not in self.rc_heard])
+            p = ("%s|%s" % (self.mycall, ",".join(calls))).encode("utf-8")
+            return self._render([(T_ROLLACK, 1 if len(p) <= 64 else CHECKIN_LEVEL, 0, 0, 0, p)])
+        if self.rc_active or self.checkin_at is not None or self.report_at is not None or self.nb is not None:
+            if self.has_own_traffic():
+                self._prompt_once("rc", "rc_hold")
+            return None    # stay off the air during a roll call
+        self._prompted.discard("rc")
+        # heard answers to a roll call we missed the start of: when it's over, Call Out so we're heard
+        if (self.hidden_rc is not None and now - self.hidden_rc > 2 * NB_GROUP and self.state == "idle"
+                and self.cfg.get("callout_after_missed", True)):
+            self.hidden_rc = None
+            if now - self.last_callout > 300:
+                self.cmd_callout(now, why="heard a roll call we missed the start of")
+        due = [q for q in self.nb_txq if q["at"] <= now]
+        if due and self.state == "idle" and not rx_busy and not self.channel_busy():
+            q = due[0]
+            self.nb_txq.remove(q)
+            self.tx_busy = True
+            self.last_id = now
+            self.emit("tx_frame", type=q["label"], lvl=0, plen=0)
+            self.emit("log", text=q["text"])
+            self.emit("ptt", on=True)
+            return np.concatenate([q["audio"], np.zeros(int(0.04 * FS), np.float32)])
+        elif due and now - due[0]["at"] > 1.0:          # channel busy: try the next period
+            due[0]["at"] = now + ((self.period_wait() or JS8_PERIOD) if self.cfg.get("js8_timing", True)
+                                  else random.uniform(1.0, 3.0))
+        self._net_tick(now)
+        # automatic delivery link: everything sent -> disconnect
+        if (self.auto_batch is not None and self.state == "connected" and not self.msgq and self.cur is None
+                and not self.unacked and not self.want_disc):
+            self.want_disc = True
+        busy_block = self._busy_wait(now)
+        # 1) our reply turn after the peer finished
+        if self.reply_at is not None and now >= self.reply_at:
+            if rx_busy:
+                self.reply_at = now + 0.3
+            else:
+                self.reply_at = None
+                frames = self._session_turn(now, after_peer=True)
+        # 2) peer never answered
+        elif self.await_until is not None and now >= self.await_until:
+            if rx_busy:
+                self.await_until = now + 1.0
+            else:
+                self.await_until = None
+                self.retries += 1
+                lim = self.CONNECT_TRIES if self.state == "connecting" else self.MAX_RETRIES
+                if self.retries > lim:
+                    self._link_down("Link failed (no response from %s)" % self.peer)
+                    self.id_pending = True          # identify at the end of the communication
+                    return None
+                self.tx_level = max(1, self.tx_level - 1)
+                self.emit("log", text="No response, retry %d" % self.retries)
+                if self.state == "connecting":
+                    frames = [self._conreq()]
+                elif self.state == "disconnecting":
+                    frames = [(T_DISC, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode())]
+                else:
+                    frames = self._session_turn(now, after_peer=False)
+        # 3) we start something ourselves when the channel is clear
+        elif (self.reply_at is None and (now >= self.next_unsolicited or self.force_tx)
+              and self.await_until is None and not busy_block):
+            r = False
+            if self.state == "connecting" and self.retries == 0 and self.await_kind is None:
+                frames = [self._conreq()]
+                self.await_kind = "conreq"
+            elif self.state == "connected" and not self.unacked and (self.msgq or self.cur or self.want_disc):
+                frames = self._session_turn(now, after_peer=False)
+            elif (self.state in ("idle",) and self.ctrlq and not r
+                  and not (self.ctrlq[0][0] == T_ROLLCALL and now < self.rc_start_at)):
+                t, lvl, p = self.ctrlq.popleft()
+                frames = [(t, lvl, 0, 0, 0, p)]
+            elif self.state == "idle" and any(tm[0] <= now for tm in self.timed):
+                due = [tm for tm in self.timed if tm[0] <= now]
+                for tm in due:
+                    self.timed.remove(tm)
+                for tm in due:
+                    fr = tm[1]
+                    frames.append((fr[0], fr[1], 0, 0, 0, fr[2]))
+            elif self.state == "idle" and self.fwdq and not r and self._start_fwd(now):
+                frames = [self._conreq()]
+                self.await_kind = "conreq"
+            elif self.state == "connected":
+                idle_min = float(self.cfg.get("idle_disc_min", 15) or 0)
+                if idle_min and now - self.last_activity > idle_min * 60 and self.last_activity:
+                    self.want_disc = True
+                    frames = self._session_turn(now, after_peer=False)
+            if frames:
+                self.next_unsolicited = now + random.uniform(0.5, 1.5)
+        if not frames:
+            return None
+        self.force_tx = False
+        return self._render(frames)
+
+    def _busy_wait(self, now):
+        """Listen before talk. If our own traffic has waited 60 s for a busy channel, ask the
+        operator; 'Transmit anyway' (force_tx) skips the wait once."""
+        busy = self.channel_busy()
+        if not busy or self.force_tx:
+            self.busy_since = None
+            self._prompted.discard("busy")
+            return False
+        if self.has_own_traffic():
+            if self.busy_since is None:
+                self.busy_since = now
+            elif now - self.busy_since > 60:
+                self._prompt_once("busy", "busy_wait", secs=int(now - self.busy_since))
+        return True
+
+    def _render(self, frames, now=None):
+        now = self.now_hint if now is None else now
+        expect = any(f[0] in (T_DATA, T_CONREQ, T_DISC) for f in frames)
+        self._expect = expect
+        if frames and frames[0][0] == T_ROLLCALL and self.rc_pending:
+            self._rc_sending = self.rc_pending
+            self.rc_pending = None
+            # fill in G: from the end of this frame to the next JS8 period (at least ROLLCALL_GAP)
+            t, lvl, fl, sq, ax, p = frames[0]
+            L = len(build_frame(t, lvl, fl, 0, sq, ax, p)) / FS + 0.04 + float(self.cfg.get("txdelay", 0.15))
+            end_wall = time.time() + L
+            if self.cfg.get("js8_timing", True):
+                t0_wall = math.ceil((end_wall + ROLLCALL_GAP) / JS8_PERIOD) * JS8_PERIOD
+            else:
+                t0_wall = end_wall + ROLLCALL_GAP
+            self.rc_gap = t0_wall - end_wall
+            frames[0] = (t, lvl, fl, sq, ax, p.replace(b"G00000", b"G%05d" % int(self.rc_gap * 1000)))
+        # station ID (FCC 97.119) while connected - interval chosen by the operator (0 = off)
+        idm = float(self.cfg.get("id_interval_min", 10) or 0)
+        if idm > 0 and self.state in ("connected", "disconnecting") and now - self.last_id > idm * 60 - 30:
+            frames.append((T_ID, 2, 0, 0, 0, ("%s|ID" % self.mycall).encode()))
+        if any(f[0] in (T_CONREQ, T_CONACK, T_DISC, T_DISCACK, T_ROLLCALL, T_CHECKIN, T_ROLLACK, T_ID, T_UNPROTO,
+                        T_FIND, T_FOUND)
+               for f in frames):
+            self.last_id = now
+        audio = []
+        gap = np.zeros(int(0.04 * FS), np.float32)
+        for i, (t, lvl, flags, seq, aux, p) in enumerate(frames):
+            if i < len(frames) - 1:
+                flags |= F_FOLLOW
+            sid = self.sid if t not in (T_ROLLCALL, T_CHECKIN, T_ROLLACK, T_UNPROTO, T_FIND, T_FOUND) else 0
+            audio.append(build_frame(t, lvl, flags, sid, seq, aux, p))
+            audio.append(gap)
+            self.emit("tx_frame", type=TNAMES[t], lvl=lvl, plen=len(p))
+        self.tx_busy = True
+        self.emit("ptt", on=True)
+        return np.concatenate(audio)
+
+    def _conreq(self):
+        return (T_CONREQ, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode())
+
+    def tx_done(self, now):
+        self.tx_busy = False
+        self.rx.reset()
+        self.last_activity = now if self.state != "idle" else self.last_activity
+        self.emit("ptt", on=False)
+        if self.state == "closing":
+            self._link_down("Disconnected by %s" % self.peer)
+            return
+        if getattr(self, "_expect", False):
+            self.await_until = now + float(self.cfg.get("resp_timeout", 5.0))
+        self._expect = False
+        rc = getattr(self, "_rc_sending", None)
+        if rc:
+            self._rc_sending = None
+            roster, nopen, reports = rc
+            self.rc_roster = roster
+            self.rc_active = True
+            groups = math.ceil((len(roster) + nopen) / NB_CHANNELS) * (2 if reports else 1)
+            t0 = now + self.rc_gap
+            self.rc_seen = set()
+            self._nb_start(t0, groups, self.mycall, is_ncs=True)
+            self.rc_until = t0 + groups * NB_GROUP + 1.0
+
+
+# ------------------------------------------------------------------ JS8Call
+HFL_CMDS = ("HFL?", "HFL", "HL20", "HL30", "HL31", "HL40", "HL41")
+
+
+YESNO_KEYS = ("auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
+              "ask_callout_qsy", "callout_after_missed")
+
+
+class JS8Link:
+    """Talks to JS8Call's API (TCP, one JSON object per line; JS8Call: Settings > Reporting >
+    'Enable TCP Server API' and 'Accept TCP Requests'). HFLink sends its published HFL/HL
+    commands as ordinary JS8 messages and reads every directed message JS8Call decodes.
+    JS8Call does its own transmitting and timing; HFLink never needs the clock to decode."""
+
+    def __init__(self, cfg, log=print):
+        self.cfg, self.log = cfg, log
+        self.connected = False
+        self.callsign = None
+        self.ptt = False
+        self.inbox = deque()
+        self.sock = None
+        self._closing = False
+        self._lock = threading.Lock()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        import socket
+        host = str(self.cfg.get("js8_host", "127.0.0.1") or "127.0.0.1")
+        port = int(self.cfg.get("js8_port", 2442) or 2442)
+        warned = False
+        while not self._closing:
+            try:
+                sk = socket.create_connection((host, port), timeout=3)
+            except OSError:
+                if not warned:
+                    self.log("JS8Call not found at %s:%d - HFLink uses its own narrow channels. (In JS8Call: "
+                             "Settings > Reporting > enable the TCP Server API.) Will keep looking." % (host, port))
+                    warned = True
+                for _ in range(10):
+                    if self._closing:
+                        return
+                    time.sleep(1)
+                continue
+            sk.settimeout(1.0)
+            self.sock, self.connected, warned = sk, True, False
+            self.log("JS8Call connected (%s:%d): HFL?, Call Out, Find and the HL buttons now go through JS8Call"
+                     % (host, port))
+            self._raw({"type": "STATION.GET_CALLSIGN", "value": "", "params": {}})
+            buf = b""
+            while not self._closing:
+                try:
+                    chunk = sk.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line.strip():
+                            try:
+                                self._handle(json.loads(line.decode("utf-8", "replace")))
+                            except ValueError:
+                                pass
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+            self.connected = False
+            self.ptt = False
+            try:
+                sk.close()
+            except OSError:
+                pass
+            if not self._closing:
+                self.log("JS8Call disconnected - back to HFLink's own narrow channels")
+
+    def _handle(self, o):
+        t = o.get("type", "")
+        p = o.get("params") or {}
+        if t == "RIG.PTT":
+            v = o.get("value")
+            self.ptt = bool(p.get("PTT")) if "PTT" in p else str(v).lower() in ("on", "true", "1")
+        elif t == "STATION.CALLSIGN":
+            self.callsign = str(o.get("value") or "").upper()
+            mine = str(self.cfg.get("call", "")).upper()
+            if self.callsign and mine and self.callsign != mine:
+                self.log("WARNING: JS8Call's callsign is %s but HFLink's is %s" % (self.callsign, mine))
+        elif t == "RX.DIRECTED":
+            self.inbox.append(dict(frm=p.get("FROM", ""), to=p.get("TO", ""),
+                                   text=p.get("TEXT") or o.get("value") or "", snr=p.get("SNR", 0),
+                                   dial=p.get("DIAL"), offset=p.get("OFFSET")))
+
+    def _raw(self, obj):
+        with self._lock:
+            if self.sock is None:
+                return False
+            try:
+                self.sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+                return True
+            except OSError:
+                return False
+
+    def send(self, text):
+        """Queue a message for JS8Call's next transmit period."""
+        return self._raw({"type": "TX.SEND_MESSAGE", "value": text,
+                          "params": {"_ID": int(time.time() * 1000)}})
+
+    def close(self):
+        self._closing = True
+        try:
+            if self.sock:
+                self.sock.close()
+        except OSError:
+            pass
+
+
+def parse_js8_entries(args, now_wall=None):
+    """'CALL SNR HHMM ...' -> [(call, snr, seconds ago)]."""
+    now_wall = time.time() if now_wall is None else now_wall
+    out = []
+    for i in range(0, len(args) - 2, 3):
+        c, sn, hm = args[i], args[i + 1], args[i + 2]
+        c = valid_call(c)
+        try:
+            snr = float(sn)
+            hh, mm = int(hm[:2]), int(hm[2:4])
+        except (ValueError, IndexError):
+            continue
+        if not c:
+            continue
+        g = time.gmtime(now_wall)
+        t = calendar.timegm((g.tm_year, g.tm_mon, g.tm_mday, hh, mm, 0, 0, 0, 0))
+        if t > now_wall + 120:
+            t -= 86400
+        out.append((c, snr, max(0.0, now_wall - t)))
+    return out
+
+
+# ------------------------------------------------------------------ PTT
+def _flrig_proxy(cfg, timeout=4.0):
+    """XML-RPC proxy to flrig with a time limit on every call (flrig may be busy
+    serving several programs; HFLink must never hang waiting for it)."""
+    import xmlrpc.client
+
+    class T(xmlrpc.client.Transport):
+        def make_connection(self, host):
+            c = super().make_connection(host)
+            c.timeout = timeout
+            return c
+    url = "http://%s:%s/RPC2" % (cfg.get("flrig_host", "127.0.0.1"), cfg.get("flrig_port", 12345))
+    return xmlrpc.client.ServerProxy(url, transport=T(), allow_none=True)
+
+
+def flrig_probe(cfg, timeout=4.0):
+    """Return (proxy, rig name) if flrig answers, else (None, None)."""
+    p = _flrig_proxy(cfg, timeout)
+    try:
+        return p, str(p.rig.get_xcvr())
+    except Exception:
+        return None, None
+
+
+def flrig_running():
+    """True if a flrig program is running on this computer (answering or not)."""
+    import subprocess
+    try:
+        if sys.platform == "win32":
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq flrig.exe", "/NH"], capture_output=True,
+                                 text=True, timeout=10, creationflags=0x08000000).stdout
+            return "flrig.exe" in out.lower()
+        return subprocess.run(["pgrep", "-ix", "flrig"], capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return True          # can't tell: assume it is, never risk a second copy
+
+
+def flrig_info(proxy):
+    """Radio name, dial frequency (Hz) and mode from flrig, as far as it reports them."""
+    info = {}
+    for key, call in (("rig", "get_xcvr"), ("freq", "get_vfo"), ("mode", "get_mode")):
+        try:
+            info[key] = getattr(proxy.rig, call)()
+        except Exception:
+            info[key] = None
+    return info
+
+
+def find_flrig():
+    """Path of the flrig program on this computer, or None."""
+    import glob
+    import shutil
+    if sys.platform == "win32":
+        hits = []
+        for v in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            hits += glob.glob(os.path.join(os.environ.get(v, ""), "flrig*", "flrig.exe"))
+        return sorted(hits)[-1] if hits else None
+    if sys.platform == "darwin":
+        hits = glob.glob("/Applications/flrig*.app")
+        return sorted(hits)[-1] if hits else None
+    return shutil.which("flrig")
+
+
+_flrig_started = [False]
+
+
+def start_flrig(cfg, log=print, wait=25):
+    """Connect to flrig. Starts it ONLY if no copy of flrig is running at all,
+    and at most once per HFLink session. Returns (proxy, name) or (None, None)."""
+    p, name = flrig_probe(cfg)
+    if p:
+        return p, name
+    if cfg.get("flrig_host", "127.0.0.1") not in ("127.0.0.1", "localhost") or not cfg.get("flrig_autostart", True):
+        return None, None
+    if flrig_running():
+        log("flrig is running but busy; waiting for it to answer...")
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            p, name = flrig_probe(cfg, timeout=6.0)
+            if p:
+                return p, name
+            time.sleep(1)
+        log("flrig is running but not answering on port %s." % cfg.get("flrig_port", 12345))
+        return None, None
+    if _flrig_started[0]:
+        return None, None
+    path = cfg.get("flrig_path") or find_flrig()
+    if not path:
+        log("flrig is not running and was not found on this computer.")
+        return None, None
+    import subprocess
+    try:
+        if sys.platform == "darwin" and path.endswith(".app"):
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen([path], cwd=os.path.dirname(path) or None)
+        _flrig_started[0] = True
+        log("Started flrig: %s" % path)
+    except Exception as e:
+        log("Could not start flrig (%s): %s" % (path, e))
+        return None, None
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        time.sleep(1)
+        p, name = flrig_probe(cfg)
+        if p:
+            return p, name
+    log("flrig was started but is not answering yet (is its radio connected?)")
+    return None, None
+
+
+def _fmt_freq(f):
+    try:
+        return "%.3f kHz" % (float(f) / 1000)
+    except (TypeError, ValueError):
+        return ""
+
+
+def mode_warning(mode):
+    """HFLink needs upper sideband (USB / USB-D / DATA-U / PKT-U)."""
+    if not mode:
+        return None
+    m = str(mode).upper()
+    if "LSB" in m or m.endswith("-L") or m in ("CW", "CW-R", "AM", "FM", "WFM", "RTTY", "RTTY-R"):
+        return "radio is in %s mode - set it to USB / DATA-U (USB-D) for HFLink" % mode
+    return None
+
+
+def open_serial_quiet(port):
+    """Open a serial port WITHOUT raising RTS/DTR (many interfaces key the radio on RTS/DTR)."""
+    import serial
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = 9600
+    ser.rts = False
+    ser.dtr = False
+    ser.open()
+    ser.rts = False
+    ser.dtr = False
+    return ser
+
+
+# ------------------------------------------------------------------ copy the station's existing setup
+def _ini_values(path, keys):
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k in keys and v and k not in out:
+                    out[k] = v.strip().strip('"')
+    except OSError:
+        pass
+    return out
+
+
+def detect_station_setup():
+    """Read how the station's other digital-mode programs (WSJT-X, JS8Call, fldigi) are set up:
+    which sound card goes to the radio and how they key it. Nothing is changed in them.
+    Returns a list of dicts: source, in_name, out_name, ptt (flrig/VOX/RTS/DTR/CAT), port."""
+    home = os.path.expanduser("~")
+    la = os.environ.get("LOCALAPPDATA", "")
+    if sys.platform == "win32":
+        inis = [("JS8Call", os.path.join(la, "JS8Call", "JS8Call.ini")),
+                ("WSJT-X", os.path.join(la, "WSJT-X", "WSJT-X.ini"))]
+        fld = os.path.join(home, "fldigi.files", "fldigi_def.xml")
+    elif sys.platform == "darwin":
+        inis = [("JS8Call", os.path.join(home, "Library", "Preferences", "JS8Call.ini")),
+                ("WSJT-X", os.path.join(home, "Library", "Preferences", "WSJT-X.ini"))]
+        fld = os.path.join(home, ".fldigi", "fldigi_def.xml")
+    else:
+        inis = [("JS8Call", os.path.join(home, ".config", "JS8Call.ini")),
+                ("WSJT-X", os.path.join(home, ".config", "WSJT-X.ini"))]
+        fld = os.path.join(home, ".fldigi", "fldigi_def.xml")
+    found = []
+    for src, path in inis:
+        v = _ini_values(path, ("SoundInName", "SoundOutName", "PTTMethod", "PTTport", "Rig"))
+        if not v:
+            continue
+        pm = v.get("PTTMethod", "").upper()
+        rig = v.get("Rig", "").upper()
+        if "VOX" in pm:
+            ptt = "VOX"
+        elif "RTS" in pm:
+            ptt = "RTS"
+        elif "DTR" in pm:
+            ptt = "DTR"
+        elif "CAT" in pm and "FLRIG" in rig:
+            ptt = "flrig"
+        elif "CAT" in pm:
+            ptt = "CAT"
+        else:
+            ptt = None
+        found.append(dict(source=src, file=path, in_name=v.get("SoundInName"), out_name=v.get("SoundOutName"),
+                          ptt=ptt, port=v.get("PTTport") if ptt in ("RTS", "DTR") else None,
+                          mtime=os.path.getmtime(path)))
+    try:
+        import re
+        x = open(fld, encoding="utf-8", errors="replace").read()
+
+        def tag(t):
+            m = re.search(r"<%s>(.*?)</%s>" % (t, t), x, re.S | re.I)
+            return m.group(1).strip() if m else None
+        found.append(dict(source="fldigi", file=fld, in_name=tag("PORTINDEVICE"), out_name=tag("PORTOUTDEVICE"),
+                          ptt=None, port=None, mtime=os.path.getmtime(fld)))
+    except OSError:
+        pass
+    found.sort(key=lambda d: d["mtime"], reverse=True)       # most recently used program first
+    return found
+
+
+RADIO_AUDIO_HINTS = ("usb audio codec", "signalink", "digirig", "usb pnp sound", "c-media", "cm108", "cm119",
+                     "ic-7", "ic-9", "ft-991", "ft-710", "ftdx", "ts-590", "ts-890", "rigblaster", "usb audio device",
+                     "rig", "radio")
+
+
+def _norm(s):
+    return "".join(ch for ch in (s or "").lower() if ch.isalnum())
+
+
+def match_device(want, available):
+    """Find the available device name that best matches a name from another program."""
+    if not want:
+        return None
+    w = _norm(want)
+    for name in available:
+        n = _norm(name)
+        if n and (n == w or n in w or w in n):
+            return name
+    return None
+
+
+def auto_setup(cfg, log=print):
+    """Pick audio devices and PTT to match the station's other programs.
+    Only fills in what the user hasn't set. Returns True if anything changed."""
+    changed = False
+    try:
+        ins = [n for _, n in list_audio_devices("in", int(cfg.get("rate", 48000)), refresh=False)]
+        outs = [n for _, n in list_audio_devices("out", int(cfg.get("rate", 48000)), refresh=False)]
+    except Exception:
+        ins, outs = [], []
+    setups = detect_station_setup()
+    for s in setups:
+        i, o = match_device(s["in_name"], ins), match_device(s["out_name"], outs)
+        if (i or o) and not cfg.get("in_dev") and not cfg.get("out_dev"):
+            cfg["in_dev"], cfg["out_dev"] = i, o
+            log("Using the same sound card as %s: in '%s', out '%s'" % (s["source"], i or "default", o or "default"))
+            changed = True
+        if s["ptt"] and not cfg.get("ptt_from"):
+            cfg["ptt_line"] = s["ptt"] if s["ptt"] in ("RTS", "DTR") else ""
+            cfg["port"] = s["port"] or cfg.get("port", "")
+            cfg["ptt_from"] = s["source"]
+            log("PTT: %s keys the radio by %s%s; HFLink will do the same (through flrig when it can)." % (
+                s["source"], s["ptt"], (" on " + s["port"]) if s["port"] else ""))
+            changed = True
+        if cfg.get("in_dev") and cfg.get("ptt_from"):
+            break
+    if not cfg.get("in_dev") and not cfg.get("out_dev"):
+        # nothing to copy from: prefer a radio sound card over the PC's own speakers/mic
+        def radio(names):
+            for n in names:
+                if any(h in n.lower() for h in RADIO_AUDIO_HINTS):
+                    return n
+            return None
+        i, o = radio(ins), radio(outs)
+        if i or o:
+            cfg["in_dev"], cfg["out_dev"] = i, o
+            log("Using the radio sound card: in '%s', out '%s'" % (i or "default", o or "default"))
+            changed = True
+    return changed
+
+
+class PTT:
+    """Keys the radio.
+    'auto' (default): through flrig (like other digital programs) PLUS, if the station's other
+    programs key by RTS/DTR on a serial port, the same line on the same port (opened only while
+    transmitting). VOX interfaces key themselves from the audio, so they work too.
+    'flrig', 'VOX', 'RTS', 'DTR': only that method."""
+
+    def __init__(self, cfg, log=print):
+        self.mode = cfg.get("ptt", "auto")
+        self.log = log
+        self.cfg = cfg
+        self.ser = None
+        self.line = None
+        self.flrig = None
+        self._closing = False
+        if self.mode in ("auto", "flrig"):
+            # connect in the background so audio/receive start right away even if flrig is busy
+            threading.Thread(target=self._connect, daemon=True).start()
+        if self.mode == "auto" and cfg.get("ptt_line") in ("RTS", "DTR") and cfg.get("port"):
+            self.line = cfg["ptt_line"]
+        elif self.mode in ("RTS", "DTR"):
+            self.line = self.mode
+
+    def _connect(self):
+        while not self._closing and self.flrig is None:
+            p, name = start_flrig(self.cfg, self.log)
+            if p:
+                self.flrig = p
+                info = flrig_info(p)
+                self.log("flrig connected: %s  %s  %s" % (name, _fmt_freq(info.get("freq")), info.get("mode") or ""))
+                warn = mode_warning(info.get("mode"))
+                if warn:
+                    self.log("WARNING: " + warn)
+                return
+            self.log("WARNING: flrig not reachable at %s:%s - will keep trying every 30 s." % (
+                self.cfg.get("flrig_host", "127.0.0.1"), self.cfg.get("flrig_port", 12345)))
+            for _ in range(30):
+                if self._closing:
+                    return
+                time.sleep(1)
+
+    def set(self, on):
+        if self.flrig is not None:
+            try:
+                self.flrig.rig.set_ptt(1 if on else 0)
+            except Exception as e:
+                self.log("flrig PTT error: %s" % e)
+                if on:          # flrig may have restarted: reconnect for next time
+                    self.flrig = flrig_probe(self.cfg)[0] or self.flrig
+        if self.line:
+            try:
+                if on:
+                    self.ser = open_serial_quiet(self.cfg["port"])
+                    setattr(self.ser, self.line.lower(), True)
+                elif self.ser is not None:
+                    self.ser.rts = False
+                    self.ser.dtr = False
+                    self.ser.close()
+                    self.ser = None
+            except Exception as e:
+                if on:
+                    self.log("PTT %s on %s not available (%s) - flrig/VOX keys the radio" % (
+                        self.line, self.cfg.get("port"), e))
+
+    def mode_now(self):
+        if self.flrig is not None:
+            try:
+                return str(self.flrig.rig.get_mode())
+            except Exception:
+                return None
+        return None
+
+    def frequency(self):
+        if self.flrig is not None:
+            try:
+                return float(self.flrig.rig.get_vfo())
+            except Exception:
+                return None
+        return None
+
+    def close(self):
+        self._closing = True
+        self.set(False)
+
+
+# ------------------------------------------------------------------ audio driver
+class Decimator:
+    def __init__(self, factor):
+        from scipy.signal import firwin, lfilter_zi
+        self.f = factor
+        if factor > 1:
+            self.taps = firwin(16 * factor + 1, 3600 / (FS * factor / 2))
+            self.zi = lfilter_zi(self.taps, 1.0) * 0
+        self.phase = 0
+
+    def __call__(self, x):
+        if self.f == 1:
+            return x
+        from scipy.signal import lfilter
+        y, self.zi = lfilter(self.taps, 1.0, x, zi=self.zi)
+        out = y[self.phase::self.f]
+        self.phase = (self.phase - len(x)) % self.f
+        return out
+
+
+# ------------------------------------------------------------------ audio devices
+_SKIP_WORDS = ("sound mapper", "primary sound", "sysdefault", "dmix", "dsnoop", "surround", "front:",
+               "rear", "center_lfe", "iec958", "spdif", "upmix", "vdownmix", "lavrate",
+               "samplerate", "speex", "a52", "jack", "oss", "null")
+
+
+def _preferred_api(sd):
+    apis = sd.query_hostapis()
+    names = [a["name"] for a in apis]
+    order = {"win32": ["Windows WASAPI", "MME", "Windows DirectSound"],
+             "darwin": ["Core Audio"]}.get(sys.platform, ["ALSA", "PulseAudio"])
+    for n in order:
+        if n in names:
+            return names.index(n), apis
+    return 0, apis
+
+
+def _pa_refresh():
+    import sounddevice as sd
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+
+def list_audio_devices(kind, rate=48000, refresh=True):
+    """Devices that are plugged in and usable, default device first.
+    Returns a list of (display_text, device_name)."""
+    import sounddevice as sd
+    if refresh:
+        _pa_refresh()
+    api, apis = _preferred_api(sd)
+    devs = sd.query_devices()
+    key = "max_input_channels" if kind == "in" else "max_output_channels"
+    dflt = apis[api]["default_input_device" if kind == "in" else "default_output_device"]
+    out, seen = [], set()
+    for i, d in enumerate(devs):
+        if d["hostapi"] != api or d[key] < 1:
+            continue
+        name = d["name"].strip()
+        if name in seen or any(w in name.lower() for w in _SKIP_WORDS):
+            continue
+        if resolve_device(name, kind, rate) is None:
+            continue          # not plugged in, or can't be opened
+        seen.add(name)
+        out.append((i == dflt, name))
+    out.sort(key=lambda t: not t[0])        # default first, then the rest in system order
+    return [(("Default: " if isd else "") + n, n) for isd, n in out]
+
+
+def resolve_device(name, kind, rate=48000, refresh=False):
+    """Find a working PortAudio device for a saved device name.
+    Returns (index, extra_settings) or None.  name None/'' = system default."""
+    import sounddevice as sd
+    if refresh:
+        _pa_refresh()
+    devs = sd.query_devices()
+    apis = sd.query_hostapis()
+    key = "max_input_channels" if kind == "in" else "max_output_channels"
+    check = sd.check_input_settings if kind == "in" else sd.check_output_settings
+    if not name:
+        api, apis = _preferred_api(sd)
+        idx = apis[api]["default_input_device" if kind == "in" else "default_output_device"]
+        if idx is None or idx < 0:
+            return None
+        name = devs[idx]["name"].strip()
+    cands = []
+    for i, d in enumerate(devs):
+        if d[key] < 1:
+            continue
+        dn = d["name"].strip()
+        a = apis[d["hostapi"]]["name"]
+        same = dn == name or (a == "MME" and len(dn) >= 20 and name.startswith(dn))  # MME cuts names at 31 chars
+        if same:
+            # MME converts sample rates by itself, so on Windows it is the safest to open
+            rank = {"MME": 0, "Windows DirectSound": 1, "Windows WASAPI": 2}.get(a, 0)
+            cands.append((rank, i, a))
+    for _, i, a in sorted(cands):
+        extra = None
+        if a == "Windows WASAPI":
+            try:
+                extra = sd.WasapiSettings(auto_convert=True)
+            except Exception:
+                extra = None
+        try:
+            check(device=i, channels=1, samplerate=rate, extra_settings=extra)
+            return i, extra
+        except Exception:
+            continue
+    return None
+
+
+class AudioDriver(threading.Thread):
+    def __init__(self, engine, cfg, ui_q, cmd_q):
+        super().__init__(daemon=True)
+        self.engine, self.cfg, self.ui_q, self.cmd_q = engine, cfg, ui_q, cmd_q
+        self.running = True
+        self.rate = int(cfg.get("rate", 48000))
+        self.factor = self.rate // FS
+        self.rxq = queue.Queue()
+        self.out = np.zeros(0, np.float32)
+        self.out_lock = threading.Lock()
+        self.out_empty = threading.Event()
+        self.out_empty.set()
+        self.dial = None              # dial frequency (Hz) and mode from flrig, for tx_check
+        self.mode = None
+
+    def log(self, text):
+        self.ui_q.put(("log", dict(text=text)))
+
+    def _error(self, e):
+        import traceback
+        tb = traceback.format_exc().strip().splitlines()
+        self.log("INTERNAL ERROR (please report): %s | %s" % (e, " / ".join(tb[-3:])))
+
+    def _in_cb(self, indata, frames, t, status):
+        self.rxq.put(indata[:, 0].copy())
+
+    def _out_cb(self, outdata, frames, t, status):
+        with self.out_lock:
+            n = min(frames, len(self.out))
+            outdata[:n, 0] = self.out[:n]
+            outdata[n:, 0] = 0
+            self.out = self.out[n:]
+            if len(self.out) == 0:
+                self.out_empty.set()
+        for c in range(1, outdata.shape[1]):
+            outdata[:, c] = outdata[:, 0]
+
+    def run(self):
+        import sounddevice as sd
+        try:
+            self.ptt = PTT(self.cfg, self.log)
+        except Exception as e:
+            self.log("PTT setup failed: %s" % e)
+            self.ptt = None
+        dec = Decimator(self.factor)
+        try:
+            ind = self.cfg.get("in_dev")
+            outd = self.cfg.get("out_dev")
+            ind = None if isinstance(ind, int) else ind        # older settings stored numbers
+            outd = None if isinstance(outd, int) else outd
+            ri = resolve_device(ind, "in", self.rate, refresh=True)
+            ro = resolve_device(outd, "out", self.rate)
+            if ri is None:
+                raise RuntimeError("input '%s' is not plugged in or can't be opened" % (ind or "default"))
+            if ro is None:
+                raise RuntimeError("output '%s' is not plugged in or can't be opened" % (outd or "default"))
+            ins = sd.InputStream(device=ri[0], channels=1, samplerate=self.rate, extra_settings=ri[1],
+                                 blocksize=self.rate // 10, dtype="float32", callback=self._in_cb)
+            outs = sd.OutputStream(device=ro[0], channels=1, samplerate=self.rate, extra_settings=ro[1],
+                                   blocksize=self.rate // 50, dtype="float32", callback=self._out_cb)
+            self.log("Audio in:  %s" % sd.query_devices(ri[0])["name"])
+            self.log("Audio out: %s" % sd.query_devices(ro[0])["name"])
+            ins.start()
+            outs.start()
+        except Exception as e:
+            self.log("AUDIO ERROR: %s  -- open Settings and choose your sound card" % e)
+            if self.ptt:
+                self.ptt.close()
+            return
+        self.log("Audio running at %d Hz. Listening on 1500 Hz +/-250 Hz." % self.rate)
+        last_freq = 0
+        while self.running:
+            now = time.monotonic()
+            while True:
+                try:
+                    cmd, args = self.cmd_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    getattr(self.engine, "cmd_" + cmd)(*args)
+                except Exception as e:
+                    self.log("command %s failed: %s" % (cmd, e))
+            try:
+                x = self.rxq.get(timeout=0.05)
+                y = dec(x)
+                self.engine.feed(y, now)
+                if not self.cfg.get("low_power"):
+                    self._waterfall(y)
+            except queue.Empty:
+                pass
+            except Exception as e:            # never let one bad frame stop the receiver
+                self._error(e)
+            if self.ptt and self.ptt.flrig is not None and now - last_freq > (5 if self.cfg.get("low_power") else 2):
+                last_freq = now
+                f = self.ptt.frequency()
+                mode = self.ptt.mode_now()
+                self.dial, self.mode = f, mode
+                if f:
+                    self.ui_q.put(("freq", dict(hz=f, mode=mode or "")))
+                w = mode_warning(mode)
+                if w and w != getattr(self, "_mode_warned", None):
+                    self.log("WARNING: " + w)
+                self._mode_warned = w
+            try:
+                tx = self.engine.poll_tx(time.monotonic())
+                if tx is not None:
+                    self._transmit(tx)
+            except Exception as e:
+                self._error(e)
+                if self.ptt:
+                    self.ptt.set(False)
+                self.engine.tx_busy = False
+        if self.ptt:
+            self.ptt.close()
+        ins.stop()
+        outs.stop()
+
+    def _transmit(self, x8k):
+        from scipy.signal import resample_poly
+        # last check right before keying: the dial may have just been moved (FCC 97.305)
+        if self.ptt and self.ptt.flrig is not None:
+            f = self.ptt.frequency()
+            if f:
+                self.dial, self.mode = f, self.ptt.mode_now() or self.mode
+        if self.engine.policy:
+            pol, why = self.engine.policy(time.monotonic())
+            if pol == "block":
+                self.log("NOT TRANSMITTING: " + why)
+                self.engine.tx_done(time.monotonic())
+                return
+        if emergency_active(self.cfg):
+            emergency_log(self.cfg, "transmitted %.1f s, dial %s, mode %s" % (
+                len(x8k) / FS, _fmt_freq(self.dial) or "unknown", self.mode or "?"))
+        y = resample_poly(x8k, self.factor, 1) if self.factor > 1 else x8k
+        y = (y * float(self.cfg.get("tx_level", 0.5))).astype(np.float32)
+        lead = np.zeros(int(float(self.cfg.get("txdelay", 0.15)) * self.rate), np.float32)
+        if self.ptt:
+            self.ptt.set(True)
+        with self.out_lock:
+            self.out = np.concatenate([lead, y])
+            self.out_empty.clear()
+        self.out_empty.wait(timeout=len(y) / self.rate + 10)
+        time.sleep(0.05 + float(self.cfg.get("tail", 0.05)))
+        if self.ptt:
+            self.ptt.set(False)
+        while not self.rxq.empty():
+            self.rxq.get_nowait()
+        self.engine.tx_done(time.monotonic())
+
+    def set_freq(self, hz):
+        """Tune the radio through flrig (from the HFLink frequency dropdown)."""
+        def go():
+            try:
+                if self.ptt and self.ptt.flrig is not None:
+                    self.ptt.flrig.rig.set_vfo(float(hz))
+                    self.log("Tuned the radio to %.3f kHz through flrig" % (hz / 1000))
+                else:
+                    self.log("Can't tune: flrig isn't connected")
+            except Exception as e:
+                self.log("flrig couldn't tune to %.3f kHz: %s" % (hz / 1000, e))
+        threading.Thread(target=go, daemon=True).start()
+
+    def _waterfall(self, y):
+        if len(y) < 256:
+            return
+        S = np.abs(np.fft.rfft(y * np.hanning(len(y)), 1024))
+        f = np.fft.rfftfreq(1024, 1 / FS)
+        sel = (f >= 500) & (f < 2500)
+        self.ui_q.put(("wf", dict(row=20 * np.log10(S[sel] + 1e-9))))
+
+
+# ------------------------------------------------------------------ LAN test audio
+NET_MAGIC = b"HFLA"
+
+
+class NetAudioDriver(AudioDriver):
+    """LAN test mode: instead of a sound card and radio, transmit audio is sent over the
+    local network (UDP broadcast, or to listed IPs) and every other HFLink in LAN test mode
+    hears it, mixed with adjustable noise. No radio is keyed. Works with 2 or more PCs."""
+
+    def __init__(self, engine, cfg, ui_q, cmd_q):
+        super().__init__(engine, cfg, ui_q, cmd_q)
+        self.me = os.urandom(4)
+        self.port = int(cfg.get("net_port", 47011) or 47011)
+        peers = [p.strip() for p in str(cfg.get("net_peers", "") or "").split(",") if p.strip()]
+        self.dests = [((p.split(":")[0], int(p.split(":")[1])) if ":" in p else (p, self.port))
+                      for p in peers] or [("255.255.255.255", self.port)]
+        self.bufs = {}                  # sender id -> deque of received samples
+        self.blk = threading.Lock()
+        snr = str(cfg.get("net_snr", "")).strip()
+        self.sigma = 0.0
+        if snr not in ("", "off", "none"):
+            ps = AMP_FSK ** 2 / 2
+            self.sigma = math.sqrt(ps / (10 ** (float(snr) / 10) * 2500 / 4000))
+        self.rng = np.random.default_rng()
+        self.ptt = None
+
+    def _rx_thread(self, sock):
+        while self.running:
+            try:
+                data, addr = sock.recvfrom(4096)
+            except OSError:
+                continue
+            if len(data) < 12 or data[:4] != NET_MAGIC or data[4:8] == self.me:
+                continue
+            x = np.frombuffer(data[12:], dtype="<i2").astype(np.float32) / 32767.0
+            with self.blk:
+                self.bufs.setdefault(data[4:8], deque()).extend(x.tolist())
+
+    def _mix(self, n):
+        out = self.rng.normal(0, self.sigma, n).astype(np.float32) if self.sigma else np.zeros(n, np.float32)
+        with self.blk:
+            for k in list(self.bufs):
+                b = self.bufs[k]
+                m = min(n, len(b))
+                if m:
+                    out[:m] += np.array([b.popleft() for _ in range(m)], np.float32)
+                if len(b) > FS:              # sender's clock runs a bit fast: drop the excess
+                    for _ in range(len(b) - FS // 4):
+                        b.popleft()
+        return out
+
+    def _send(self, sock, x, seq):
+        pkt = NET_MAGIC + self.me + struct.pack("<I", seq) + \
+            (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
+        for d in self.dests:
+            try:
+                sock.sendto(pkt, d)
+            except OSError as e:
+                if seq == 0:
+                    self.log("LAN send to %s failed: %s" % (d[0], e))
+
+    def run(self):
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.5)
+        try:
+            sock.bind(("", self.port))
+        except OSError as e:
+            self.log("LAN TEST ERROR: can't use UDP port %d (%s). Is another HFLink open on this PC?"
+                     % (self.port, e))
+            return
+        threading.Thread(target=self._rx_thread, args=(sock,), daemon=True).start()
+        self.log("LAN TEST MODE: no radio is used. Sending to %s, port %d, noise %s." % (
+            "the whole network" if self.dests[0][0] == "255.255.255.255" else ", ".join(d[0] for d in self.dests),
+            self.port, ("SNR %s dB" % self.cfg.get("net_snr")) if self.sigma else "off"))
+        self.log("If Windows asks about network access for Python, click Allow (Private networks).")
+        n = FS // 10
+        t_next = time.monotonic()
+        seq = 0
+        tx = None
+        last_hello = 0.0
+        while self.running:
+            while True:
+                try:
+                    cmd, args = self.cmd_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    getattr(self.engine, "cmd_" + cmd)(*args)
+                except Exception as e:
+                    self.log("command %s failed: %s" % (cmd, e))
+            t_next += 0.1
+            d = t_next - time.monotonic()
+            if d > 0:
+                time.sleep(d)
+            elif d < -1.0:
+                t_next = time.monotonic()      # fell behind (PC busy): resync
+            now = time.monotonic()
+            if now - last_hello > 2.0:         # let a band simulator know we're here
+                last_hello = now
+                hello = json.dumps(dict(call=self.cfg.get("call", "N0CALL"), port=self.port,
+                                        noise=str(self.cfg.get("net_snr", "")).strip(),
+                                        version=VERSION)).encode()
+                for dd in self.dests:
+                    try:
+                        sock.sendto(b"HFLH" + self.me + hello, dd)
+                    except OSError:
+                        pass
+            y = self._mix(n)
+            if tx is None:
+                try:
+                    self.engine.feed(y, now)
+                    if not self.cfg.get("low_power"):
+                        self._waterfall(y)
+                    a = self.engine.poll_tx(now)
+                except Exception as e:
+                    self._error(e)
+                    self.engine.tx_busy = False
+                    a = None
+                if a is not None:
+                    lead = np.zeros(int(float(self.cfg.get("txdelay", 0.15)) * FS), np.float32)
+                    tx = [np.concatenate([lead, a]), 0]
+            if tx is not None:                 # stream our transmission in real time
+                a, p = tx
+                self._send(sock, a[p:p + n], seq)
+                seq += 1
+                p += n
+                if p >= len(a):
+                    tx = None
+                    with self.blk:              # half duplex: forget what arrived while we sent
+                        self.bufs.clear()
+                    self.engine.tx_done(time.monotonic())
+                else:
+                    tx[1] = p
+        sock.close()
+
+
+# ------------------------------------------------------------------ group roster (CSV)
+def parse_roster_csv(path):
+    """Read a group roster CSV (any column order). Needs a 'Callsign' column;
+    uses Region, Name, Role, Tier, State/Province, GRID6 when present.
+    Returns list of dicts, duplicates removed, file order kept."""
+    import csv
+    with open(path, newline="", encoding="utf-8-sig", errors="replace") as f:
+        rows = list(csv.reader(f))
+    hi = None
+    for i, r in enumerate(rows[:20]):
+        if any(c.strip().lower() in ("callsign", "call sign", "call") for c in r):
+            hi = i
+            break
+    if hi is None:
+        raise ValueError("no 'Callsign' column found")
+    head = [c.strip().lower() for c in rows[hi]]
+
+    def col(*names):
+        for n in names:
+            if n in head:
+                return head.index(n)
+        return None
+    ci = col("callsign", "call sign", "call")
+    cols = dict(region=col("region", "net", "group"), name=col("name", "first name"), role=col("role"),
+                tier=col("tier"), state=col("state/province", "state", "province"),
+                grid=col("grid6", "grid", "grid square", "locator"))
+    out, seen = [], set()
+    for r in rows[hi + 1:]:
+        if ci >= len(r):
+            continue
+        call = valid_call(r[ci])
+        if not call or call in seen:
+            continue
+        seen.add(call)
+        d = dict(call=call)
+        for k, j in cols.items():
+            d[k] = r[j].strip() if j is not None and j < len(r) else ""
+        out.append(d)
+    return out
+
+
+def rollcall_order(stations):
+    """Hubs first, then alternate hubs, then everyone else in file order."""
+    rank = {"hub": 0, "alt-hub": 1}
+    return [d["call"] for d in sorted(stations, key=lambda d: rank.get(d.get("role", "").lower(), 2))]
+
+
+# ------------------------------------------------------------------ settings
+CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")
+DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
+                low_power=False, auto_setup_done=False,
+                flrig_host="127.0.0.1", flrig_port=12345, port="COM3",
+                txdelay=0.15, tail=0.05, tx_level=0.5, start_level=2, max_level=8, levels_version=2, ptt_ok=False,
+                flrig_autostart=True, flrig_path="",
+                resp_timeout=5.0, idle_disc_min=15, auto_checkin=True, rc_reports=True, checkin_text="",
+                id_interval_min=10, id_at_end=True, freqs="", js8_enabled=True, js8_group="@HFLINK",
+                js8_host="127.0.0.1", js8_port=2442, auto_hfl=True, js8_timing=True, callout_remind_min=0,
+                callout_auto_min=0, ask_callout_qsy=True, callout_after_missed=True,
+                rollcall_text="Stations please check in", open_slots=7, roster=[],
+                audio_mode="card", net_snr="10", net_peers="", net_port=47011,
+                license_class="General", freq_unknown="block",
+                emergency_until=0, emergency_basis="",
+                network=False, max_hops=3, group=[], rc_list="Heard stations",
+                rx_dir=os.path.join(os.path.expanduser("~"), "HFLink", "received"))
+
+
+def load_cfg():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CFG_PATH) as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    cfg["emergency_until"] = 0      # an emergency override never survives a restart: re-acknowledge
+    if cfg.get("ptt") == "flrig" and not cfg.get("ptt_v2"):   # older versions: switch to auto (still flrig)
+        cfg["ptt"] = "auto"
+    cfg["ptt_v2"] = True
+    if cfg.get("levels_version") != 2:      # settings from the old 5-level version
+        cfg["max_level"] = NLEVELS
+        cfg["levels_version"] = 2
+    return cfg
+
+
+def save_cfg(cfg):
+    with open(CFG_PATH, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
+# ------------------------------------------------------------------ GUI
+def _size(n):
+    return "%d bytes" % n if n < 2000 else ("%.1f kB" % (n / 1000) if n < 2e6 else "%.1f MB" % (n / 1e6))
+
+
+def _dur(sec):
+    return "%.0f s" % sec if sec < 90 else ("%.0f min" % (sec / 60) if sec < 5400 else "%.1f h" % (sec / 3600))
+
+
+BG, PANEL, FG, DIM, ACC, ENTRY = "#16181c", "#1f2228", "#c8ccd2", "#7c838d", "#d08a2e", "#262a31"
+GREEN, RED, BLUE = "#5fae6a", "#c0504a", "#5a8fc8"
+
+
+class App:
+    def __init__(self):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk = tk, ttk
+        self.cfg = load_cfg()
+        self._last_user = time.monotonic()
+        self.ui_q, self.cmd_q = queue.Queue(), queue.Queue()
+        self.root = tk.Tk()
+        self.root.title("%s %s  -  %s" % (APP, VERSION, self.cfg["call"]))
+        self.root.configure(bg=BG)
+        self.root.geometry("1220x760")
+        self._style()
+        self._build()
+        self.wf = np.zeros((110, 256))
+        self.engine = None
+        self.driver = None
+        self._last_wf = 0.0
+        self._last_user = time.monotonic()
+        if not self.cfg.get("auto_setup_done"):
+            # match the station's other programs (WSJT-X / JS8Call / fldigi): sound card + PTT
+            try:
+                auto_setup(self.cfg, self.log)
+            except Exception as e:
+                self.log("Auto setup skipped: %s" % e)
+            self.cfg["auto_setup_done"] = True
+            save_cfg(self.cfg)
+        self._start()
+        if self.cfg.get("low_power"):
+            self.wf_c.create_text(10, 50, anchor="w", fill=DIM, font=("Segoe UI", 10),
+                                  text="Waterfall off (Low power mode)")
+        self._lan_look()
+        lic_key = "%s|%s" % (self.cfg.get("call"), country(self.cfg))
+        if (canadian_call(self.cfg.get("call")) != is_canada(self.cfg) and self.cfg.get("call") != "N0CALL"
+                and self.cfg.get("lic_ok") != lic_key):
+            self.root.after(1200, lambda: self._ask(
+                "lic", "Check your licence setting",
+                "Your callsign %s looks %s, but Settings > Country rules is '%s'.\n\nHFLink applies %s rules from "
+                "that setting. If you're operating under the other country's licence (for example under a "
+                "reciprocal agreement), this is fine; otherwise please correct it." % (
+                    self.cfg.get("call"), "Canadian" if canadian_call(self.cfg.get("call")) else "US",
+                    COUNTRIES[country(self.cfg)]["name"], "Canadian (ISED)" if is_canada(self.cfg) else "US (FCC)"),
+                [("Open Settings", self.settings),
+                 ("It's correct", lambda: (self.cfg.__setitem__("lic_ok", lic_key), save_cfg(self.cfg)))]))
+        if self.cfg.get("audio_mode") == "lan" and "--setup-ptt" not in sys.argv:
+            self.root.after(800, lambda: self._ask(
+                "lan", "LAN test mode is on",
+                "HFLink is in LAN TEST MODE: everything goes over your computer network, NOT over the radio.\n\n"
+                "For real on-air operation, switch to Radio.",
+                [("Switch to Radio now", self._to_radio), ("Stay in LAN test", None)]))
+        self.root.after(100, self._poll)
+        self.root.protocol("WM_DELETE_WINDOW", self._quit)
+        self._first_run = self.cfg["call"] == "N0CALL"
+        if "--setup-ptt" in sys.argv:
+            self.root.after(500, self.ptt_wizard)
+        elif self._first_run:
+            self.root.after(300, self.settings)
+
+    def _style(self):
+        s = self.ttk.Style()
+        s.theme_use("clam")
+        s.configure(".", background=BG, foreground=FG, fieldbackground=ENTRY, bordercolor=PANEL,
+                    lightcolor=PANEL, darkcolor=PANEL, troughcolor=PANEL, font=("Segoe UI", 10))
+        s.configure("TButton", background=PANEL, foreground=FG, padding=5)
+        s.map("TButton", background=[("active", "#2c3038")])
+        s.configure("TEntry", fieldbackground=ENTRY, foreground=FG, insertcolor=FG)
+        s.configure("TCombobox", fieldbackground=ENTRY, foreground=FG, background=PANEL, arrowcolor=FG)
+        s.map("TCombobox", fieldbackground=[("readonly", ENTRY)], foreground=[("readonly", FG)])
+        s.configure("Horizontal.TProgressbar", background=ACC, troughcolor=PANEL)
+        s.configure("TLabel", background=BG, foreground=FG)
+        s.configure("Dim.TLabel", foreground=DIM)
+        s.configure("Treeview", background=ENTRY, fieldbackground=ENTRY, foreground=FG, rowheight=22)
+        s.configure("Treeview.Heading", background=PANEL, foreground=FG)
+        s.map("Treeview", background=[("selected", "#2c4a6e")], foreground=[("selected", "white")])
+        self.root.option_add("*TCombobox*Listbox.background", ENTRY)
+        self.root.option_add("*TCombobox*Listbox.foreground", FG)
+
+    def _build(self):
+        tk, ttk = self.tk, self.ttk
+        top = ttk.Frame(self.root, padding=6)
+        top.pack(fill="x")
+        self.ttk.Style().configure("Tool.TButton", padding=(6, 3))
+        _B = ttk.Button
+
+        class _TB(_B):            # compact toolbar buttons, sized to their text
+            def __init__(s2, master=None, **kw):
+                kw.setdefault("style", "Tool.TButton")
+                kw.setdefault("width", len(kw.get("text", "")) + 1)
+                _B.__init__(s2, master, **kw)
+        ttk = type("T", (), {"Button": _TB, "Entry": ttk.Entry, "Label": ttk.Label, "Frame": ttk.Frame})
+        ttk.Label(top, text="Call:").pack(side="left")
+        self.call_e = ttk.Entry(top, width=12)
+        self.call_e.pack(side="left", padx=4)
+        ttk.Button(top, text="Connect", command=self.connect).pack(side="left", padx=2)
+        ttk.Button(top, text="Disconnect", command=lambda: self.cmd("disconnect", time.monotonic())).pack(side="left", padx=2)
+        ttk.Button(top, text="Abort", command=lambda: self.cmd("abort", time.monotonic())).pack(side="left", padx=2)
+        ttk.Button(top, text="HFL? Roll Call", command=self.rollcall).pack(side="left", padx=(14, 2))
+        ttk.Button(top, text="Call Out", command=self.callout).pack(side="left", padx=2)
+        ttk.Button(top, text="Find", command=self.find).pack(side="left", padx=2)
+        self.emg_b = tk.Button(top, text="EMERGENCY", command=self.emergency, relief="flat", bd=0, padx=10,
+                               font=("Segoe UI", 10, "bold"), bg="#5a1f1c", fg="#f0d0cc",
+                               activebackground="#7a2a26", activeforeground="white")
+        self.emg_b.pack(side="left", padx=(14, 2))
+        ttk.Button(top, text="Settings", command=self.settings).pack(side="right")
+        ttk = self.ttk
+        self.net_b = tk.Button(top, command=self.toggle_net, relief="flat", font=("Segoe UI", 10, "bold"),
+                               padx=10, activebackground=PANEL, bd=0)
+        self.net_b.pack(side="right", padx=8)
+        self._top_pending = True
+
+        bn = ttk.Frame(self.root, padding=(6, 0))       # full-width warning banners (empty = no height)
+        bn.pack(fill="x")
+        st = ttk.Frame(self.root, padding=(6, 0))
+        st.pack(fill="x")
+        self.ptt_l = tk.Label(st, text=" RX ", bg=GREEN, fg=BG, font=("Segoe UI", 10, "bold"))
+        self.ptt_l.pack(side="left")
+        self.emg_l = tk.Label(bn, text="", bg=RED, fg="white", font=("Segoe UI", 11, "bold"))
+        self.lan_l = tk.Label(bn, text="", bg="#7a4a12", fg="white", font=("Segoe UI", 11, "bold"))
+        self.status_l = ttk.Label(st, text="idle")
+        self.status_l.pack(side="left", padx=10)
+        self.lp_b = tk.Button(st, command=self.toggle_lp, relief="flat", font=("Segoe UI", 9, "bold"),
+                              padx=8, activebackground=PANEL, bd=0)
+        self.lp_b.pack(side="right", padx=2)
+        self._net_look()
+        self.freq_l = ttk.Label(st, text="", style="Dim.TLabel")
+        self.freq_l.pack(side="right", padx=6)
+        self.freq_v = tk.StringVar(value="")
+        self.freq_cb = ttk.Combobox(st, textvariable=self.freq_v, width=11, state="readonly")
+        self.freq_cb.pack(side="right", padx=(2, 0))
+        self.freq_cb.bind("<<ComboboxSelected>>", lambda e: self._pick_freq())
+        ttk.Label(st, text="Freq (MHz):", style="Dim.TLabel").pack(side="right")
+        self._freq_values()
+        self.js8_l = ttk.Label(st, text="", style="Dim.TLabel")
+        self.js8_l.pack(side="right", padx=8)
+        self.prog = ttk.Progressbar(st, length=180, mode="determinate")
+        self.prog.pack(side="right", padx=10)
+
+        self.wf_c = tk.Canvas(self.root, height=110, bg="black", highlightthickness=0)
+        self.wf_c.pack(fill="x", padx=6, pady=4)
+        self.wf_img = None
+
+        mid = ttk.Frame(self.root)
+        mid.pack(fill="both", expand=True, padx=6)
+        left = ttk.Frame(mid)
+        left.pack(side="left", fill="both", expand=True)
+        self.chat = tk.Text(left, bg=PANEL, fg=FG, insertbackground=FG, wrap="word", relief="flat",
+                            font=("Consolas", 11), state="disabled")
+        self.chat.pack(fill="both", expand=True)
+        for tag, col in (("me", ACC), ("peer", BLUE), ("sys", DIM), ("err", RED), ("ok", GREEN)):
+            self.chat.tag_configure(tag, foreground=col)
+        bot = ttk.Frame(left)
+        bot.pack(fill="x", pady=4)
+        self.msg_e = ttk.Entry(bot)
+        self.msg_e.pack(side="left", fill="x", expand=True)
+        self.msg_e.bind("<Return>", lambda e: self.send())
+        ttk.Button(bot, text="Send", command=self.send).pack(side="left", padx=2)
+        ttk.Button(bot, text="New Message / Attach", command=self.compose).pack(side="left", padx=2)
+        ttk.Button(bot, text="Broadcast", command=self.broadcast).pack(side="left", padx=2)
+        ttk.Button(bot, text="Meet me on...", command=self.meet).pack(side="left", padx=2)
+        ttk.Button(bot, text="Received files", command=self.open_rx_dir).pack(side="left", padx=(10, 2))
+        self.outbox_b = ttk.Button(bot, text="Outbox (0)", command=self.outbox_window)
+        self.outbox_b.pack(side="left", padx=2)
+        for w in bot.winfo_children():          # compact, sized to their text
+            if isinstance(w, ttk.Button):
+                w.configure(style="Tool.TButton", width=0)
+
+        right = ttk.Frame(mid, width=300)
+        right.pack(side="left", fill="y", padx=(6, 0))
+        lf = ttk.Frame(right)
+        lf.pack(fill="x")
+        ttk.Label(lf, text="Roll call list:", style="Dim.TLabel").pack(side="left")
+        self.list_v = tk.StringVar(value=self.cfg.get("rc_list", "Heard stations"))
+        self.list_cb = ttk.Combobox(lf, textvariable=self.list_v, state="readonly", width=16)
+        self.list_cb.pack(side="left", padx=4)
+        self.list_cb.bind("<<ComboboxSelected>>", lambda e: self._list_changed())
+        ttk.Button(lf, text="Import CSV", command=self.import_csv).pack(side="right")
+        self._list_values()
+        self.heard = tk.Listbox(right, bg=PANEL, fg=FG, selectbackground="#33373f", relief="flat",
+                                width=48, height=13, font=("Consolas", 10))
+        self.heard.pack(fill="x")
+        self.heard.bind("<Double-Button-1>", self._pick_heard)
+        rb = ttk.Frame(right)
+        rb.pack(fill="x", pady=(2, 0))
+        ttk.Button(rb, text="Forget selected", command=self._forget).pack(side="left")
+        ttk.Button(rb, text="Move up", command=lambda: self._move(-1)).pack(side="left", padx=2)
+        ttk.Button(rb, text="Move down", command=lambda: self._move(1)).pack(side="left")
+        ttk.Label(right, text="Log", style="Dim.TLabel").pack(anchor="w", pady=(6, 0))
+        self.log_t = tk.Text(right, bg=PANEL, fg=DIM, relief="flat", width=48, font=("Consolas", 9), state="disabled")
+        self.log_t.pack(fill="both", expand=True)
+        self.heard_calls = {}
+        self._draw_roster()
+
+    # ---------------------------------------------------------- helpers
+    def cmd(self, name, *args):
+        self.cmd_q.put((name, args))
+
+    def _file_log(self, kind, text):
+        """Everything shown is also saved: HFLink/logs/YYYY-MM-DD.txt (local time)."""
+        try:
+            d = os.path.join(app_home(self.cfg), "logs")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, time.strftime("%Y-%m-%d") + ".txt"), "a", encoding="utf-8") as f:
+                f.write("%s %s %s\n" % (time.strftime("%H:%M:%S"), kind, text))
+        except OSError:
+            pass
+
+    def write(self, text, tag="sys"):
+        self._file_log("MSG", text)
+        self.chat.configure(state="normal")
+        self.chat.insert("end", time.strftime("%H:%M ") + text + "\n", tag)
+        self.chat.see("end")
+        self.chat.configure(state="disabled")
+
+    def log(self, text):
+        self._file_log("LOG", text)
+        self.log_t.configure(state="normal")
+        self.log_t.insert("end", time.strftime("%H:%M:%S ") + text + "\n")
+        self.log_t.see("end")
+        if int(self.log_t.index("end").split(".")[0]) > 600:
+            self.log_t.delete("1.0", "100.0")
+        self.log_t.configure(state="disabled")
+
+    def attended(self):
+        """HFLink never decides whether the operator is at the station (see tx_check)."""
+        return True
+
+    def _start(self):
+        def emit(ev, **kw):
+            self.ui_q.put((ev, kw))
+        self.engine = Engine(self.cfg, emit)
+        self.engine.policy = lambda now: tx_check(self.cfg, getattr(self.driver, "dial", None),
+                                                  getattr(self.driver, "mode", None), self.attended())
+        cls = NetAudioDriver if self.cfg.get("audio_mode") == "lan" else AudioDriver
+        self.driver = cls(self.engine, self.cfg, self.ui_q, self.cmd_q)
+        if self.cfg.get("audio_mode") == "lan":
+            self.engine.set_band(str(self.cfg.get("lan_band") or "LAN"))
+        elif self.cfg.get("js8_enabled", True):
+            self.js8 = JS8Link(self.cfg, log=lambda t: self.ui_q.put(("log", dict(text=t))))
+            self.engine.js8 = self.js8
+        seed = self.cfg.pop("heard_seed", None)          # from the Virtual Net: a warmed-up network
+        if seed:
+            save_cfg(self.cfg)
+            self.engine.seed_heard(seed, time.monotonic())
+        self.driver.start()
+
+    # ---------------------------------------------------------- prompts
+    def _ask(self, key, title, text, buttons):
+        """Non-blocking prompt; only one window per key at a time."""
+        tk, ttk = self.tk, self.ttk
+        self._asks = getattr(self, "_asks", {})
+        w = self._asks.get(key)
+        if w is not None and w.winfo_exists():
+            return
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.attributes("-topmost", True)
+        self._asks[key] = win
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        tk.Label(f, text=title, bg=BG, fg=ACC, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(f, text=text, wraplength=520, justify="left").pack(anchor="w", pady=(6, 12))
+        bf = ttk.Frame(f)
+        bf.pack(anchor="e")
+
+        def mk(cmd):
+            def run():
+                win.destroy()
+                if cmd:
+                    cmd()
+            return run
+        for label, cmd in buttons:
+            ttk.Button(bf, text=label, command=mk(cmd)).pack(side="left", padx=3)
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+
+    def _to_radio(self):
+        self.cfg["audio_mode"] = "card"
+        save_cfg(self.cfg)
+        self.write("Switched to Radio (sound card).", "sys")
+        self._restart()
+
+    def outbox_window(self):
+        tk, ttk = self.tk, self.ttk
+        w = getattr(self, "_outbox_win", None)
+        if w is not None and w.winfo_exists():
+            w.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Outbox")
+        win.configure(bg=BG)
+        win.geometry("760x320")
+        self._outbox_win = win
+        tree = ttk.Treeview(win, columns=("desc", "status"), show="headings", height=10)
+        tree.heading("desc", text="Message")
+        tree.heading("status", text="Status")
+        tree.column("desc", width=380)
+        tree.column("status", width=340)
+        tree.pack(fill="both", expand=True, padx=8, pady=8)
+        self._outbox_tree = tree
+        bf = ttk.Frame(win)
+        bf.pack(fill="x", padx=8, pady=(0, 8))
+
+        def sel():
+            return [int(i) for i in tree.selection()]
+        ttk.Button(bf, text="Retry selected", command=lambda: [self.cmd("retry", o, time.monotonic()) for o in sel()]
+                   ).pack(side="left")
+        ttk.Button(bf, text="Delete selected", command=lambda: [self.cmd("delete", o, 0) for o in sel()]
+                   ).pack(side="left", padx=4)
+        ttk.Label(bf, text="Nothing is ever dropped: failed messages stay here until you retry or delete them.",
+                  style="Dim.TLabel").pack(side="left", padx=10)
+        self._fill_outbox(getattr(self, "_outbox_rows", []))
+
+    def _fill_outbox(self, rows):
+        self._outbox_rows = rows
+        nfail = sum(1 for r in rows if r["status"].startswith("FAILED"))
+        self.outbox_b.configure(text="Outbox (%d%s)" % (len(rows), ", %d failed" % nfail if nfail else ""))
+        tree = getattr(self, "_outbox_tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        tree.delete(*tree.get_children())
+        for r in rows:
+            tree.insert("", "end", iid=str(r["oid"]), values=(r["desc"], r["status"]))
+
+    # ---------------------------------------------------------- emergency override
+    def _emg_log(self, text):
+        return emergency_log(self.cfg, text)
+
+    def _emg_look(self):
+        if emergency_active(self.cfg):
+            if float(self.cfg["emergency_until"]) == -1:
+                self.emg_l.configure(text=" EMERGENCY OVERRIDE (%s) - until you end it " % (
+                    self.cfg.get("emergency_basis", "?")))
+            else:
+                left = float(self.cfg["emergency_until"]) - time.time()
+                self.emg_l.configure(text=" EMERGENCY OVERRIDE (%s) - %d:%02d left " % (
+                    self.cfg.get("emergency_basis", "?"), left // 60, left % 60))
+            if not self.emg_l.winfo_ismapped():
+                self.emg_l.pack(fill="x", pady=(0, 3))
+            self.emg_b.configure(text="END EMERGENCY", bg=RED, fg="white")
+        else:
+            if self.cfg.get("emergency_until"):
+                self.cfg["emergency_until"] = 0
+                save_cfg(self.cfg)
+                self._emg_log("emergency override ended (expired)")
+                self.write("Emergency override ended. Normal %s limits are back in force." % COUNTRIES[country(self.cfg)]["short"], "sys")
+            if self.emg_l.winfo_ismapped():
+                self.emg_l.pack_forget()
+            self.emg_b.configure(text="EMERGENCY", bg="#5a1f1c", fg="#f0d0cc")
+
+    def rules_window(self, c=None):
+        tk, ttk = self.tk, self.ttk
+        c = c or country(self.cfg)
+        win = tk.Toplevel(self.root)
+        win.title("Rules HFLink follows - %s" % COUNTRIES[c]["name"])
+        win.configure(bg=BG)
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        tk.Label(f, text=COUNTRIES[c]["name"], bg=BG, fg=ACC, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(f, text="The radio protocol is the same in every country; only these checks and citations "
+                          "change. The control operator is responsible for the station.",
+                  style="Dim.TLabel", wraplength=640).pack(anchor="w", pady=(2, 8))
+        for rule, what in RULES_TEXT[c]:
+            tk.Label(f, text=rule, bg=BG, fg=FG, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(4, 0))
+            ttk.Label(f, text=what, wraplength=640, justify="left").pack(anchor="w", padx=(12, 0))
+        ttk.Button(f, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
+
+    def emergency(self):
+        tk, ttk = self.tk, self.ttk
+        if emergency_active(self.cfg):
+            self.cfg["emergency_until"] = 0
+            save_cfg(self.cfg)
+            self._emg_log("emergency override ended by operator")
+            self.write("Emergency override ended. Normal %s limits are back in force." % COUNTRIES[country(self.cfg)]["short"], "sys")
+            self._emg_look()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Emergency traffic override")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.grab_set()
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        tk.Label(f, text="WARNING", bg=BG, fg=RED, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(f, wraplength=640, justify="left", text=(
+            "This lifts HFLink's limits on band segments, license-class privileges and unattended operation. "
+            "Transmitting outside your privileges VIOLATES national and international rules (%s, the ITU Radio "
+            "Regulations, and the rules of other countries) and can bring enforcement action, " % (
+                "FCC Part 97" if not is_canada(self.cfg) else "the Canadian Radiocommunication Regulations and RBR-4") +
+            "UNLESS one of the emergency provisions below truly applies to you right now.\n\n"
+            "These provisions cover real emergencies only, not drills, nets or exercises. Use normal frequencies "
+            "and privileges first whenever they work. Station identification is still sent. "
+            "The start, the provision you choose, and the end are recorded in "
+            "emergency_log.txt.")).pack(anchor="w", pady=(4, 10))
+        ttk.Label(f, text="Which provision applies? (required)").pack(anchor="w")
+        basis = tk.StringVar(value="")
+        for k in COUNTRIES[country(self.cfg)]["emergency"]:
+            txt = EMERGENCY_BASES[k]
+            tk.Radiobutton(f, text=txt, variable=basis, value=k, wraplength=620, justify="left", anchor="w",
+                           bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG, activeforeground=FG,
+                           font=("Segoe UI", 10)).pack(anchor="w", pady=2, fill="x")
+        row = ttk.Frame(f)
+        row.pack(anchor="w", pady=(10, 2))
+        ttk.Label(row, text="Override for").pack(side="left")
+        dur = tk.StringVar(value="30 min")
+        ttk.Combobox(row, textvariable=dur, values=["15 min", "30 min", "60 min", "120 min", "until I end it"],
+                     width=14, state="readonly").pack(side="left", padx=4)
+        ttk.Label(row, text="(timed overrides end by themselves; any can be ended sooner)").pack(side="left")
+        row2 = ttk.Frame(f)
+        row2.pack(anchor="w", pady=(8, 2))
+        ttk.Label(row2, text='To confirm, type EMERGENCY:').pack(side="left")
+        conf = tk.StringVar()
+        ttk.Entry(row2, textvariable=conf, width=14).pack(side="left", padx=6)
+        msg = ttk.Label(f, text="", foreground=RED)
+        msg.pack(anchor="w")
+
+        def go():
+            if basis.get() not in EMERGENCY_BASES:
+                msg.configure(text="Choose the provision that applies.")
+                return
+            if conf.get().strip().upper() != "EMERGENCY":
+                msg.configure(text="Type EMERGENCY to confirm.")
+                return
+            if dur.get().startswith("until"):
+                self.cfg["emergency_until"] = -1
+                how = "until ended by the operator"
+            else:
+                mins = float(dur.get().split()[0])
+                self.cfg["emergency_until"] = time.time() + 60 * mins
+                how = "for %g min" % mins
+            self.cfg["emergency_basis"] = basis.get()
+            save_cfg(self.cfg)
+            p = self._emg_log("EMERGENCY OVERRIDE STARTED %s under %s" % (how, EMERGENCY_BASES[basis.get()]))
+            self.write("EMERGENCY OVERRIDE active %s under %s. Logged to %s" % (how, basis.get(), p), "err")
+            win.destroy()
+            self._emg_look()
+
+        bb = ttk.Frame(f)
+        bb.pack(anchor="e", pady=(10, 0))
+        ttk.Button(bb, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        ttk.Button(bb, text="I understand - start override", command=go).pack(side="left")
+
+
+    def _lan_look(self):
+        if self.cfg.get("audio_mode") == "lan":
+            self.freq_l.configure(text="LAN TEST MODE (no radio)  noise: %s" % (
+                ("SNR %s dB" % self.cfg.get("net_snr")) if str(self.cfg.get("net_snr", "")).strip() else "off"),
+                foreground=ACC)
+            self.lan_l.configure(text=" LAN TEST MODE - NOT ON THE AIR (Settings > Audio goes to: Radio) ")
+            if not self.lan_l.winfo_ismapped():
+                self.lan_l.pack(fill="x", pady=(0, 3))
+        else:
+            self.freq_l.configure(text="", foreground=DIM)
+            if self.lan_l.winfo_ismapped():
+                self.lan_l.pack_forget()
+
+    def _restart(self):
+        self._stop_driver()
+        self.root.title("%s %s  -  %s" % (APP, VERSION, self.cfg["call"]))
+        self._lan_look()
+        self._start()
+
+    def connect(self):
+        c = valid_call(self.call_e.get())
+        if not c:
+            self.write("Enter a valid callsign to connect to.", "err")
+            return
+        self.cmd("connect", c, time.monotonic())
+
+    def send(self):
+        """Connected: chat. Not connected: deliver to the station in the Call box (auto connect)."""
+        t = self.msg_e.get().strip()
+        if not t:
+            return
+        if self.engine and self.engine.state == "connected":
+            self.msg_e.delete(0, "end")
+            self.cmd("send_text", t)
+            self.write("%s: %s" % (self.cfg["call"], t), "me")
+            return
+        dst = valid_call(self.call_e.get())
+        if not dst:
+            self.write("Type the station's callsign in the Call box (or use Broadcast for everyone).", "err")
+            return
+        self.msg_e.delete(0, "end")
+        self.cmd("send_msg", dst, "", t, [], time.monotonic())
+        self.write("%s > %s: %s   (queued; HFLink connects, delivers and disconnects by itself)"
+                   % (self.cfg["call"], dst, t), "me")
+
+    def open_rx_dir(self):
+        d = self.cfg["rx_dir"]
+        os.makedirs(d, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                os.startfile(d)
+            elif sys.platform == "darwin":
+                import subprocess
+                subprocess.Popen(["open", d])
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", d])
+        except Exception as e:
+            self.write("Received files are in %s (%s)" % (d, e), "sys")
+
+    def compose(self):
+        """Message window: To, Subject, text and attachments. Send queues it; no connect needed."""
+        tk, ttk = self.tk, self.ttk
+        from tkinter import filedialog
+        win = tk.Toplevel(self.root)
+        win.title("New message")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.geometry("620x520")
+        files = []
+        f = ttk.Frame(win, padding=8)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="To (callsign):").grid(row=0, column=0, sticky="w")
+        to_v = tk.StringVar(value=valid_call(self.call_e.get()) or (self._sel_call() or ""))
+        to_e = ttk.Entry(f, textvariable=to_v, width=16)
+        to_e.grid(row=0, column=1, sticky="w", pady=3)
+        ttk.Label(f, text="Subject:").grid(row=1, column=0, sticky="w")
+        subj_v = tk.StringVar()
+        ttk.Entry(f, textvariable=subj_v, width=60).grid(row=1, column=1, sticky="we", pady=3)
+        ttk.Label(f, text="Message:").grid(row=2, column=0, sticky="nw")
+        body = tk.Text(f, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", wrap="word",
+                       font=("Consolas", 11), height=12)
+        body.grid(row=2, column=1, sticky="nsew", pady=3)
+        ttk.Label(f, text="Attachments:").grid(row=3, column=0, sticky="nw")
+        att = tk.Listbox(f, bg=PANEL, fg=FG, relief="flat", height=5, font=("Consolas", 10),
+                         selectbackground="#33373f")
+        att.grid(row=3, column=1, sticky="nsew", pady=3)
+        info = ttk.Label(f, text="", style="Dim.TLabel")
+        info.grid(row=5, column=1, sticky="w")
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(2, weight=1)
+
+        def refresh():
+            att.delete(0, "end")
+            for n, d in files:
+                att.insert("end", "%s   (%s)" % (os.path.basename(n), _size(len(d))))
+            total = sum(len(d) for _, d in files) + len(body.get("1.0", "end").strip().encode())
+            info.configure(text="Total %s  ~%s at 1000 bps, ~%s at 200 bps" % (
+                _size(total), _dur(total * 8 / 1000), _dur(total * 8 / 200)))
+
+        def add():
+            for p in filedialog.askopenfilenames(parent=win, title="Attach files"):
+                try:
+                    d = open(p, "rb").read()
+                except OSError as e:
+                    self.write("Can't read %s: %s" % (p, e), "err")
+                    continue
+                files.append((p, d))
+            refresh()
+
+        def remove():
+            for i in reversed(att.curselection()):
+                files.pop(i)
+            refresh()
+
+        def send():
+            dst = valid_call(to_v.get())
+            text = body.get("1.0", "end").strip()
+            if not dst:
+                info.configure(text="Enter a valid callsign in To.")
+                return
+            if not text and not files:
+                info.configure(text="Write a message or attach a file.")
+                return
+            total = sum(len(d) for _, d in files)
+            if total > 500_000:
+                info.configure(text="Attachments too large for HF (limit 500 kB total).")
+                return
+            self.cmd("send_msg", dst, subj_v.get().strip(), text,
+                     [(os.path.basename(n), d) for n, d in files], time.monotonic())
+            names = ", ".join(os.path.basename(n) for n, _ in files)
+            self.write("Message to %s queued: %s%s%s   (HFLink connects, delivers and disconnects by itself)" % (
+                dst, subj_v.get().strip() or text[:40], "  [attached: %s]" % names if names else "",
+                ""), "me")
+            win.destroy()
+
+        bf = ttk.Frame(f)
+        bf.grid(row=4, column=1, sticky="we")
+        ttk.Button(bf, text="Attach files...", command=add).pack(side="left")
+        ttk.Button(bf, text="Remove selected", command=remove).pack(side="left", padx=4)
+        bb = ttk.Frame(f)
+        bb.grid(row=6, column=1, sticky="e", pady=(8, 0))
+        ttk.Button(bb, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        ttk.Button(bb, text="Send", command=send).pack(side="left")
+        body.bind("<KeyRelease>", lambda e: refresh())
+        refresh()
+        (body if to_v.get() else to_e).focus_set()
+
+    def broadcast(self):
+        t = self.msg_e.get().strip()
+        if not t:
+            return
+        dst = valid_call(self.call_e.get()) or "ALL"
+        self.msg_e.delete(0, "end")
+        self.cmd("unproto", dst, t)
+        self.write("%s>%s (broadcast): %s" % (self.cfg["call"], dst, t), "me")
+
+    def send_file(self):
+        from tkinter import filedialog
+        if not self.engine or self.engine.state != "connected":
+            self.write("Connect first to send a file.", "err")
+            return
+        p = filedialog.askopenfilename()
+        if not p:
+            return
+        data = open(p, "rb").read()
+        if len(data) > 2_000_000:
+            self.write("File too large for HF (limit 2 MB).", "err")
+            return
+        self.cmd("send_file", p, data)
+        self.write("Queued file %s (%d bytes)" % (os.path.basename(p), len(data)), "me")
+
+    def _sel_call(self):
+        sel = self.heard.curselection()
+        if not sel:
+            return None
+        return self.heard.get(sel[0]).split()[1]
+
+    def _pick_heard(self, e):
+        call = self._sel_call()
+        if call:
+            self.call_e.delete(0, "end")
+            self.call_e.insert(0, call)
+
+    def _forget(self):
+        if self.list_v.get() != "Heard stations":
+            self.write("Forget / Move only change the 'Heard stations' list. Edit the CSV for group lists.", "sys")
+            return
+        call = self._sel_call()
+        if call:
+            self.heard_calls.pop(call, None)
+            self.cmd("forget", call)
+
+    def _move(self, d):
+        # reorder the roster (= check-in slot order); done in the engine thread
+        if self.list_v.get() != "Heard stations":
+            self.write("Forget / Move only change the 'Heard stations' list. Edit the CSV for group lists.", "sys")
+            return
+        call = self._sel_call()
+        if call:
+            self.cmd("move", call, d)
+
+    def _heard(self, call, snr, mark=""):
+        self.heard_calls[call] = (time.strftime("%H:%M"), snr, mark)
+        self._draw_roster()
+
+    def _list_values(self):
+        regs = sorted({d.get("region", "") for d in self.cfg.get("group", []) if d.get("region")})
+        vals = ["Heard stations"] + (["Whole group"] if self.cfg.get("group") else []) + regs
+        self.list_cb.configure(values=vals)
+        if self.list_v.get() not in vals:
+            self.list_v.set("Heard stations")
+
+    def _list_changed(self):
+        self.cfg["rc_list"] = self.list_v.get()
+        save_cfg(self.cfg)
+        self._draw_roster()
+
+    def current_list(self):
+        sel = self.list_v.get()
+        if sel == "Heard stations":
+            return list(self.cfg.get("roster", []))
+        g = self.cfg.get("group", [])
+        if sel != "Whole group":
+            g = [d for d in g if d.get("region") == sel]
+        return [c for c in rollcall_order(g) if c != self.cfg["call"]]
+
+    def _info(self, call):
+        for d in self.cfg.get("group", []):
+            if d["call"] == call:
+                return d
+        return None
+
+    def _who(self, call):
+        d = self._info(call)
+        return "%s (%s%s)" % (call, d.get("name", ""), ", " + d["region"] if d.get("region") else "") if d else call
+
+    def _draw_roster(self):
+        sel = self._sel_call()
+        self.heard.delete(0, "end")
+        for i, c in enumerate(self.current_list()):
+            t, s, m = self.heard_calls.get(c, ("--:--", None, ""))
+            snr = "%+5.1f dB" % s if s is not None else "        "
+            d = self._info(c)
+            nm = (d.get("name", "")[:7] if d else "")
+            self.heard.insert("end", "%2d %-8s %-7s %s %s %s" % (i + 1, c, nm, t, snr, m))
+            if c == sel:
+                self.heard.selection_set(i)
+
+    def import_csv(self):
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(title="Import group roster", filetypes=[("CSV", "*.csv"), ("All", "*.*")])
+        if not p:
+            return
+        try:
+            g = parse_roster_csv(p)
+        except Exception as e:
+            self.write("Could not import %s: %s" % (os.path.basename(p), e), "err")
+            return
+        self.cfg["group"] = g
+        save_cfg(self.cfg)
+        self._list_values()
+        mine = self._info(self.cfg["call"])
+        if mine and mine.get("region"):
+            self.list_v.set(mine["region"])
+            self._list_changed()
+        regs = sorted({d.get("region") for d in g if d.get("region")})
+        self.write("Imported %d stations from %s (%d regions)" % (len(g), os.path.basename(p), len(regs)), "ok")
+
+    # ---------------------------------------------------------- network
+    def _net_look(self):
+        on = bool(self.cfg.get("network", False))
+        self.net_b.configure(text="Network: ON" if on else "Network: OFF", bg=GREEN if on else PANEL,
+                             fg=BG if on else DIM)
+        lp = bool(self.cfg.get("low_power", False))
+        self.lp_b.configure(text="Low power: ON" if lp else "Low power: OFF", bg=BLUE if lp else PANEL,
+                            fg=BG if lp else DIM)
+
+    def toggle_lp(self):
+        """Low power mode for slow PCs: no waterfall, slower screen updates, flrig polled less,
+        and other stations' roll-call check-ins are only decoded when we are net control."""
+        self.cfg["low_power"] = not bool(self.cfg.get("low_power", False))
+        save_cfg(self.cfg)
+        self._net_look()
+        if self.cfg["low_power"]:
+            self.wf[:] = 0
+            self.wf_c.delete("all")
+            self.wf_c.create_text(10, 50, anchor="w", fill=DIM, font=("Segoe UI", 10),
+                                  text="Waterfall off (Low power mode)")
+        self.write("Low power mode %s." % ("ON: waterfall off, lighter processing" if self.cfg["low_power"]
+                                            else "OFF"), "sys")
+
+    def toggle_net(self):
+        self.cfg["network"] = not bool(self.cfg.get("network", False))
+        save_cfg(self.cfg)
+        self._net_look()
+        self.write("Network relay %s: other stations %s use this station to pass searches and messages."
+                   % (("ON", "can") if self.cfg["network"] else ("OFF", "can NOT")), "sys")
+
+    def find(self):
+        c = valid_call(self.call_e.get())
+        if not c:
+            self.write("Type the callsign to find in the Call box.", "err")
+            return
+        self.cmd("find", c, time.monotonic())
+
+    def send_net(self):
+        c = valid_call(self.call_e.get())
+        t = self.msg_e.get().strip()
+        if not c or not t:
+            self.write("Put the destination in the Call box and type a message.", "err")
+            return
+        self.msg_e.delete(0, "end")
+        self.cmd("send_net", c, "T", t, None, time.monotonic())
+        self.write("%s > %s (via network): %s" % (self.cfg["call"], c, t), "me")
+
+    def send_file_net(self):
+        from tkinter import filedialog
+        c = valid_call(self.call_e.get())
+        if not c:
+            self.write("Put the destination in the Call box first.", "err")
+            return
+        p = filedialog.askopenfilename()
+        if not p:
+            return
+        data = open(p, "rb").read()
+        if len(data) > 500_000:
+            self.write("File too large to relay (limit 500 kB).", "err")
+            return
+        self.cmd("send_net", c, "F", p, data, time.monotonic())
+        self.write("Queued file %s for %s via network (%d bytes)" % (os.path.basename(p), c, len(data)), "me")
+
+    def _freq_values(self):
+        vals = [v.strip() for v in str(self.cfg.get("freqs", "") or "").split(",") if v.strip()]
+        self.freq_cb.configure(values=vals or ["(add in Settings)"])
+
+    def _pick_freq(self):
+        try:
+            mhz = float(self.freq_v.get().split()[0])
+        except (ValueError, IndexError):
+            self.write("Add your HFLink frequencies in Settings (MHz, separated by commas).", "sys")
+            return
+        if self.cfg.get("audio_mode") == "lan":
+            self.write("LAN test mode: no radio to tune (band %s)." % (band_of(mhz * 1e6) or "?"), "sys")
+            return
+        if self.driver is not None and hasattr(self.driver, "set_freq"):
+            self.driver.set_freq(mhz * 1e6)
+
+    def _on_freq(self, hz, mode):
+        """Dial reading from flrig (every 2 s): band for Stations heard, and after a move,
+        ask whether to Call Out."""
+        self.freq_l.configure(text="%.3f kHz  %s" % (hz / 1000, mode))
+        b = band_of(hz)
+        if b and self.engine is not None and b != self.engine.band:
+            self.cmd("set_band", b)
+            self._heard_band(b)
+        last = getattr(self, "_dial_seen", None)
+        if last is None:
+            self._dial_seen, self._dial_moved = hz, None
+            return
+        if abs(hz - last) > 1000:
+            self._dial_seen, self._dial_moved = hz, time.monotonic()
+        elif self._dial_moved and time.monotonic() - self._dial_moved > 5:
+            self._dial_moved = None
+            if self.cfg.get("ask_callout_qsy", True):
+                self._ask("qsy", "New frequency",
+                          "You're now on %.3f MHz. Call Out here so HFLink stations on this frequency know "
+                          "you're on and who you hear?" % (hz / 1e6),
+                          [("Call Out", self.callout), ("Not now", None)])
+
+    def _heard_band(self, band):
+        """Stations heard is kept per band: swap the times/SNRs shown."""
+        self._hb = getattr(self, "_hb", {})
+        if getattr(self, "_cur_band", None) is not None:
+            self._hb[self._cur_band] = self.heard_calls
+        self.heard_calls = self._hb.get(band, {})
+        self._cur_band = band
+        self._draw_roster()
+        self.write("Band %s: Stations heard shows %s" % (band, band), "sys")
+
+    def callout(self):
+        if not self.engine:
+            return
+        self.cmd("callout", None, "")
+        self._last_callout_ui = time.monotonic()
+        self.write("Call Out: telling HFLink stations you're on and who you hear%s." % (
+            " (through JS8Call)" if self.engine.js8_ok() else ""), "me")
+
+    def meet(self):
+        from tkinter import simpledialog
+        c = valid_call(self.call_e.get()) or self._sel_call()
+        c = valid_call(simpledialog.askstring("Meet me on HFLink", "Callsign to ask:", initialvalue=c or "",
+                                              parent=self.root) or "")
+        if not c:
+            return
+        f = self.freq_v.get().split()[0] if self.freq_v.get().strip() else ""
+        f = simpledialog.askstring("Meet me on HFLink", "Frequency (MHz):", initialvalue=f, parent=self.root)
+        if not f:
+            return
+        self.cmd("meet", c, f.strip())
+        self.write("Asked %s to meet you on %s MHz (HL40)." % (c, f.strip()), "me")
+
+    def _meet_request(self, call, freq, via):
+        def go():
+            self.cmd("meet_ok", call)
+            try:
+                hz = float(freq) * 1e6
+                if self.driver is not None and hasattr(self.driver, "set_freq") and self.cfg.get("audio_mode") != "lan":
+                    self.driver.set_freq(hz)
+            except ValueError:
+                pass
+            self.write("Going to %s MHz to meet %s." % (freq, call), "ok")
+        self._ask("meet_" + call, "Meet request",
+                  "%s asks you to meet on %s MHz for a file transfer (HL40, via %s)." % (self._who(call), freq, via),
+                  [("Go there", go), ("No thanks", None)])
+
+    def _callout_timers(self):
+        """Optional Call Out reminder / timer, as the operator set them (0 = off)."""
+        now = time.monotonic()
+        last = getattr(self, "_last_callout_ui", now)
+        if not hasattr(self, "_last_callout_ui"):
+            self._last_callout_ui = now
+        auto = float(self.cfg.get("callout_auto_min", 0) or 0)
+        rem = float(self.cfg.get("callout_remind_min", 0) or 0)
+        if auto > 0 and now - last > auto * 60:
+            self.callout()
+        elif rem > 0 and now - last > rem * 60:
+            self._last_callout_ui = now
+            try:
+                self.root.bell()
+            except Exception:
+                pass
+            self._ask("remind", "Call Out?", "Time for a Call Out, so HFLink stations know you're on and who you "
+                                             "hear.", [("Call Out now", self.callout), ("Skip", None)])
+
+    def rollcall(self):
+        if not self.engine or self.engine.state != "idle":
+            self.write("Roll call is only available when not connected.", "err")
+            return
+        if self.engine.js8_ok():
+            self.cmd("hfl")
+            self.write("HFL? sent through JS8Call: every HFLink station will answer with the last 3 HFLink "
+                       "stations it heard.", "me")
+            return
+        text = self.msg_e.get().strip() or self.cfg.get("rollcall_text", "")
+        self.msg_e.delete(0, "end")
+        for c in list(self.heard_calls):
+            t, s, m = self.heard_calls[c]
+            self.heard_calls[c] = (t, s, "")
+        self._draw_roster()
+        lst = self.current_list()
+        self.cmd("rollcall", text, lst)
+        self.write("HFL? roll call (%s, %d stations): %s" % (self.list_v.get(), len(lst), text), "me")
+
+    # ---------------------------------------------------------- event pump
+    def _poll(self):
+        wf_dirty = False
+        try:
+            while True:
+                ev, kw = self.ui_q.get_nowait()
+                if ev == "wf":
+                    row = kw["row"]
+                    self.wf = np.roll(self.wf, 1, 0)
+                    self.wf[0] = row[:256]
+                    wf_dirty = True
+                elif ev == "log":
+                    self.log(kw["text"])
+                elif ev == "heard":
+                    self.log("RX %-7s SL%d %+5.1f dB %+5.1f Hz %s" % (kw["type"], kw["lvl"], kw["snr"], kw["foff"],
+                                                                     "" if kw["ok"] else "(payload failed)"))
+                elif ev == "tx_frame":
+                    self.log("TX %-7s SL%d %d bytes" % (kw["type"], kw["lvl"], kw["plen"]))
+                elif ev == "station":
+                    self._heard(kw["call"], kw["snr"])
+                elif ev == "roster":
+                    self.cfg["roster"] = kw["roster"]
+                    save_cfg(self.cfg)
+                    self._draw_roster()
+                elif ev == "rollcall":
+                    self._heard(kw["ncs"], kw["snr"], "NCS")
+                    self.write("ROLL CALL from %s: %s" % (kw["ncs"], kw["text"]), "peer")
+                elif ev == "checkin":
+                    self._heard(kw["call"], kw["snr"], "in" if kw["logged"] else "")
+                    self.write("check-in: %-24s %-8s %+4.0f dB  %4.0f Hz" % (self._who(kw["call"]), kw["text"], kw["snr"],
+                                                                           kw.get("freq", 0)),
+                               "ok" if kw["logged"] else "sys")
+                elif ev == "rollcall_done":
+                    h, miss = kw["heard"], kw["missing"]
+                    self.write("Roll call finished: %d checked in%s%s" % (
+                        len(h), (": " + ", ".join(h)) if h else "",
+                        ("   not heard: " + ", ".join(miss)) if miss else ""), "ok")
+                elif ev == "rollack":
+                    if kw["logged"]:
+                        self.write("%s logged your check-in." % kw["ncs"], "ok")
+                    else:
+                        self.write("%s did NOT log your check-in. Try again or call them." % kw["ncs"], "err")
+                elif ev == "unproto":
+                    self._heard(kw["src"], kw["snr"])
+                    self.write("%s>%s (broadcast): %s" % (kw["src"], kw["dst"], kw["text"]),
+                               "peer" if kw["tome"] else "sys")
+                elif ev == "connected":
+                    self.write("*** Connected to %s" % kw["peer"], "ok")
+                    self.call_e.delete(0, "end")
+                    self.call_e.insert(0, kw["peer"])
+                elif ev == "disconnected":
+                    self.write("*** %s" % kw["why"], "err")
+                elif ev == "chat":
+                    via = kw.get("via") or []
+                    self.write("%s%s: %s" % (self._who(kw["src"]), (" via " + " > ".join(via)) if via else "",
+                                             kw["text"]), "peer")
+                elif ev == "suggest":
+                    if kw["known"]:
+                        self.write("Suggested path to %s (from recent SNRs): %s   ~%.0f bps. Verifying..."
+                                   % (kw["target"], kw["text"], kw["bps"]), "sys")
+                    else:
+                        self.write("No known path to %s yet. Searching the network..." % kw["target"], "sys")
+                elif ev == "route":
+                    self.write("Path to %s: %s   ~%.0f bps (%d answer%s)" % (
+                        kw["target"], kw["text"], kw["bps"], kw["n"], "" if kw["n"] == 1 else "s"), "ok")
+                elif ev == "route_fail":
+                    self.write("Could not find %s on the network%s." % (
+                        kw["target"], ("; %d message(s) kept in the Outbox" % kw["kept"]) if kw.get("kept") else ""), "err")
+                elif ev == "outbox":
+                    self._fill_outbox(kw["rows"])
+                elif ev == "outbox_fail":
+                    self.write("NOT DELIVERED: %s (%s). It's in the Outbox - Retry or Delete it there."
+                               % (kw["desc"], kw["why"]), "err")
+                    self._ask("outbox", "Message not delivered",
+                              "%s\n\nReason: %s\n\nThe message is kept in the Outbox." % (kw["desc"], kw["why"]),
+                              [("Open Outbox", self.outbox_window), ("OK", None)])
+                elif ev == "tx_blocked":
+                    self._ask("blocked", "Can't transmit",
+                              "HFLink has traffic to send but is not allowed to transmit:\n\n%s" % kw["why"],
+                              [("Open Settings", self.settings), ("EMERGENCY...", self.emergency), ("OK", None)])
+                elif ev == "busy_wait":
+                    self._ask("busy", "Channel busy",
+                              "The frequency has been busy for %d seconds and your traffic is waiting.\n\n"
+                              "Transmitting over another station causes interference. Send anyway?" % kw["secs"],
+                              [("Transmit anyway", lambda: self.cmd("force_tx", 0)), ("Keep waiting", None)])
+                elif ev == "rc_hold":
+                    self.write("Roll call in progress: your traffic is queued and goes out when it ends.", "sys")
+                elif ev == "relay_sent":
+                    if kw["desc"].endswith(" to " + kw["hop"]):
+                        self.write("Delivered: %s" % kw["desc"], "ok")
+                    else:
+                        self.write("Handed to relay %s: %s" % (kw["hop"], kw["desc"]), "ok")
+                elif ev == "message":
+                    self._got_message(kw)
+                elif ev == "txpolicy":
+                    if kw["policy"] == "block":
+                        self.write("Transmit blocked: " + kw["why"], "err")
+                elif ev == "relay_fail":
+                    self.write("Gave up delivering %s (next hop %s did not answer)" % (kw["desc"], kw["hop"]), "err")
+                elif ev == "file":
+                    self._save_file(kw)
+                elif ev == "sent":
+                    self.write("delivered (%s)" % kw["msg"], "sys")
+                    self.prog["value"] = 0
+                elif ev == "tx_progress":
+                    self.prog["maximum"] = max(1, kw["total"])
+                    self.prog["value"] = kw["sent"]
+                elif ev == "ptt":
+                    self.ptt_l.configure(text=" TX " if kw["on"] else " RX ", bg=RED if kw["on"] else GREEN)
+                elif ev == "status":
+                    s = "%s" % kw["state"]
+                    if kw["peer"]:
+                        s += " %s" % kw["peer"]
+                    s += "   %s" % LEVELS[max(1, min(NLEVELS, kw["level"]))]["name"]
+                    if kw["snr"] is not None:
+                        s += "   SNR %+.1f dB" % kw["snr"]
+                    if kw["queued"]:
+                        s += "   queued %d" % kw["queued"]
+                    if kw.get("network"):
+                        s += "   [relay ON]"
+                    self.status_l.configure(text=s)
+                elif ev == "freq":
+                    self._on_freq(kw["hz"], kw.get("mode", ""))
+                elif ev == "callout":
+                    self._heard(kw["call"], kw["snr"], "CO")
+                    self.write("Call Out from %s (%+.0f dB)" % (self._who(kw["call"]), kw["snr"]), "peer")
+                elif ev == "report":
+                    if kw.get("text"):
+                        self.write("%s hears: %s" % (kw["call"], kw["text"]), "sys")
+                elif ev == "meet_request":
+                    self._meet_request(kw["call"], kw["freq"], kw.get("via", ""))
+                elif ev == "meet_ok":
+                    self.write("%s is going to the HFLink frequency (HL41)." % kw["call"], "ok")
+        except queue.Empty:
+            pass
+        if int(time.monotonic()) != getattr(self, "_op_tick", 0):
+            self._op_tick = int(time.monotonic())
+            self._emg_look()
+            self._callout_timers()
+            j = getattr(self, "js8", None)
+            self.js8_l.configure(text=("JS8Call: connected %s" % self.engine.js8_group()) if j and j.connected
+                                 else ("JS8Call: not running" if j else ""))
+        if wf_dirty and not self.cfg.get("low_power") and time.monotonic() - self._last_wf > 0.25:
+            self._last_wf = time.monotonic()
+            self._draw_wf()
+        self.root.after(200 if self.cfg.get("low_power") else 100, self._poll)
+
+    def _got_message(self, kw):
+        via = kw.get("via") or []
+        head = "MESSAGE from %s%s" % (self._who(kw["src"]), (" via " + " > ".join(via)) if via else "")
+        if kw.get("subject"):
+            head += "  -  " + kw["subject"]
+        self.write(head, "peer")
+        if kw.get("text"):
+            for line in kw["text"].splitlines() or [""]:
+                self.write("    " + line, "peer")
+        for name, data in kw.get("files", []):
+            p = self._store(name, data)
+            self.write("    attachment: %s (%s) saved to %s" % (name, _size(len(data)), p), "ok")
+
+    def _store(self, name, data):
+        d = self.cfg["rx_dir"]
+        os.makedirs(d, exist_ok=True)
+        name = "".join(c for c in os.path.basename(name) if c.isalnum() or c in "._- ") or "file.bin"
+        p = os.path.join(d, name)
+        base, ext = os.path.splitext(p)
+        i = 1
+        while os.path.exists(p):
+            p = "%s_%d%s" % (base, i, ext)
+            i += 1
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def _save_file(self, kw):
+        d = self.cfg["rx_dir"]
+        os.makedirs(d, exist_ok=True)
+        name = "".join(c for c in os.path.basename(kw["name"]) if c.isalnum() or c in "._- ") or "file.bin"
+        p = os.path.join(d, name)
+        base, ext = os.path.splitext(p)
+        i = 1
+        while os.path.exists(p):
+            p = "%s_%d%s" % (base, i, ext)
+            i += 1
+        with open(p, "wb") as f:
+            f.write(kw["data"])
+        via = kw.get("via") or []
+        self.write("Received file from %s%s saved to %s (%d bytes)" % (
+            self._who(kw["src"]), (" via " + " > ".join(via)) if via else "", p, len(kw["data"])), "ok")
+
+    def _draw_wf(self):
+        w = max(256, self.wf_c.winfo_width())
+        a = self.wf
+        lo = np.percentile(a[a != 0], 20) if np.any(a) else 0
+        v = np.clip((a - lo) / 30.0, 0, 1)
+        r = (np.clip(v * 2 - 0.6, 0, 1) * 230).astype(np.uint8)
+        g = (np.clip(v * 1.6 - 0.3, 0, 1) * 180).astype(np.uint8)
+        b = (np.clip(v * 1.5, 0, 0.6) * 160).astype(np.uint8)
+        img = np.stack([r, g, b], -1)
+        # passband markers at 1250 and 1750 Hz (range 500-2500)
+        for f in (1250, 1750):
+            img[:, int((f - 500) / 2000 * 256)] = (208, 138, 46)
+        img = img[:, (np.arange(w) * 256) // w]
+        h, ww = img.shape[:2]
+        ppm = b"P6 %d %d 255\n" % (ww, h) + img.tobytes()
+        self.wf_img = self.tk.PhotoImage(data=ppm, format="PPM")
+        self.wf_c.delete("all")
+        self.wf_c.create_image(0, 0, anchor="nw", image=self.wf_img)
+
+    # ---------------------------------------------------------- settings dialog
+    def _stop_driver(self):
+        if getattr(self, "js8", None) is not None:
+            self.js8.close()
+            self.js8 = None
+        if self.driver:
+            self.driver.running = False
+            self.driver.join(timeout=3)
+            self.driver = None
+
+    def settings(self):
+        tk, ttk = self.tk, self.ttk
+        # Stop audio while the dialog is open so the device list can be refreshed
+        # (shows devices plugged in after the program started).
+        self._stop_driver()
+        win = tk.Toplevel(self.root)
+        win.title("Settings")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        rate = int(self.cfg.get("rate", 48000))
+        dev = {"in": [], "out": []}
+
+        def load_devices():
+            for k in ("in", "out"):
+                try:
+                    dev[k] = list_audio_devices(k, rate)
+                except Exception as e:
+                    dev[k] = []
+                    self.log("Could not list audio devices: %s" % e)
+
+        load_devices()
+        yesno = ["yes", "no"]
+        rows = [
+            ("call", "My callsign", "entry", None),
+            ("country", "Country rules", "combo", [v["name"] for v in COUNTRIES.values()]),
+            ("license_class", "Licence class / qualification", "combo", COUNTRIES[country(self.cfg)]["classes"]),
+            ("audio_mode", "Audio goes to", "combo", ["Radio (sound card)", "LAN test (no radio)"]),
+            ("in_dev", "Audio input (from radio)", "dev", "in"),
+            ("out_dev", "Audio output (to radio)", "dev", "out"),
+            ("rate", "Sound card rate", "combo", ["48000", "16000", "8000"]),
+            ("ptt", "PTT method", "combo", ["auto (flrig + match my other programs)", "flrig (only)",
+                                             "VOX (advanced)", "RTS (advanced)", "DTR (advanced)"]),
+            ("low_power", "Low power mode (slow PCs)", "combo", yesno),
+            ("freq_unknown", "If the dial frequency is unknown", "combo",
+             ["Don't transmit (recommended)", "Allow - I check the frequency myself"]),
+            ("freqs", "HFLink frequencies (MHz, comma separated)", "entry", None),
+            ("js8_enabled", "Use JS8Call when it's running", "combo", yesno),
+            ("js8_group", "JS8 group for HFLink commands", "entry", None),
+            ("js8_port", "JS8Call TCP API port", "entry", None),
+            ("auto_hfl", "Answer HFL? automatically", "combo", yesno),
+            ("js8_timing", "Start announcements on JS8 periods (15 s)", "combo", yesno),
+            ("callout_remind_min", "Remind me to Call Out every (min, 0=off)", "entry", None),
+            ("callout_auto_min", "Call Out automatically every (min, 0=off)", "entry", None),
+            ("ask_callout_qsy", "Ask to Call Out after a frequency change", "combo", yesno),
+            ("callout_after_missed", "Call Out after hearing a roll call I missed", "combo", yesno),
+            ("id_interval_min", "Station ID every (min, 0=off)", "entry", None),
+            ("id_at_end", "Station ID at the end of a link", "combo", yesno),
+            ("flrig_host", "flrig host", "entry", None),
+            ("flrig_port", "flrig port", "entry", None),
+            ("port", "Serial port (RTS/DTR only)", "entry", None),
+            ("txdelay", "TX delay (s)", "entry", None),
+            ("tx_level", "TX audio level (0-1)", "entry", None),
+            ("max_level", "Max speed level (1-8)", "combo", [str(i) for i in range(1, NLEVELS + 1)]),
+            ("start_level", "Starting speed level", "combo", [str(i) for i in range(1, NLEVELS + 1)]),
+            ("resp_timeout", "Response timeout (s)", "entry", None),
+            ("idle_disc_min", "Idle disconnect (min, 0=off)", "entry", None),
+            ("auto_checkin", "Answer roll calls automatically", "combo", yesno),
+            ("rc_reports", "My roll calls ask HFL? (heard lists)", "combo", yesno),
+            ("checkin_text", "My check-in status (max 8)", "entry", None),
+            ("rollcall_text", "My roll call message", "entry", None),
+            ("open_slots", "Open positions for new stations", "combo", ["1", "2", "4", "7", "10", "14"]),
+            ("max_hops", "Max relays for Find (1-4)", "combo", ["1", "2", "3", "4"]),
+            ("rx_dir", "Save received files to", "entry", None),
+            ("net_snr", "LAN test: noise (SNR dB, blank = none)", "entry", None),
+            ("net_peers", "LAN test: send to IPs (blank = all PCs)", "entry", None),
+            ("net_port", "LAN test: UDP port", "entry", None),
+        ]
+        vars_, combos = {}, {}
+
+        def dev_values(k, saved):
+            vals = [d for d, _ in dev[k]]
+            names = [n for _, n in dev[k]]
+            if saved and saved not in names:
+                vals.append("(not plugged in) " + saved)
+            return vals
+
+        def dev_text(k, saved):
+            for d, n in dev[k]:
+                if (saved and n == saved) or (not saved and d.startswith("Default: ")):
+                    return d
+            if saved:
+                return "(not plugged in) " + saved
+            return dev[k][0][0] if dev[k] else ""
+
+        for r, (key, label, kind, opts) in enumerate(rows):
+            half = (len(rows) + 1) // 2           # two columns so it fits laptop screens
+            gr, gc = (r, 0) if r < half else (r - half, 2)
+            ttk.Label(win, text=label).grid(row=gr, column=gc, sticky="w", padx=(8 if gc == 0 else 18, 4), pady=2)
+            v = tk.StringVar()
+            if kind == "dev":
+                saved = self.cfg.get(key)
+                saved = None if isinstance(saved, int) else saved
+                v.set(dev_text(opts, saved))
+                w = ttk.Combobox(win, textvariable=v, values=dev_values(opts, saved), width=34, state="readonly")
+                combos[key] = (w, opts)
+            elif kind == "entry":
+                v.set(str(self.cfg.get(key, "")))
+                w = ttk.Entry(win, textvariable=v, width=36)
+            else:
+                val = self.cfg.get(key, "")
+                if key == "ptt":
+                    val = next((o for o in opts if o.split(" ")[0] == val), opts[0])
+                if key == "audio_mode":
+                    val = opts[1] if val == "lan" else opts[0]
+                if key == "freq_unknown":
+                    val = opts[1] if val == "allow" else opts[0]
+                if key == "country":
+                    val = COUNTRIES[country(self.cfg)]["name"]
+                if key == "license_class":
+                    val = str(val).replace("Canada: ", "")
+                    if val not in opts:
+                        val = COUNTRIES[country(self.cfg)]["default"]
+                v.set(("yes" if val else "no") if key in YESNO_KEYS else str(val))
+                w = ttk.Combobox(win, textvariable=v, values=opts, width=34, state="readonly")
+            w.grid(row=gr, column=gc + 1, sticky="w", padx=4, pady=2)
+            vars_[key] = v
+            if key == "license_class":
+                lic_w = w
+
+        def country_changed(*_):
+            c = next((c for c, v in COUNTRIES.items() if v["name"] == vars_["country"].get()), "US")
+            lic_w.configure(values=COUNTRIES[c]["classes"])
+            if vars_["license_class"].get() not in COUNTRIES[c]["classes"]:
+                vars_["license_class"].set(COUNTRIES[c]["default"])
+        vars_["country"].trace_add("write", country_changed)
+
+        want_wizard = [False]
+
+        def refresh():
+            load_devices()
+            for key, (w, k) in combos.items():
+                cur = self._dev_name(vars_[key].get())
+                w.configure(values=dev_values(k, cur))
+                vars_[key].set(dev_text(k, cur))
+
+        def close(save):
+            if save:
+                c = valid_call(vars_["call"].get())
+                if not c:
+                    self.write("Enter a valid callsign in Settings.", "err")
+                    return
+                new = dict(self.cfg)
+                try:
+                    for k, v in vars_.items():
+                        s_ = v.get().strip()
+                        if k in ("in_dev", "out_dev"):
+                            new[k] = self._dev_name(s_)
+                        elif k in ("rate", "max_level", "start_level", "flrig_port", "open_slots", "max_hops",
+                                   "js8_port"):
+                            new[k] = int(s_)
+                        elif k in ("txdelay", "tx_level", "resp_timeout", "idle_disc_min", "callout_remind_min",
+                                   "callout_auto_min"):
+                            new[k] = float(s_ or 0)
+                        elif k in YESNO_KEYS:
+                            new[k] = s_ == "yes"
+                        elif k == "checkin_text":
+                            new[k] = s_[:CHECKIN_TEXT_MAX]
+                        elif k == "ptt":
+                            new[k] = s_.split(" ")[0]
+                        elif k == "audio_mode":
+                            new[k] = "lan" if s_.startswith("LAN") else "card"
+                        elif k == "freq_unknown":
+                            new[k] = "allow" if s_.startswith("Allow") else "block"
+                        elif k == "country":
+                            new[k] = next(c for c, v in COUNTRIES.items() if v["name"] == s_)
+                        elif k == "id_interval_min":
+                            new[k] = float(s_ or 0)
+                        elif k == "net_port":
+                            new[k] = int(s_ or 47011)
+                        else:
+                            new[k] = s_
+                except ValueError as e:
+                    self.write("Settings: %s" % e, "err")
+                    return
+                new["call"] = c
+                self.cfg.clear()
+                self.cfg.update(new)
+                save_cfg(self.cfg)
+            win.destroy()
+            if want_wizard[0] and save:
+                self.root.after(200, self.ptt_wizard)
+                return
+            if save and getattr(self, "_first_run", False) and not self.cfg.get("ptt_ok"):
+                self._first_run = False
+                self.root.after(200, self.ptt_wizard)      # first time: find the PTT method
+                return
+            self._restart()
+
+        bf = ttk.Frame(win)
+        bf.grid(row=(len(rows) + 1) // 2, column=0, columnspan=4, sticky="ew", padx=8, pady=8)
+        ttk.Button(bf, text="Refresh audio devices", command=refresh).pack(side="left")
+
+        def wizard():
+            want_wizard[0] = True
+            close(True)
+        ttk.Button(bf, text="Check flrig / PTT...", command=wizard).pack(side="left", padx=6)
+
+        def copy_setup():
+            for k in ("in_dev", "out_dev", "ptt_from", "ptt_line"):
+                self.cfg[k] = None if k in ("in_dev", "out_dev") else ""
+            msgs = []
+            auto_setup(self.cfg, msgs.append)
+            for m in msgs:
+                self.write(m, "sys")
+            if not msgs:
+                self.write("No WSJT-X / JS8Call / fldigi settings or radio sound card found to copy.", "err")
+            save_cfg(self.cfg)
+            for key in ("in_dev", "out_dev"):
+                vars_[key].set(dev_text(combos[key][1], self.cfg.get(key)))
+        ttk.Button(bf, text="Copy from my other programs", command=copy_setup).pack(side="left", padx=6)
+        ttk.Button(bf, text="Rules...", command=lambda: self.rules_window(
+            next((c for c, v in COUNTRIES.items() if v["name"] == vars_["country"].get()), "US"))
+                   ).pack(side="left", padx=6)
+
+        def update():
+            win.destroy()
+            self.install_update()
+        ttk.Button(bf, text="Install update...", command=update).pack(side="left", padx=6)
+        ttk.Button(bf, text="Save", command=lambda: close(True)).pack(side="right")
+        ttk.Button(bf, text="Cancel", command=lambda: close(False)).pack(side="right", padx=4)
+        win.protocol("WM_DELETE_WINDOW", lambda: close(False))
+
+    # ---------------------------------------------------------- updates
+    def install_update(self):
+        """Install a newer HFLink zip over this copy. Settings, roster and received files
+        are kept (they live in your user folder, not in the program folder)."""
+        from tkinter import filedialog, messagebox
+        import zipfile
+        import re
+        dl = os.path.join(os.path.expanduser("~"), "Downloads")
+        p = filedialog.askopenfilename(title="Choose the HFLink update zip",
+                                       initialdir=dl if os.path.isdir(dl) else None,
+                                       filetypes=[("HFLink zip", "*.zip"), ("All files", "*.*")])
+        if not p:
+            self._restart()
+            return
+        try:
+            z = zipfile.ZipFile(p)
+            names = [n for n in z.namelist() if not n.endswith("/")]
+            main = [n for n in names if n.split("/")[-1] == "hflink.py"]
+            if not main:
+                raise ValueError("this zip doesn't contain hflink.py")
+            prefix = main[0][:-len("hflink.py")]
+            m = re.search(r'^VERSION = "([^"]+)"', z.read(main[0]).decode("utf-8", "replace"), re.M)
+            newv = m.group(1) if m else "?"
+        except Exception as e:
+            self.write("Not a valid HFLink update: %s" % e, "err")
+            self._restart()
+            return
+        vk = lambda v: [int(x) for x in re.findall(r"\d+", v)]
+        older = newv != "?" and vk(newv) < vk(VERSION)
+        if not messagebox.askyesno("Install update", "%s HFLink %s  ->  %s ?\n\n%s"
+                                   "Your settings, roster and received files are kept." % (
+                                       "Go BACK to an older version:" if older else "Update", VERSION, newv,
+                                       "%s is OLDER than the version you have.\n\n" % newv if older else "")):
+            self._restart()
+            return
+        here = os.path.dirname(os.path.abspath(__file__))
+        n = 0
+        for name in names:
+            if not name.startswith(prefix):
+                continue
+            rel = name[len(prefix):]
+            if not rel or rel.startswith(".venv") or rel == ".python.txt":
+                continue
+            dst = os.path.join(here, *rel.split("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(z.read(name))
+            n += 1
+        self.write("Updated %d files to version %s. Restarting HFLink..." % (n, newv), "ok")
+        self.root.update()
+        self._stop_driver()
+        import subprocess
+        subprocess.Popen([sys.executable, os.path.join(here, "hflink.py")], cwd=here)
+        self.root.destroy()
+
+    # ---------------------------------------------------------- PTT setup wizard
+    def ptt_wizard(self):
+        """flrig check: like other digital-mode programs, HFLink keys every radio through flrig.
+        Finds/starts flrig, shows the radio, frequency and mode, test-keys (no audio) and
+        explains the flrig setting to change if the radio didn't key."""
+        tk, ttk = self.tk, self.ttk
+        self._stop_driver()
+        win = tk.Toplevel(self.root)
+        win.title("Check flrig / PTT")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.geometry("660x420")
+        f = ttk.Frame(win, padding=12)
+        f.pack(fill="both", expand=True)
+        cur = ttk.Label(f, text="", font=("Segoe UI", 11, "bold"), foreground=ACC, wraplength=620, justify="left")
+        cur.pack(anchor="w", pady=(0, 10))
+        msg = ttk.Label(f, text="", justify="left", wraplength=620)
+        msg.pack(anchor="w")
+        bf = ttk.Frame(f)
+        bf.pack(anchor="w", pady=8)
+        st = dict(proxy=None)
+
+        def buttons(*specs):
+            for w in bf.winfo_children():
+                w.destroy()
+            for i, (t, cmd) in enumerate(specs):
+                ttk.Button(bf, text=t, command=cmd).pack(side="left", padx=(0 if i == 0 else 6, 0))
+
+        def step_find():
+            cur.configure(text="Looking for flrig ...")
+            msg.configure(text="HFLink keys your radio through flrig, like fldigi and other digital-mode programs.\n"
+                               "Your radio, its COM port and its PTT method are set up once in flrig.")
+            buttons()
+            win.update()
+            p, name = start_flrig(self.cfg, lambda t: None, wait=20)
+            if not p:
+                cur.configure(text="flrig is not running.")
+                msg.configure(text=(
+                    "Start flrig and connect it to your radio, then press Check again.\n\n"
+                    "flrig is free: https://sourceforge.net/projects/fldigi/files/flrig/\n"
+                    "flrig must have its XML-RPC server on %s port %s (flrig defaults)."
+                    % (self.cfg.get("flrig_host", "127.0.0.1"), self.cfg.get("flrig_port", 12345))))
+                buttons(("Check again", step_find), ("Close", done))
+                return
+            st["proxy"] = p
+            step_show()
+
+        def step_show():
+            info = flrig_info(st["proxy"])
+            warn = mode_warning(info.get("mode"))
+            cur.configure(text="flrig found: %s   %s   %s" % (info.get("rig") or "?", _fmt_freq(info.get("freq")),
+                                                             info.get("mode") or ""))
+            text = ("Next, HFLink will ask flrig to key the transmitter for 1.5 seconds WITHOUT audio,\n"
+                    "so nothing is radiated (on SSB, no audio = no RF). Watch the radio's TX light or meter.")
+            if warn:
+                text = "Warning: " + warn + ".\n\n" + text
+            msg.configure(text=text)
+            buttons(("Key the radio through flrig", step_key), ("Close", done))
+
+        def step_key():
+            cur.configure(text="Keying through flrig ... watch the radio")
+            buttons()
+            win.update()
+            try:
+                st["proxy"].rig.set_ptt(1)
+                time.sleep(1.5)
+            except Exception as e:
+                cur.configure(text="flrig refused the PTT command: %s" % e)
+                buttons(("Check again", step_find), ("Close", done))
+                return
+            finally:
+                try:
+                    st["proxy"].rig.set_ptt(0)
+                except Exception:
+                    pass
+            cur.configure(text="Did the radio's TX light come on (or the meter move)?")
+            msg.configure(text="")
+            buttons(("YES, it transmitted", step_ok), ("No, nothing happened", step_fix), ("Try again", step_key))
+
+        def step_fix():
+            cur.configure(text="flrig could not key this radio. Change flrig's PTT setting:")
+            msg.configure(text=(
+                "In flrig open  Config > Setup > PTT-Generic  (in older flrig: Config > Setup > PTT)\n"
+                "and choose how YOUR interface keys the radio:\n\n"
+                "  - Radio with CAT PTT (most modern radios, e.g. FT-991A, IC-7300): PTT via CAT\n"
+                "  - Cable/interface keyed by RTS or DTR (Digirig, many CI-V/CAT cables, older radios\n"
+                "    like the IC-706MKIIG): choose RTS or DTR on the interface's COM port\n"
+                "    (often the same port flrig already uses for the radio)\n"
+                "  - SignaLink or other VOX interface: PTT can stay on CAT; the interface keys itself\n"
+                "    from the audio. (If the radio still doesn't key on SignaLink, raise its DLY/TX knobs.)\n\n"
+                "Press Init in flrig after changing it, then press Test again here."))
+            buttons(("Test again", step_key), ("Close", done))
+
+        def step_ok():
+            if self.cfg.get("ptt") not in ("auto", "flrig"):
+                self.cfg["ptt"] = "auto"
+            self.cfg["ptt_ok"] = True
+            save_cfg(self.cfg)
+            cur.configure(text="PTT through flrig works. HFLink is ready to transmit.")
+            msg.configure(text="Run this check again any time from Settings > Check flrig / PTT...")
+            buttons(("Done", done))
+
+        def done():
+            win.destroy()
+            self._restart()
+
+        win.protocol("WM_DELETE_WINDOW", done)
+        step_find()
+
+    @staticmethod
+    def _dev_name(text):
+        if not text:
+            return None
+        for p in ("Default: ", "(not plugged in) "):
+            if text.startswith(p):
+                return text[len(p):]
+        return text
+
+    def _quit(self):
+        if self.driver:
+            self.driver.running = False
+            self.driver.join(timeout=2)
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+def main():
+    App().run()
+
+
+if __name__ == "__main__":
+    main()

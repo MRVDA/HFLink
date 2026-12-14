@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Lists the HFLink zips in ~/Downloads and installs the one you choose over this folder.
+# Settings, roster and received files are kept (they live in your home folder).
+here="$(cd "$(dirname "$0")" && pwd)"
+ver_of_zip() { unzip -p "$1" '*hflink.py' 2>/dev/null | grep -m1 '^VERSION' | cut -d'"' -f2; }
+key() { echo "$1" | grep -o '[0-9]\+' | awk '{printf "%05d.", $1}'; }
+installed="$(grep -m1 '^VERSION' "$here/hflink.py" 2>/dev/null | cut -d'"' -f2)"
+rows=()
+for z in "$HOME"/Downloads/HFLink*.zip; do
+  [ -e "$z" ] || continue
+  v="$(ver_of_zip "$z")"; rows+=("$(key "${v:-0}")|${v:-?}|$z")
+done
+[ ${#rows[@]} -eq 0 ] && { echo "No HFLink zip found in ~/Downloads"; read -r -p "Press Enter..." _; exit 1; }
+IFS=$'\n' rows=($(printf '%s\n' "${rows[@]}" | sort -r)); unset IFS
+echo; echo "Installed now: HFLink ${installed:-?}"; echo
+i=1; for r in "${rows[@]}"; do
+  v="$(echo "$r" | cut -d'|' -f2)"; z="$(echo "$r" | cut -d'|' -f3)"
+  m=""; [ "$v" = "$installed" ] && m="  (installed)"
+  printf "  %d) %-12s %s%s\n" "$i" "$v" "$(basename "$z")" "$m"; i=$((i+1))
+done
+echo; read -r -p "Which one to install? (number, Enter = cancel) " n
+[ -z "$n" ] && { echo "Nothing installed."; exit 0; }
+r="${rows[$((n-1))]}"; [ -z "$r" ] && { echo "No such number."; exit 1; }
+v="$(echo "$r" | cut -d'|' -f2)"; z="$(echo "$r" | cut -d'|' -f3)"
+if [ -n "$installed" ] && [[ "$(key "$v")" < "$(key "$installed")" ]]; then
+  read -r -p "$v is OLDER than the installed $installed. Install it anyway? (y/N) " ok
+  [[ "$ok" =~ ^[yY] ]] || { echo "Nothing installed."; exit 0; }
+fi
+tmp=$(mktemp -d); unzip -q -o "$z" -d "$tmp"
+src=$(dirname "$(find "$tmp" -name hflink.py | head -1)")
+[ -f "$src/hflink.py" ] || { echo "That zip does not contain hflink.py"; exit 1; }
+(cd "$src" && find . -mindepth 1 -maxdepth 1 ! -name .venv ! -name .python.txt -exec cp -R {} "$here/" \;)
+rm -rf "$tmp"; chmod +x "$here"/*.sh "$here"/*.command 2>/dev/null
+echo "HFLink is now version $(grep -m1 '^VERSION' "$here/hflink.py" | cut -d'"' -f2)"
+read -r -p "Press Enter to close..." _

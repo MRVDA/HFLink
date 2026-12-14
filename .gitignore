@@ -1,0 +1,9 @@
+# Personal data never goes in the repository
+*.csv
+logs/
+received/
+virtual_net/
+__pycache__/
+*.pyc
+.python.txt
+*.zip
