@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-HFLink - an open, VarAC-style ARQ keyboard chat + file transfer mode for HF SSB.
+HFLink - an open ARQ keyboard chat + file transfer mode for HF SSB.
 
   * Occupies 1250-1750 Hz (1500 Hz center, 500 Hz bandwidth)
   * Eight speed levels (SL1..SL8) that adapt automatically to conditions

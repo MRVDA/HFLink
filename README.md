@@ -1,9 +1,9 @@
-# HFLink: VarAC-style ARQ chat and file transfer for HF
+# HFLink: ARQ chat and file transfer for HF emcomm
 
 HFLink is a free, open sound-card data mode with ARQ (automatic repeat request) for HF SSB. It runs on Windows, Linux and macOS, and it keys your radio through **flrig**.
 
 * **Signal:** 1250–1750 Hz (1500 Hz center, 500 Hz wide). Set the radio to USB-D/DATA.
-* **Speed levels:** eight levels that adapt on their own, the same idea as VARA's SL levels. Net speeds below were measured in simulation with full ARQ (ACKs, turnarounds and resends included), sending a large file:
+* **Speed levels:** eight levels that adapt on their own to band conditions. Net speeds below were measured in simulation with full ARQ (ACKs, turnarounds and resends included), sending a large file:
 
 | Level | Modulation | Needs about (SNR in 2500 Hz) | Net speed |
 |---|---|---|---|
@@ -22,7 +22,7 @@ HFLink is a free, open sound-card data mode with ARQ (automatic repeat request) 
 * **Features (emcomm only, no CQ):** network relaying with Find (SNR-based path choice), group roster CSV import, Roll Call with assigned check-in slots, broadcast (unconnected) messages to a call or ALL, connected chat, file transfer (files are compressed automatically), and an automatic station ID every 10 minutes and on connect and disconnect.
 * **Waterfall:** dark theme, with orange markers at the passband edges.
 
-HFLink is **not** compatible with VARA or VarAC on the air. Both stations need HFLink. The full protocol is in `hflink.py`, so it is publicly documented as FCC 97.309 requires.
+HFLink only talks to other HFLink stations (and to JS8Call users through its published JS8 commands). The full protocol is in `PROTOCOL.md` and `hflink.py`, so it is publicly documented as FCC 97.309 requires.
 
 ## Install (double-click)
 Unzip the folder anywhere (for example `C:\HFLink`), then:
