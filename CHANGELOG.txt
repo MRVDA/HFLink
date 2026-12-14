@@ -1,0 +1,141 @@
+HFLink change log  (dev versions: install each one over the last; settings are kept)
+
+1.9.3-dev  (2026-12-13)  HFL?, Call Out, JS8Call, smarter Find
+  ALL STATIONS SHOULD UPDATE TOGETHER: roll calls now use 15 s groups and Find works differently.
+  - HFL? roll call: every HFLink station answers with the last 3 HFLink stations it heard, with
+    SNR and time. Through JS8Call when it's running (@HFLINK HFL?), otherwise HFLink's own roll call.
+  - JS8Call: HFLink connects to JS8Call's TCP API and sends its published commands as ordinary JS8
+    messages (HFL?, HFL, HL20 Call Out, HL30/HL31 Find, HL40/HL41 Meet me on...). Only stations that
+    use HFLink commands count; plain JS8 traffic is ignored. JS8 is read anywhere on the waterfall.
+  - Call Out button: you're on and who you hear. Optional reminder, optional timer, asks after a
+    frequency change, and automatic after hearing answers to a roll call/HFL? you missed.
+  - Find: only stations with a measured path answer (strongest first); stations without one stay
+    quiet; nothing is passed on blindly. The target answers first and repeats once. Hops measured
+    in one direction only count 3 dB weaker.
+  - Stations heard is kept per band, and every HFLink station decoded goes into it.
+  - Frequencies: list them in Settings, pick from the Freq dropdown; HFLink tunes flrig.
+  - Present / Away and the automatic away timer are gone: what the station does on its own is set
+    in Settings. Station ID interval (or off) and ID at the end of a link are settings.
+  - Announcements (roll call, Call Out) start on JS8's 15 s periods; decoding never needs the clock.
+    HFLink now listens for narrow signals all the time, not only during roll calls.
+  - Decoder: a weak check-in next to a much stronger one is now found (36/36 in tests, was 6/36).
+  - Logs saved to HFLink/logs/YYYY-MM-DD.txt (Virtual Net: HFLink/virtual_net/logs).
+  - Updater: lists every HFLink zip by version, installs the one you choose, asks before going back
+    to an older version (also in Settings > Install update).
+  - Virtual Net: band/time conditions (80/40/20 m day/night/winter night), Warm up network, HFLink
+    windows start warmed up with the map as the roster (grid squares included).
+
+1.9.2-dev  (2026-12-13)  Use the path you know
+  - Fixed: sending to a station that Stations heard shows at a good SNR could still start a
+    network search. HFLink used the weaker of "you hear them" and "they hear you", even when
+    the second number was old (e.g. from an SNR report or an earlier search).
+  - A station heard at +3 dB or better (within 2 h) is sent to directly, with no search. The
+    log says so: "Sending directly to W7MID (path +15 dB, heard 4 min ago)".
+  - Newest information wins: a measurement more than 10 min older than the other direction's
+    no longer vetoes it. A working link refreshes both directions.
+  - If the known path doesn't answer (one full connect attempt with no reply), HFLink avoids
+    that hop for 30 min and searches for another path, instead of retrying for ~8 min and
+    putting the message in the Outbox.
+
+1.9.1-dev  (2026-12-12)
+  - Fixed: the SNR of roll-call check-ins and SNR reports topped out at about -5 to -8 dB
+    (a +24 dB station was logged at about -6 dB). This made check-in SNRs wrong and every
+    link look weak after a roll call, so Find ran every time. Now within about 1 dB from
+    -14 to +24 dB, also with a strong signal in the next channel. Fast: about 20 ms per
+    decoded signal.
+  - Includes the Virtual Net changes listed under "Unreleased" above.
+
+Virtual Net updates (sent as a separate file with 1.9.0-dev; included from 1.9.1-dev)
+  - Virtual Net: "Operate in HFLink..." opens the real HFLink program as the selected map
+    station, so every HFLink function works on the simulated band. Up to 6 windows at once;
+    closing one makes the station virtual again. Those windows show their waterfall.
+  - Virtual Net: new stations get a random 25-45 W (realistic digital power). The "All power
+    25-45 W" button sets every virtual station. Band strength is now the SNR at 35 W.
+  - Virtual Net: waterfall (0-3000 Hz) of what the selected station hears, and "Listen on
+    speakers" with volume and receiver-style AGC.
+
+1.9.0-dev  (2026-12-12)  Finding far stations
+  - Fixed: after a roll call, a far station that checked in weakly (e.g. -6 dB) counted as
+    'heard directly', so HFLink connected straight to it without searching. The link crawled
+    or failed even though a fast relay path existed.
+  - Roll call SNR reports (sound-off) on the narrow channels: after checking in, each station
+    reports 3 stations it hears and their SNRs, in parallel like the check-ins. Every station on
+    frequency learns these links for path finding. Setting: My roll calls ask for SNR reports.
+  - A known path with any hop weaker than +3 dB is double-checked with Find; the faster of the
+    answers and the known path is used.
+  - Find waits 30 s (was 12 s) for answers and picks the shortest estimated delivery time,
+    including link setup per hop.
+  - Check-ins and reports are decoded in Low power mode too (about 10 ms per group).
+  - Virtual Net: each station has a licence (US class or Canadian qualification; VE/VA/VO/VY
+    calls default to Canadian). A Canadian 'Basic only' station listens but can't transmit on HF.
+    The log shows the SNR reports the roll-call caller receives.
+
+1.8.1-dev  (2026-12-12)
+  - Settings > Country rules (United States / Canada). Picks the licence classes offered, the
+    rules checked before transmitting, the rules cited in warnings, and the provisions in the
+    EMERGENCY dialog. The radio protocol is the same for every country.
+  - Settings > Rules... shows the chosen country's rules and what HFLink does about each.
+  - 1.8.0 Canadian licence settings are read automatically.
+
+1.8.0-dev  (2026-12-12)
+  - Canadian operators: Settings > Licence now includes Canadian qualifications. HFLink then
+    applies ISED rules: RBR-4 bands and bandwidth limits (no data sub-bands), no HF for Basic
+    only, an 'Unattended station (Canada)' setting, and Canada s.48 in the EMERGENCY dialog.
+    Warns at startup if the callsign and licence country don't match.
+  - EMERGENCY: new "until I end it" duration. It is still cleared when HFLink restarts.
+  - Prompts instead of silent waits: can't transmit (with the reason), channel busy 60 s
+    (Transmit anyway / Keep waiting), station Away holding traffic (I'm here - send now),
+    roll call in progress.
+  - Outbox window with Retry / Delete. Messages are never dropped: failed messages stay in the
+    Outbox, and a relay that can't deliver notifies the original sender.
+  - LAN test mode: startup prompt and a full-width "NOT ON THE AIR" banner.
+  - Dark-themed tables.
+
+1.7.2-dev  (2026-12-12)
+  - Removed the encrypted-attachment check: content is the operator's responsibility, and the
+    program no longer inspects or blocks files.
+
+1.7.1-dev  (2026-12-12)
+  - Emergency override is cleared whenever HFLink starts: it must be acknowledged again.
+
+1.7.0-dev  (2026-12-12)
+  - EMERGENCY override button: lifts segment / license-class / unattended limits for a set time
+    after a warning, the choice of provision (FCC 97.403, 97.405, MARS, or foreign equivalent)
+    and typed confirmation. Logged to emergency_log.txt with every transmission's frequency.
+  - Low power and Operator buttons moved to the status row (the toolbar was crowded).
+
+1.6.0-dev  (2026-12-12)  FCC Part 97 compliance
+  - Transmit only inside the RTTY/data segments for your license class (97.305); dial
+    frequency and mode read from flrig before every transmission. New Settings: license class,
+    what to do if the frequency is unknown (default: don't transmit).
+  - Operator Present / Away (auto-away after 30 min idle). Away = automatic control (97.221):
+    outside the automatic-control segments HFLink only answers other stations.
+  - ID at the end of a failed link (97.119). Encrypted attachments refused (97.113).
+  - PROTOCOL.md: public specification of the technique (97.309).
+
+1.5.1-dev  (2026-12-12)
+  - README: fresh-install steps and a section for developers / researchers.
+
+1.5.0-dev  (2026-12-12)
+  - NEW: HFLink Virtual Net (double-click "Start Virtual Net (Windows).bat"): a simulated HF
+    band with up to 40 virtual operators on a US/Canada map. Set positions (drag, or load a
+    roster CSV by grid square), power, noise floors, band strength / loss / range / skip zone,
+    and per-link SNR overrides. Virtual operators relay (Network ON), answer roll calls, Find
+    and messages, and can auto-reply. Your real HFLink PCs join by pointing LAN test mode at it.
+  - HFLink: LAN test mode announces itself to the simulator; smoother timing between PCs.
+  - HFLink: no longer decodes other stations' connected data frames (less CPU).
+
+1.4.0-dev  (2026-12-12)
+  - LAN test mode: Settings > Audio goes to > "LAN test (no radio)". Sends HFLink audio over
+    your home network to the other PC(s) with adjustable noise; no radio is keyed.
+  - Updates install over the old copy: Settings > Install update..., or double-click
+    "Apply update (Windows).bat". Settings, roster and received files are kept.
+  - Fixed: Settings > Save and Check flrig / PTT crashed (1.3 bug).
+  - The receiver keeps running and logs "INTERNAL ERROR" instead of stopping if something
+    unexpected happens.
+
+1.3  - PTT "auto" through flrig; copies sound card + PTT from JS8Call / WSJT-X / fldigi;
+       never starts a second flrig; Low power mode.
+1.2  - Messages with attachments, no manual connect; SL4-SL8 16-carrier OFDM up to 64QAM;
+       selective-repeat ARQ; network relaying with Find; CSV roster import; parallel roll call.
+1.0  - First version.
