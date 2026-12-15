@@ -154,7 +154,7 @@ def rollcall_test(n_roster=10, n_new=3, snr=-3, seed=7):
     ms = MultiSim(calls, snr, cfgs={'N0NCS': dict(roster=roster, open_slots=7)}, seed=seed)
     ms.st[roster[1]].cfg['checkin_text'] = 'PWR OK'
     ms.st['N0NCS'].cmd_rollcall('net roll call')
-    ms.run(200, stop=lambda: ms.events('N0NCS', 'rollcall_done') and not any(ms.tx.values()))
+    ms.run(360, stop=lambda: ms.events("N0NCS", "rollcall_done") and not any(ms.tx.values()))
     ms.run(12)
     d = ms.events('N0NCS', 'rollcall_done')
     h = d[0]['heard'] if d else {}

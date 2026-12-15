@@ -3,21 +3,29 @@
 HFLink is a free, open sound-card data mode with ARQ (automatic repeat request) for HF SSB. It runs on Windows, Linux and macOS, and it keys your radio through **flrig**.
 
 * **Signal:** 1250–1750 Hz (1500 Hz center, 500 Hz wide). Set the radio to USB-D/DATA.
-* **Speed levels:** eight levels that adapt on their own to band conditions. Net speeds below were measured in simulation with full ARQ (ACKs, turnarounds and resends included), sending a large file:
+* **Speed levels HF1–HF8:** eight levels that adapt on their own. Speeds below were measured in simulation with full ARQ (connect, ACKs, turnarounds and resends included), with **HF fading** (two-path Watterson channel) as well as clean noise:
 
-| Level | Modulation | Needs about (SNR in 2500 Hz) | Net speed |
-|---|---|---|---|
-| SL1 | 16-MFSK, 31 baud | −9 dB | ~25 bps |
-| SL2 | 8-MFSK, 62 baud | −3 dB | ~47 bps |
-| SL3 | 4-MFSK, 125 baud | +1 dB | ~90 bps |
-| SL4 | 16-carrier OFDM, QPSK, rate 1/2 | +4 dB | ~220 bps |
-| SL5 | 16-carrier OFDM, QPSK, rate 3/4 | +8 dB | ~370 bps |
-| SL6 | 16-carrier OFDM, 16QAM, rate 1/2 | +12 dB | ~490 bps |
-| SL7 | 16-carrier OFDM, 16QAM, rate 3/4 | +16 dB | ~730 bps |
-| SL8 | 16-carrier OFDM, 64QAM, rate 3/4 | +22 dB | ~1,080 bps |
+| Level | Modulation | Used from (SNR, 2500 Hz) |
+|---|---|---|
+| HF1 | 16-MFSK, 31 baud, rate 1/2 | always (works to about −8 dB) |
+| HF2 | 8-MFSK, 62 baud, rate 1/2 | −1 dB |
+| HF3 | 8-MFSK, 62 baud, rate 3/4 | +3 dB |
+| HF4 | 16-carrier OFDM, QPSK, rate 1/2 | +8 dB |
+| HF5 | 16-carrier OFDM, QPSK, rate 3/4 | +12 dB |
+| HF6 | 16-carrier OFDM, 16QAM, rate 1/2 | +15 dB |
+| HF7 | 16-carrier OFDM, 16QAM, rate 3/4 | +19 dB |
+| HF8 | 16-carrier OFDM, 64QAM, rate 3/4 | +24 dB |
 
-  The OFDM levels use pilot tones for phase tracking, which handles echoes and frequency drift. With a 1 ms echo, the link still reached ~1,090 bps at +25 dB and ~500 bps at +16 dB. Real fading bands will be slower than these lab numbers.
-* **Error correction:** MFSK levels use Reed-Solomon codes. OFDM levels use a K=7 convolutional code with soft-decision Viterbi decoding, with the data interleaved across the whole frame. Every 98-byte chunk carries its own CRC, so nothing damaged is ever shown or saved.
+  | SNR | Clean | Good fading | Moderate | Poor |
+  |---|---|---|---|---|
+  | −5 dB | 42 bps | 23 | 27 | 37 |
+  | 0 dB | 52 | 43 | 52 | 52 |
+  | +5 dB | 99 | 97 | 94 | 91 |
+  | +10 dB | 221 | 182 | 225 | 222 |
+  | +20 dB | 637 | 514 | 596 | 499 |
+
+  2 KB at −5 dB takes about 6½ minutes on a clean channel and 7–12 minutes with fading. (1.9.4 couldn't finish at −5 dB with any fading.)
+* **Error correction:** every frame is one block with a K=7 convolutional code and soft-decision Viterbi decoding, spread over the whole frame, header included, so a short fade can't take out the header. The preamble's tone pattern tells the receiver which kind of frame follows. A frame that fails is kept and combined with its repeat. Every 98-byte chunk carries its own CRC, so nothing damaged is ever shown or saved.
 * **ARQ with selective repeat:** each ACK lists which chunks of a frame arrived, so only the damaged chunks are sent again. The starting speed is set from the SNR of the connect exchange. The speed climbs after clean frames and drops when chunks are lost.
 * **Features (emcomm only, no CQ):** network relaying with Find (SNR-based path choice), group roster CSV import, Roll Call with assigned check-in slots, broadcast (unconnected) messages to a call or ALL, connected chat, file transfer (files are compressed automatically), and an automatic station ID every 10 minutes and on connect and disconnect.
 * **Waterfall:** dark theme, with orange markers at the passband edges.
@@ -113,12 +121,18 @@ Double-click **Start Virtual Net** on one PC (PC1). It simulates an HF band with
 
 * **Add random stations** or **load a roster CSV** (uses each station's grid square). Drag stations to move them.
 * **Selected station:** callsign, power, noise floor (S1–S9), check-in status, **Licence** (US class or Canadian qualification), Relay ON, Roll calls and Auto reply. A Canadian **Basic only** station listens but can't transmit on HF, so it can't check in or relay. That lets you test a mixed US/Canada network.
-* **Conditions:** pick a band and time of day: 80 m day/night, 40 m day/night/winter night, 20 m day/night. Each has its own shape (20 m: skip zone and long-haul by day, dead at night; 80 m at night and 40 m by day: regional; 40 m winter night: mediocre but national). **Custom** uses the band strength, loss per 1000 km, maximum range and skip zone numbers instead. Double-click a link to force its SNR, or set it to "none".
+* **Live conditions (default):** pick **Live 80m**, **Live 40m** or **Live 20m** and the simulator follows the real bands: it reads the current day/night band ratings, K-index and solar flux from HamQSL.com (N0NBH's free solar data) every 30 minutes, picks day or night from your PC's clock (40 m nights in November–February use the winter-night shape), sets the band strength from the rating (Good +3 dB, Fair as is, Poor −8 dB) and makes the fading worse when the K-index is 3 or more. The log shows what it chose. If HamQSL can't be reached, it keeps the last conditions and tries again later.
+* **Conditions:** or pick a band and time of day yourself: 80 m day/night, 40 m day/night/winter night, 20 m day/night. Each has its own shape (20 m: skip zone and long-haul by day, dead at night; 80 m at night and 40 m by day: regional; 40 m winter night: mediocre but national). **Custom** uses the band strength, loss per 1000 km, maximum range and skip zone numbers instead. Double-click a link to force its SNR, or set it to "none".
 * **Warm up network:** gives every station a head start, as if it had been on the air a while: Stations heard filled in from the band model (heard 1–60 min ago), plus what its neighbours' HFL? answers would have told it. It runs automatically when the Virtual Net starts and when you change conditions.
-* **Operate in HFLink...** opens the full HFLink program as the selected station: Connect, messages with attachments, Find, HFL?, Call Out, Outbox, EMERGENCY, Network, roster and Settings, all on the simulated band. It starts warmed up: Stations heard filled in, and **every station on the map imported as the roster, with grid squares**. Each station keeps its own settings and received files in `HFLink/virtual_net/stations/CALL`. Up to 6 windows at once; closing one makes the station virtual again.
+* **Operate in HFLink...** opens the full HFLink program as the selected station, **simulation only**: its Settings have no sound card, PTT, flrig, serial port or JS8Call settings, it never starts or contacts flrig or JS8Call, and it shows "SIMULATION - NOT ON THE AIR". It can't key a radio even if its settings file says otherwise. Connect, messages with attachments, Find, HFL?, Call Out, Outbox, EMERGENCY, Network, roster and Settings, all on the simulated band. It starts warmed up: Stations heard filled in, and **every station on the map imported as the roster, with grid squares**. Each station keeps its own settings and received files in `HFLink/virtual_net/stations/CALL`. Up to 6 windows at once; closing one makes the station virtual again. If the Virtual Net is closed first, the station is still saved as virtual.
+* **Make virtual:** a station that belongs to an HFLink window or real PC that's gone (grey dot, silent over 15 s) gets a **Make virtual** button: the simulator runs it again.
+* **Map colors:** a legend on the map (tick **Legend**) explains them. Lines show the weaker direction of each link: **green** +10 dB or better (fast), **yellow** 0 to +10 dB (medium), **orange** −8 to 0 dB (slow; Find uses it), **red dashed** below −8 dB (marginal; Find skips it). Dots: **blue** virtual, **orange** HFLink window or real PC, **grey** offline, **red** transmitting.
+* **Give it a file... / Get file...:** put any file into the selected station's Received files, then have another station ask for it by name. Every virtual station has its own Received files (`HFLink/virtual_net/stations/CALL/received`), so your own Received files aren't shared with the simulator.
+* **Fading:** pick Off, Good (0.5 ms / 0.1 Hz), Moderate (1 ms / 0.5 Hz), Poor (2 ms / 1 Hz) or NVIS (2 ms / 2 Hz). Each link fades on its own, the same way in both directions, with two paths like a real HF channel. Choosing a band/time condition picks its typical fading (you can change it). Audio from a real HFLink PC gets the signal-strength fading only.
+* **Find in the log:** every station that hears a Find logs what it decided: answering (with its path), quiet (no path, or which hop was too weak), or cancelled because a better answer was heard.
 * **Send test message** and **Start roll call from here** work from any virtual station. The log shows routes, relays, deliveries and the SNR reports the roll-call caller receives.
 * **Power:** new stations get a random 25–45 W, a realistic digital-mode power. **All power 25–45 W** resets every virtual station. Band strength is the SNR a 35 W station gets.
-* **Waterfall and speakers:** the strip under the map shows the waterfall of what the selected station hears (0–3000 Hz; orange lines mark HFLink's 1250–1750 Hz). Tick **Listen on speakers** to hear it, with volume and receiver-style AGC. Black rows mean that station was transmitting.
+* **Waterfall and speakers:** the strip under the map shows the waterfall of what the selected station hears (0–3000 Hz; orange lines mark HFLink's 1250–1750 Hz). Tick **Listen on speakers** to hear it. **Data 1200–1800** (default) works like a narrow data filter so HFLink signals stand out; **Wide 200–3000** is the whole passband. The AGC works like a radio's: fast attack, slow release, and it doesn't pump the hiss up between transmissions. The label shows when there's nothing to hear (station offline) or the station is transmitting (receiver muted). Black rows mean that station was transmitting.
 * The Virtual Net log is also saved to `HFLink/virtual_net/logs/YYYY-MM-DD.txt`.
 * 24 virtual stations use about 5% of a typical PC's CPU (40 maximum).
 
@@ -141,12 +155,12 @@ Click **Low power** (top right) on PCs that struggle, such as a laptop also runn
 ## HFL? roll call, Call Out and JS8Call
 **HFL?** asks "which HFLink stations are out there, and who do you hear?". Every HFLink station that decodes it answers with **the last 3 HFLink stations it heard, with their SNR and the time**. Every machine on frequency learns from all the answers, so the whole network knows who can reach whom.
 
-* **With JS8Call running** (Settings: *Use JS8Call when it's running*; in JS8Call enable the TCP Server API under Settings > Reporting), the **HFL? Roll Call** button sends `@HFLINK HFL?` through JS8Call. It shows on everyone's JS8Call as e.g. `W7ABC: @HFLINK HFL?`. HFLink stations answer as ordinary JS8 messages, spread over the next minute, e.g. `W7MID: W7ABC HFL W7XYZ +08 1830 K7AAA -02 1822` (call, SNR, UTC time). JS8Call does the transmitting and timing. HFLink reads JS8 signals anywhere on the waterfall, usually above 1800 Hz, while its own signals stay at 1250–1750 Hz on the same frequency.
+* **With JS8Call running** (Settings: *Use JS8Call when it's running*; in JS8Call enable the TCP Server API under Settings > Reporting), the **HFL? Roll Call** button sends just `HFL?` through JS8Call. JS8Call puts your callsign in front, so it goes out as `W7ABC: HFL?`. (A JS8 group is optional, Settings > JS8Call; blank by default because it makes every transmission longer.) HFLink stations answer as ordinary JS8 messages, spread over the next minute, e.g. `W7MID: W7ABC HFL W7XYZ +08 1830 K7AAA -02 1822` (call, SNR, UTC time). JS8Call does the transmitting and timing. HFLink reads JS8 signals anywhere on the waterfall, usually above 1800 Hz, while its own signals stay at 1250–1750 Hz on the same frequency.
 * **Without JS8Call**, the same button runs HFLink's own roll call (below), with the same answers sent on the narrow channels.
 * **Only HFLink stations count.** Stations heard and the routing map only include stations that send HFLink commands or HFLink signals. Plain JS8 traffic is ignored, so every path HFLink knows can carry HFLink traffic.
 * **Missed the HFL? itself?** A station that hears the answers but never heard the HFL? waits until they're over, then sends a **Call Out** so it's heard too (Settings: *Call Out after hearing a roll call I missed*).
 
-**Call Out** is one short transmission: "I'm here, and these are the last 3 HFLink stations I heard, with SNR and time". Everyone who decodes it logs you and learns your links. It goes through JS8Call as `@HFLINK HL20 ...` when JS8Call is running, otherwise as two narrow signals at once (your call + your heard list). It's sent:
+**Call Out** is one short transmission: "I'm here, and these are the last 3 HFLink stations I heard, with SNR and time". Everyone who decodes it logs you and learns your links. It goes through JS8Call as `HL20 ...` when JS8Call is running, otherwise as two narrow signals at once (your call + your heard list). It's sent:
 * when you press **Call Out**,
 * if you want, after you change frequency (HFLink asks: *Ask to Call Out after a frequency change*),
 * if you set a reminder (*Remind me to Call Out every ... min*: a chime and a "Call Out now / Skip" window),
@@ -182,6 +196,8 @@ Without JS8Call, **HFL? Roll Call** runs this roll call (anything typed in the m
 * **No clock sync is needed to take part.** Each station counts its slot from the end of the roll-call frame itself. Net control starts the roll call on a JS8 period and sends the gap to group 1 in the frame, so the groups line up with JS8 periods, but nobody's clock has to be right.
 * **Automatic frequency correction:** each station measures how far off frequency net control sounds and corrects its own check-in to match, so the radios' dials can be off by ±40 Hz and check-ins still land on the right channel.
 * **Confirmation:** at the end, net control sends the list of stations it logged. Each station sees either "logged your check-in" or "did NOT log your check-in".
+* **Second chance.** If a roster station is missing or new stations checked in (two new stations can pick the same channel and step on each other), the list also opens one more group: every station that wasn't logged checks in again on a new random channel, and so does a station that missed the roll call itself but hears the list. Up to 3 extra rounds, stopping when no one new gets through; a crowd of newcomers gets 2 groups (14 channels) to spread out in.
+* **Enough open positions:** net control opens at least 1.5 positions for every HFLink station it has heard lately that isn't on its roster.
 * Every station on frequency also decodes the check-ins and sees who checked in. No one starts other transmissions until the roll call is over.
 * **HFL? answers.** By default the roll call is an HFL? (Settings: *My roll calls ask HFL?*): after the check-ins, each station sends a second short signal in its own slot with the last 3 HFLink stations it heard, their SNRs and how long ago. All 7 stations of a group still send at once. **Every station on frequency** learns these links. This roughly doubles the roll-call time, so turn it off if you only want attendance.
 * **A weak check-in next to a strong one is still found:** after decoding, HFLink subtracts the signals it found and decodes again.
@@ -211,6 +227,15 @@ How long it takes, and how weak a signal works (from simulation):
 * The receiving station sees the message with sender, relay path and subject. Attachments are saved automatically. **Received files** opens that folder.
 * The chat shows "Delivered: ..." when the station has it, or "Handed to relay X: ..." when a relay is carrying it onward.
 
+## Get file: two stations send one file at once
+**Get file...** (bottom bar) asks the net for a file by name, for example a bulletin or form other stations already received. Any station that has a file with that name in its **Received files**, and has *Send my Received files when someone asks* on (Settings > Speed & Links, on by default), offers it.
+
+* HFLink picks the version most stations have (same size and checksum) and the **two best-heard** stations that offer it.
+* **Both send at the same time:** one on the normal channel (1250–1750 Hz) and one on a **second channel at 600–1100 Hz** (850 Hz center, well below JS8Call). Your HFLink listens on both and tells each station which blocks to send next, so a 3 KB file comes in about twice as fast (test at +6 dB: 143 s with two stations, 278 s with one).
+* If one of them fades out, the other carries on alone. With only one station offering, it all goes on the normal channel.
+* The file is checked (SHA-1) before it's saved in your Received files.
+* Your radio's receive filter must pass 600–1750 Hz (a normal 2.4–3 kHz SSB/data width is fine; a narrow 500 Hz data filter around 1500 Hz would cut off the second channel).
+
 ## Network: Find a station and relay through other stations
 **Network ON/OFF** (top right) decides whether other stations may use yours as a relay. When it's ON, your station answers searches with paths it knows and accepts messages and files for other stations, then delivers them onward. When it's OFF, your station only answers searches for its own call.
 
@@ -218,8 +243,8 @@ How long it takes, and how weak a signal works (from simulation):
 1. HFLink first suggests a path from **recent SNRs** it already knows on this band: everything it heard, HFL? answers, Call Outs, links and other stations' search answers.
 2. It sends one search (through JS8Call as `HL30 CALL` when JS8Call is running).
 3. **The target answers first**, within a couple of seconds, and repeats its answer once about 12 s later in case the first one was lost.
-4. **Stations with Network ON answer only if they have a measured path** to the target on this band (every hop −6 dB or better, from their own Stations heard). They answer strongest-path first, after the target's quiet window. A station that hears an equal or better answer stays quiet. **Stations without a path don't transmit at all**: nothing is passed on blindly, so the band doesn't flood.
-5. HFLink waits 20 s after the first answer, then picks the path with the shortest estimated delivery time for your message (every hop's speed plus link setup), using its own Stations heard for the first hop. If nothing answers, it searches once more, then tells you nobody reported a path: run an **HFL?** roll call or ask that station to **Call Out**.
+4. **Stations with Network ON answer only if they have a measured path** to the target on this band (every hop −8 dB or better, from their own Stations heard; a hop heard in one direction only counts 3 dB weaker). They answer strongest-path first, after the target's quiet window. A station that hears an equal or better answer stays quiet. **Stations without a path don't transmit at all**: nothing is passed on blindly, so the band doesn't flood.
+5. HFLink waits 20 s after the first answer, then picks the path with the shortest estimated delivery time for your message (every hop's speed plus link setup), using its own Stations heard for the first hop. If nothing answers, it searches once more. If its own Stations heard and HFL? answers still show a path that should carry data (every hop −9 dB or better), it tries that path. Only if there's none does it tell you nobody reported a path: run an **HFL?** roll call or ask that station to **Call Out**.
 
 **Stations you hear well are sent to directly.** If Stations heard shows the station at +3 dB or better (heard within 2 hours), HFLink connects straight to it with no search. If it doesn't answer, HFLink avoids that hop for 30 minutes and searches the network for another path.
 
@@ -231,7 +256,8 @@ How long it takes, and how weak a signal works (from simulation):
 * **Logs:** everything in the chat and log panes is also saved to `HFLink/logs/YYYY-MM-DD.txt`.
 * **Audio devices:** the list shows only devices that are plugged in and working, with the system default first. If you plug in a radio or USB sound card while Settings is open, press **Refresh audio devices**. Devices are saved by name, so it still finds your radio's codec if Windows renumbers devices.
 * **Audio input / output:** the radio's USB audio codec. 48000 Hz works on almost every sound card.
-* **TX audio level:** start at 0.5. Adjust it, together with the radio's drive or DT GAIN, so that ALC shows little or no movement. The OFDM levels (SL4–SL8) have peaks, so set the level while they're transmitting. 16QAM/64QAM need a clean, linear transmitter (no ALC action, no speech processor).
+* **Settings are in tabs:** Station, Radio & Audio, Frequencies, JS8Call, Roll call & Call Out, Station ID, Speed & Links, LAN test. Saving Settings keeps Stations heard, links and the Outbox.
+* **TX drive (main window):** the **TX drive** slider under the status bar changes the audio level live, even in the middle of a transmission, and is remembered **per band**. **Tune** sends a steady 1500 Hz tone (30 s at most, click again to stop; only where you may transmit): set the radio's power to what you want (e.g. 35 W), then raise the drive until the power just gets there with **little or no ALC**. During fast transfers (HF4–HF8) the power meter reads lower than on Tune because of the signal's peaks; that's normal, don't turn it up. 16QAM/64QAM need a clean, linear transmitter (no ALC action, no speech processor).
 * **Max speed level:** lower it (e.g. to 5) if the band is poor or your radio's ALC/linearity can't handle 64QAM cleanly.
 * **Response timeout:** default 5 s. Raise it if you use a long TX delay or a slow PTT.
 * Settings are saved in `~/.hflink.json`. Received files go to `~/HFLink/received`.
@@ -252,8 +278,8 @@ How long it takes, and how weak a signal works (from simulation):
 
 ## For developers / researchers
 * **hflink.py** is the whole program in one file: modem, ARQ protocol, network/relay, roll call, GUI and audio drivers. The protocol is documented in the comments at the top of each section. Main parts:
-  * Modem: Costas-array preamble and 8-MFSK header. SL1–3 are MFSK with Reed-Solomon codes. SL4–8 are 16-carrier pilot-aided OFDM (QPSK/16QAM/64QAM) with a K=7 convolutional code and soft Viterbi decoding.
-  * `Receiver`: streaming sync, header and payload decode.
+  * Modem: 14-tone preamble whose pattern names the frame format, then one convolutionally coded block (soft Viterbi, interleaved over the whole block). HF1–HF3 are MFSK; HF4–HF8 are 16-carrier pilot-aided OFDM (QPSK/16QAM/64QAM).
+  * `Receiver`: streaming sync (several candidates at once), block decode, soft combining of repeats.
   * `Engine`: the protocol state machine. Time is passed in, so it runs the same live and in simulation.
   * `nb_*`: the narrow parallel roll-call check-in modem.
   * `AudioDriver` / `NetAudioDriver`: sound card and LAN audio.
