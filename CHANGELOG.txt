@@ -1,5 +1,61 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.5-dev  (2026-12-14)  New modem (HF1-HF8), Get file from two stations at once, fading simulator
+  EVERY STATION MUST UPDATE: the frame format changed. 1.9.5 can't talk to 1.9.4 or older (JS8Call
+  commands and roll-call check-ins are unchanged).
+  - New modem, from the modem testing chat's design (fixes H1, H2, H3, H5, H6; H4 in part):
+    * Every frame is ONE block with a K=7 convolutional code, soft-decision Viterbi and interleaving
+      over the whole block - header and data together. The old 0.77 s Reed-Solomon header was what
+      failed in fading. ACK, connect, roll call, Find... all use it.
+    * The preamble's tone pattern tells the receiver which frame format follows (15 formats).
+    * Levels renamed HF1-HF8. New robust levels: HF1 16-MFSK 31 Bd rate 1/2, HF2 8-MFSK 62 Bd 1/2,
+      HF3 8-MFSK 62 Bd 3/4 (the 125-baud level is gone: it failed with 2 ms multipath).
+    * Several chunks per transmission at the low levels (HF3: 2), short ACKs on good links (0.8 s).
+    * OFDM pilots every 4th symbol (was 9th) so HF4-HF8 track 1-2 Hz Doppler.
+    * A failed block is kept and combined with its repeat (helps connects and other repeats).
+    * Level thresholds and Find's path-speed table re-measured with HF fading.
+    * Results (2 KB/8 KB files, full ARQ): moderate fading -5 dB 27 bps (1.9.4: failed), 0 dB 52 (19),
+      +5 dB 94 (78), +20 dB 596 (599); poor fading +20 dB 499 (329); clean -5 dB 42 (26).
+    * Roll call at -8 dB: all 6 confirmations got through (1.9.4: 3 of 6).
+  - Get file: ask the net for a file by name. Stations that have it in Received files offer it;
+    the two best send different blocks AT THE SAME TIME, one on 1500 Hz and one on a second
+    channel at 850 Hz (600-1100 Hz). About twice as fast (3 KB at +6 dB: 143 s vs 278 s).
+    Setting: Send my Received files when someone asks (on by default).
+  - Virtual Net: HF fading per link (Off / Good / Moderate / Poor / NVIS); each band/time condition
+    picks its typical fading.
+  - Virtual Net follows the real bands by default ("Live 40m", also 80m/20m): current band ratings,
+    K-index and solar flux from HamQSL.com every 30 min, day/night from the PC clock. Each virtual
+    station has its own Received files; "Give it a file..." and "Get file..." buttons.
+  - New test: test_fill.py.
+
+1.9.4-dev  (2026-12-14)  Drive slider, Settings tabs, second-chance roll calls, simulator fixes
+  ALL STATIONS SHOULD UPDATE TOGETHER: roll call confirmations and JS8 commands changed.
+  - TX drive slider on the main window: changes the level live (even mid-transmission) and is
+    remembered per band. Tune button: steady 1500 Hz tone, 30 s at most, only where you may
+    transmit - set the drive so ALC barely moves.
+  - Settings are in tabs (Station, Radio & Audio, Frequencies, JS8Call, Roll call & Call Out,
+    Station ID, Speed & Links, LAN test). Saving Settings no longer forgets Stations heard,
+    links, routes or the Outbox (that's why a simulator window could "lose" its warmed-up
+    network after a Settings change).
+  - JS8Call: net-wide commands are sent bare ("HFL?", "HL20 ...", "HL30 CALL"); JS8Call adds
+    your callsign. The JS8 group is optional and blank by default (@HFLINK made every
+    transmission longer). Undirected messages are read from JS8Call's band activity.
+  - Roll call second chance: stations that weren't logged (e.g. two picked the same channel)
+    check in again in an extra group, up to 3 rounds; stations that missed the roll call but
+    hear the list check in too. Net control opens enough positions for the stations it has
+    heard lately. Test: 19 stations, 2 on the roster, all logged when net control had heard them.
+  - Find: relays answer with paths down to -8 dB (was -6), weakest last. If nobody answers but
+    your own information shows a path (every hop -9 dB or better), HFLink tries it instead of
+    giving up.
+  - Simulation lockout: an HFLink window opened from the Virtual Net can never reach a radio
+    (no sound card, PTT, flrig, serial port or JS8Call; those settings are hidden), and shows
+    "SIMULATION - NOT ON THE AIR".
+  - Virtual Net: stations opened in HFLink windows no longer get stuck after the Virtual Net is
+    closed (old stuck stations are fixed when the layout loads); "Make virtual" button for an
+    offline station; every Find decision in the log; Data 1200-1800 / Wide speaker filter and a
+    radio-like AGC; monitor says when there's nothing to hear; 4-color links and a map legend.
+  - Weak-signal speed (2 KB at -5 dB) is being worked on separately; not in this version.
+
 1.9.3-dev  (2026-12-13)  HFL?, Call Out, JS8Call, smarter Find
   ALL STATIONS SHOULD UPDATE TOGETHER: roll calls now use 15 s groups and Find works differently.
   - HFL? roll call: every HFLink station answers with the last 3 HFLink stations it heard, with

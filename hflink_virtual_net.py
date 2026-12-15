@@ -38,6 +38,11 @@ import subprocess  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIM_HOME = os.path.join(os.path.expanduser("~"), "HFLink", "virtual_net", "stations")
+
+
+def _sim_home_of(call):
+    """True if this station has been opened in an HFLink window from the Virtual Net."""
+    return bool(call) and os.path.isfile(os.path.join(SIM_HOME, call, ".hflink.json"))
 WF_ROWS, WF_FMAX = 90, 3000.0        # simulator waterfall: rows, top frequency (Hz)
 WF_BINS = int(WF_FMAX / (H.FS / 1024))
 MAX_WINDOWS = 6          # full HFLink windows at once (each is a whole HFLink: ~3-5% CPU)
@@ -51,6 +56,7 @@ sys.argv = [sys.argv[0]]
 sys.path.insert(0, d)
 import hflink as H
 H.CFG_PATH = p
+H.SIM_LOCK = True            # simulation only: this window can never reach a radio
 _ask = H.App._ask
 def ask(self, key, *a, **k):
     if key == "lan":
@@ -431,6 +437,92 @@ CONDITIONS = {
 }
 
 
+# HF fading (Watterson two-path, Gaussian Doppler; ITU-R F.1487 / CCIR 520 style)
+FADING = {"Off": None, "Good": (0.5e-3, 0.1), "Moderate": (1.0e-3, 0.5), "Poor": (2.0e-3, 1.0),
+          "NVIS": (2.0e-3, 2.0)}
+COND_FADING = {"80m day": "NVIS", "80m night": "Moderate", "40m day": "Moderate", "40m night": "Poor",
+               "40m winter night": "Poor", "20m day": "Good", "20m night": "Moderate"}
+_FR = 20.0                     # fading process sample rate (Hz); Doppler is at most 2 Hz
+
+
+class LinkFading:
+    """Fading of one link (both directions fade together). A 15-minute loop, made lazily."""
+
+    def __init__(self, preset, seed):
+        delay, spread = FADING[preset]
+        self.d = int(round(delay * H.FS))
+        rng = np.random.default_rng(seed)
+        n = int(900 * _FR)
+        f = np.fft.fftfreq(n, 1 / _FR)
+        Hs = np.sqrt(np.exp(-f ** 2 / (2 * (spread / 2.0) ** 2)))
+        taps = []
+        for _ in range(2):
+            w = rng.normal(size=n) + 1j * rng.normal(size=n)
+            g = np.fft.ifft(np.fft.fft(w) * Hs)
+            g /= np.sqrt(np.mean(np.abs(g) ** 2) * 2)
+            taps.append(np.concatenate([g, g[:1]]))
+        self.g = np.array(taps)
+        self.n = n
+
+    def gains(self, t0, n):
+        t = (t0 + np.arange(n) / H.FS) * _FR % self.n
+        i = t.astype(int)
+        fr = t - i
+        return [g[i] * (1 - fr) + g[i + 1] * fr for g in self.g]
+
+
+# Live conditions: HamQSL.com (N0NBH) solar data - band ratings by day/night, K-index, solar flux
+LIVE_URL = "https://www.hamqsl.com/solarxml.php"
+LIVE_BANDS = {"Live 80m": ("80m", "80m-40m"), "Live 40m": ("40m", "80m-40m"), "Live 20m": ("20m", "30m-20m")}
+LIVE_OFFSET = {"Good": 3.0, "Fair": 0.0, "Poor": -8.0}
+FADE_ORDER = ["Good", "Moderate", "Poor", "NVIS"]
+
+
+def fetch_live():
+    """Current solar data from HamQSL. Returns dict or raises."""
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    req = urllib.request.Request(LIVE_URL, headers={"User-Agent": "HFLink Virtual Net (amateur radio simulator)"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        root = ET.fromstring(r.read())
+    d = dict(bands={})
+
+    def num(tag):
+        e = root.find(".//" + tag)
+        try:
+            return float(str(e.text).strip()) if e is not None else None
+        except ValueError:
+            return None
+    d["sfi"], d["k"], d["a"] = num("solarflux"), num("kindex"), num("aindex")
+    up = root.find(".//updated")
+    d["updated"] = up.text.strip() if up is not None and up.text else ""
+    for b in root.iter("band"):
+        if b.get("name") and b.get("time") and b.text:
+            d["bands"][(b.get("name"), b.get("time").lower())] = b.text.strip()
+    if not d["bands"]:
+        raise ValueError("no band conditions in the data")
+    return d
+
+
+def live_conditions(choice, data, when=None):
+    """Simulator settings for a 'Live 40m' style choice: (preset, offset dB, fading, text)."""
+    band, group = LIVE_BANDS[choice]
+    t = time.localtime(when)
+    day = 7 <= t.tm_hour < 19
+    winter = t.tm_mon in (11, 12, 1, 2)
+    preset = "%s %s" % (band, "day" if day else ("winter night" if band == "40m" and winter else "night"))
+    rating = data["bands"].get((group, "day" if day else "night"), "Fair")
+    off = LIVE_OFFSET.get(rating, 0.0)
+    fade = COND_FADING.get(preset, "Moderate")
+    k = data.get("k")
+    if k is not None and k >= 3:            # geomagnetic disturbance: fading gets worse
+        fade = FADE_ORDER[min(len(FADE_ORDER) - 1, FADE_ORDER.index(fade) + (2 if k >= 5 else 1))]
+    txt = "%s: HamQSL says %s (%s), K=%s, SFI %s -> %s, %s fading" % (
+        choice, rating, "day" if day else "night", "?" if k is None else "%g" % k,
+        "?" if data.get("sfi") is None else "%g" % data["sfi"], preset, fade)
+    return preset, off, fade, txt
+
+
 def profile_snr(points, d):
     """Linear interpolation; None where the band gives no path."""
     if d <= points[0][0]:
@@ -465,6 +557,9 @@ class Model:
         self.skip_from = 0.0
         self.skip_to = 0.0
         self.preset = "Custom"       # or one of CONDITIONS (band + time of day)
+        self.fading = "Off"          # FADING preset
+        self.live = None             # "Live 40m" etc: follow HamQSL's current band conditions
+        self.offset = 0.0            # dB added for the live band rating
         self.overrides = {}          # "A|B" (sorted) -> snr float or None (= no path)
         self.__dict__.update(kw)
 
@@ -487,7 +582,7 @@ class Model:
         pw = 10 * math.log10(max(1.0, tx.power) / POWER_REF)
         if self.preset in CONDITIONS:
             base = profile_snr(CONDITIONS[self.preset][1], d)
-            return None if base is None else base + pw - (rx.noise_s - 4) * 6.0
+            return None if base is None else base + self.offset + pw - (rx.noise_s - 4) * 6.0
         if d > self.max_range or (self.skip_to > self.skip_from and self.skip_from <= d <= self.skip_to):
             return None
         return self.band + pw - (rx.noise_s - 4) * 6.0 - self.loss * max(0.0, d - 300) / 1000.0
@@ -558,13 +653,15 @@ class Band(threading.Thread):
         self.port = BAND_PORT
         self.monitor = None          # callsign whose receive audio is shown/played in the GUI
         self.mon = deque(maxlen=60)  # 0.1 s blocks of what that station hears
+        self.fade = {}               # (a, b, preset) -> LinkFading
 
     # ---------------------------------------------------------- virtual operators
     def _make_engine(self, st):
         cfg = dict(H.DEFAULTS)
         cfg.update(call=st.call, network=st.network, auto_checkin=st.auto_checkin, low_power=True,
                    checkin_text=st.status[:H.CHECKIN_TEXT_MAX], idle_disc_min=5, start_level=2,
-                   country=st.country(), license_class=st.licence)
+                   country=st.country(), license_class=st.licence,
+                   rx_dir=os.path.join(SIM_HOME, st.call, "received"))      # its own Received files
 
         def emit(ev, _st=st, **kw):
             self._on_event(_st, ev, kw)
@@ -673,12 +770,33 @@ class Band(threading.Thread):
             self.log(st.call, "path to %s: %s" % (kw["target"], kw["text"]))
         elif ev == "route_fail":
             self.log(st.call, "could not find %s" % kw["target"])
+        elif ev == "fill":
+            w = kw["what"]
+            if w == "start":
+                self.log(st.call, "getting %s (%d bytes) from %s" % (kw["name"], kw["size"], " + ".join(
+                    "%s (%s Hz)" % (h, "1500" if i == 0 else "850") for i, h in enumerate(kw["holders"]))))
+            elif w == "done":
+                self.log(st.call, "got %s (%d bytes) in %.0f s" % (kw["name"], kw["size"], kw["secs"]))
+            elif w == "failed":
+                self.log(st.call, "could not get %s: %s" % (kw["name"], kw["why"]))
+        elif ev == "file" and kw.get("fill"):
+            try:
+                d = st.engine.cfg["rx_dir"]
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, os.path.basename(kw["name"])), "wb") as f:
+                    f.write(kw["data"])
+            except OSError:
+                pass
+        elif ev == "find_decision":
+            self.log(st.call, "heard Find from %s for %s: %s" % (kw["orig"], kw["target"], kw["what"]))
         elif ev == "status":
             st.state = kw.get("state", st.state)
         elif ev == "log":
             t = kw.get("text", "")
             if (t.startswith("Relaying") or t.startswith("Roll call from") or "Searching" in t
                     or t.startswith("Known path") or t.startswith("No better path")
+                    or t.startswith("No answers to the search") or "checking in again" in t
+                    or t.startswith("Logged ")
                     or (t.startswith("SNR report") and _st_is_ncs(st))):
                 self.log(st.call, t)
 
@@ -834,6 +952,8 @@ class Band(threading.Thread):
                 self.log(st.call, "HFL? roll call")
             elif k == "callout" and st and st.engine:
                 st.engine.cmd_callout(now)
+            elif k == "getfile" and st and st.engine:
+                st.engine.cmd_get_file(c[2], now)
 
     def _tick(self, n, now):
         with self.lock:
@@ -850,11 +970,13 @@ class Band(threading.Thread):
                     x[:m] = [st.rxbuf.popleft() for _ in range(m)]
                     src[st.call] = x
             elif st.tx is not None:
-                a, p = st.tx
+                a, p = st.tx[0], st.tx[1]
                 x = np.zeros(n, np.float32)
                 seg = a[p:p + n]
                 x[:len(seg)] = seg
                 src[st.call] = x
+                if self.model.fading != "Off" and len(st.tx) > 2:
+                    src[st.call] = (x, st.tx[2], p)        # analytic signal, for fading
         # what each station hears
         for st in sts:
             if st.real and (not st.addr or now - st.last_seen > 15):
@@ -867,7 +989,12 @@ class Band(threading.Thread):
                 s = self.model.snr(self.stations[call], st)
                 if s is None:
                     continue
-                mix += x * (10 ** ((min(s, SNR_TOP) - SNR_TOP) / 20))
+                gain = 10 ** ((min(s, SNR_TOP) - SNR_TOP) / 20)
+                if self.model.fading != "Off":
+                    x = self._faded(call, st.call, x, n, now)
+                elif isinstance(x, tuple):
+                    x = x[0]
+                mix += x * gain
             if st.call == self.monitor:
                 self.mon.append(np.zeros(n, np.float32) if transmitting else mix.copy())
             if st.real:
@@ -887,12 +1014,36 @@ class Band(threading.Thread):
             else:
                 a = st.engine.poll_tx(now)
                 if a is not None:
-                    st.tx = [np.concatenate([np.zeros(int(0.15 * H.FS), np.float32), a]), 0]
+                    a = np.concatenate([np.zeros(int(0.15 * H.FS), np.float32), a])
+                    st.tx = [a, 0]
+                    if self.model.fading != "Off":
+                        from scipy.signal import hilbert
+                        st.tx.append(hilbert(a).astype(np.complex64))
+
+    def _faded(self, a, b, x, n, now):
+        """x as heard over the a<->b link with HF fading (two paths, each fading)."""
+        key = (min(a, b), max(a, b), self.model.fading)
+        lf = self.fade.get(key)
+        if lf is None:
+            lf = self.fade[key] = LinkFading(self.model.fading, seed=abs(hash(key)) % (2 ** 31))
+        g1, g2 = lf.gains(now, n)
+        if isinstance(x, tuple):                       # virtual station: full two-path model
+            xr, ah, p = x
+            seg = ah[p:p + n]
+            d = lf.d
+            seg2 = ah[max(0, p - d):p - d + n] if p - d >= 0 else np.concatenate(
+                [np.zeros(d - p, np.complex64), ah[:max(0, p - d + n)]])
+            y = np.zeros(n, np.complex64)
+            y[:len(seg)] += g1[:len(seg)] * seg
+            y[:len(seg2)] += g2[:len(seg2)] * seg2[:n]
+            return np.real(y).astype(np.float32)
+        return (x * np.abs(g1 + g2)).astype(np.float32)   # real PC's audio: amplitude fading only
 
 
 # ------------------------------------------------------------------ GUI
 BG, PANEL, FG, DIM, ACC, ENTRY = H.BG, H.PANEL, H.FG, H.DIM, H.ACC, H.ENTRY
 GREEN, RED, BLUE, YELLOW = H.GREEN, H.RED, H.BLUE, "#c8b04a"
+AMBER = "#d9822b"                   # link: usable but slow (down to HFLink's Find limit)
 LON0, LON1, LAT0, LAT1 = -170.0, -50.0, 22.0, 75.0
 FIRST = ["W7", "K7", "N7", "KE7", "KF7", "W6", "K6", "W0", "K0", "W9", "K9", "W8", "K8", "W5", "K5", "W4", "K4",
          "W1", "K1", "W2", "K2", "W3", "K3", "VE3", "VE7", "VA6", "VE5", "VE2", "VO1", "VE9"]
@@ -1004,13 +1155,21 @@ class App:
         ttk.Label(bm, text="Conditions").grid(row=5, column=0, sticky="w", pady=(4, 0))
         self.cond_v = tk.StringVar(value=self.band.model.preset)
         cb = ttk.Combobox(bm, textvariable=self.cond_v, state="readonly", width=15,
-                          values=["Custom"] + list(CONDITIONS))
+                          values=list(LIVE_BANDS) + ["Custom"] + list(CONDITIONS))
         cb.grid(row=5, column=1, sticky="w", padx=4, pady=(4, 0))
         cb.bind("<<ComboboxSelected>>", lambda e: self._set_conditions())
         ttk.Button(bm, text="Warm up", command=self._warm).grid(row=5, column=2, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(bm, text="Fading").grid(row=6, column=0, sticky="w", pady=(4, 0))
+        self.fade_v = tk.StringVar(value=self.band.model.fading)
+        fcb = ttk.Combobox(bm, textvariable=self.fade_v, state="readonly", width=15, values=list(FADING))
+        fcb.grid(row=6, column=1, sticky="w", padx=4, pady=(4, 0))
+        fcb.bind("<<ComboboxSelected>>", lambda e: self._set_fading())
         self.links_all = tk.BooleanVar(value=False)
         ttk.Checkbutton(bm, text="Show all links", variable=self.links_all,
-                        command=lambda: self._draw_stations()).grid(row=3, column=2, rowspan=2)
+                        command=lambda: self._draw_stations()).grid(row=3, column=2, sticky="w")
+        self.legend_v = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bm, text="Legend", variable=self.legend_v,
+                        command=lambda: self._draw_stations()).grid(row=4, column=2, sticky="w")
         # station editor
         se = ttk.LabelFrame(side, text=" Selected station ", padding=6)
         se.pack(fill="x", pady=6)
@@ -1043,12 +1202,18 @@ class App:
         ttk.Button(bb, text="Remove", command=self._remove).pack(side="left", padx=3)
         bb2 = ttk.Frame(se)
         bb2.grid(row=7, column=0, columnspan=3, sticky="w", pady=(3, 0))
-        ttk.Button(bb2, text="Send test message...", command=self._send_test).pack(side="left")
-        ttk.Button(bb2, text="Start roll call from here", command=self._rollcall).pack(side="left", padx=3)
+        ttk.Button(bb2, text="Test message...", command=self._send_test).pack(side="left")
+        ttk.Button(bb2, text="Roll call from here", command=self._rollcall).pack(side="left", padx=3)
+
         bb3 = ttk.Frame(se)
         bb3.grid(row=8, column=0, columnspan=3, sticky="w", pady=(3, 0))
-        ttk.Button(bb3, text="Operate in HFLink...", command=self._operate).pack(side="left")
-        ttk.Label(bb3, text="full HFLink window for this station", style="Dim.TLabel").pack(side="left", padx=6)
+        self._op_b = ttk.Button(bb3, text="Operate in HFLink...", command=self._operate)
+        self._op_b.pack(side="left")
+        self.mkv_b = ttk.Button(bb3, text="Make virtual", command=self._make_virtual)
+        self._op_l = ttk.Label(bb3, text="", style="Dim.TLabel")
+        self._op_l.pack(side="left", padx=6)
+        ttk.Button(bb3, text="Give it a file...", command=self._give_file).pack(side="left")
+        ttk.Button(bb3, text="Get file...", command=self._get_file).pack(side="left", padx=3)
         # links
         lf = ttk.LabelFrame(side, text=" Links from selected (double-click to override) ", padding=4)
         lf.pack(fill="both", expand=True)
@@ -1064,11 +1229,16 @@ class App:
         mf.pack(fill="x")
         mc = ttk.Frame(mf)
         mc.pack(side="right", fill="y", padx=(6, 0))
-        self.mon_l = ttk.Label(mc, text="Hearing at: (select a station)", width=30)
+        self.mon_l = ttk.Label(mc, text="Hearing at: (select a station)", width=38)
         self.mon_l.pack(anchor="w")
         self.listen = tk.BooleanVar(value=False)
-        ttk.Checkbutton(mc, text="Listen on speakers", variable=self.listen,
-                        command=self._listen_toggle).pack(anchor="w", pady=2)
+        lrow = ttk.Frame(mc)
+        lrow.pack(anchor="w", pady=2)
+        ttk.Checkbutton(lrow, text="Listen on speakers", variable=self.listen,
+                        command=self._listen_toggle).pack(side="left")
+        self.filt_v = tk.StringVar(value="Data 1200-1800")
+        ttk.Combobox(lrow, textvariable=self.filt_v, state="readonly", width=14,
+                     values=["Data 1200-1800", "Wide 200-3000"]).pack(side="left", padx=4)
         vf = ttk.Frame(mc)
         vf.pack(anchor="w")
         ttk.Label(vf, text="Volume").pack(side="left")
@@ -1155,9 +1325,10 @@ class App:
                 m.snr(a, b) is not None or m.snr(b, a) is not None) else None
             if s is None:
                 continue
-            col = GREEN if s >= 10 else (YELLOW if s >= 0 else RED)
+            col = GREEN if s >= 10 else (YELLOW if s >= 0 else (AMBER if s >= H.REACH_SNR else RED))
             cv.create_line(*self._xy(a.lat, a.lon), *self._xy(b.lat, b.lon), fill=col,
-                           width=1 if self.links_all.get() else 2, tags="st", stipple="" if s >= 0 else "gray50")
+                           width=1 if self.links_all.get() else 2, tags="st",
+                           dash=() if s >= H.REACH_SNR else (3, 3))
         now = time.monotonic()
         for st in sts:
             if st.lat is None:
@@ -1172,6 +1343,7 @@ class App:
                            outline="white" if st.call == self.sel else "", width=2, tags=("st", "s:" + st.call))
             cv.create_text(x + 8, y - 8, text=st.call, fill=FG if st.call == self.sel else DIM, anchor="w",
                            font=("Segoe UI", 8), tags=("st", "s:" + st.call))
+        self._legend(cv)
         # unplaced real stations, top-left
         y0 = 14
         for st in sts:
@@ -1180,6 +1352,32 @@ class App:
                 cv.create_text(26, y0, text=st.call + "  (drag me to my location)", fill=ACC, anchor="w",
                                font=("Segoe UI", 9, "bold"), tags=("st", "s:" + st.call))
                 y0 += 20
+
+    def _legend(self, cv):
+        """What the colors mean (bottom-left of the map)."""
+        if not self.legend_v.get():
+            return
+        h = max(100, cv.winfo_height())
+        rows = [("line", GREEN, "+10 dB or better: fast"),
+                ("line", YELLOW, "0 to +10 dB: medium speed"),
+                ("line", AMBER, "%+.0f to 0 dB: slow, Find uses it" % H.REACH_SNR),
+                ("dash", RED, "below %+.0f dB: marginal, Find skips it" % H.REACH_SNR),
+                ("dot", BLUE, "virtual station"),
+                ("dot", ACC, "HFLink window / real PC"),
+                ("dot", DIM, "offline (Make virtual)"),
+                ("dot", RED, "transmitting now")]
+        x0, y0 = 8, h - 8 - 16 * len(rows) - 22
+        cv.create_rectangle(x0, y0, x0 + 236, h - 8, fill=PANEL, outline=DIM, tags="st")
+        cv.create_text(x0 + 8, y0 + 10, text="Links (weaker direction) / stations", fill=FG, anchor="w",
+                       font=("Segoe UI", 8, "bold"), tags="st")
+        for i, (kind, col, txt) in enumerate(rows):
+            y = y0 + 28 + 16 * i
+            if kind == "dot":
+                cv.create_oval(x0 + 14, y - 5, x0 + 24, y + 5, fill=col, outline="", tags="st")
+            else:
+                cv.create_line(x0 + 8, y, x0 + 30, y, fill=col, width=2, tags="st",
+                               dash=(3, 3) if kind == "dash" else ())
+            cv.create_text(x0 + 38, y, text=txt, fill=FG, anchor="w", font=("Segoe UI", 8), tags="st")
 
     # ---------------------------------------------------------- map interaction
     def _hit(self, x, y):
@@ -1317,6 +1515,21 @@ class App:
         self._show_station()
         self._save_layout()
 
+    def _offline(self, st):
+        return st.real and (not st.addr or time.monotonic() - st.last_seen > 15) and st.call not in self.procs
+
+    def _make_virtual(self):
+        st = self.band.stations.get(self.sel) if self.sel else None
+        if st is None or not self._offline(st):
+            return
+        if st.lat is None:
+            self.write("Drag %s to its place on the map first." % st.call)
+            return
+        self.band.release_real(st.call)
+        self.write("%s is a virtual station again." % st.call)
+        self._show_station()
+        self._draw_stations()
+
     def _remove(self):
         if self.sel:
             self.band.remove(self.sel)
@@ -1325,8 +1538,71 @@ class App:
             self._save_layout()
 
     # ---------------------------------------------------------- editors
+    def _set_fading(self):
+        self.band.model.fading = self.fade_v.get()
+        self.write("Fading: %s%s" % (self.band.model.fading, "" if self.band.model.fading == "Off" else
+                                      " (%.1f ms between paths, %.1f Hz Doppler spread)" % (
+                                          FADING[self.band.model.fading][0] * 1000, FADING[self.band.model.fading][1])))
+        self._save_layout()
+
+    # ---------------------------------------------------------- live band conditions (HamQSL)
+    def _live_start(self):
+        if getattr(self, "_live_job", None):
+            self.root.after_cancel(self._live_job)
+        self._live_job = None
+        self._live_fetch()
+
+    def _live_fetch(self):
+        def go():
+            try:
+                self.ui_q.put(("live", fetch_live()))
+            except Exception as e:
+                self.ui_q.put(("live", e))
+        threading.Thread(target=go, daemon=True).start()
+        self._live_job = self.root.after(30 * 60 * 1000, self._live_fetch)      # every 30 min
+
+    def _live_apply(self, data=None):
+        m = self.band.model
+        if not m.live:
+            return
+        if isinstance(data, Exception):
+            self.write("Live conditions: couldn't reach HamQSL.com (%s); will try again in 30 min." % data)
+            if getattr(self, "_live_data", None) is None:     # nothing yet: typical conditions for the hour
+                self._live_data = dict(bands={}, k=None, sfi=None)
+            data = None
+        if data is not None:
+            self._live_data = data
+        data = getattr(self, "_live_data", None)
+        if data is None:
+            return
+        preset, off, fade, txt = live_conditions(m.live, data)
+        changed = (preset, off, fade) != (m.preset, m.offset, m.fading)
+        m.preset, m.offset, m.fading = preset, off, fade
+        self.fade_v.set(fade)
+        if changed:
+            self.write("Live conditions - " + txt)
+            self._save_layout()
+            self._warm()
+            self._draw_stations()
+        if not getattr(self, "_live_tick", None):            # day/night can change between fetches
+            def tick():
+                self._live_tick = self.root.after(10 * 60 * 1000, tick)
+                self._live_apply()
+            self._live_tick = self.root.after(10 * 60 * 1000, tick)
+
     def _set_conditions(self):
-        self.band.model.preset = self.cond_v.get()
+        choice = self.cond_v.get()
+        if choice in LIVE_BANDS:
+            self.band.model.live = choice
+            self.write("%s: following the current band conditions from HamQSL.com (N0NBH)..." % choice)
+            self._live_start()
+            return
+        self.band.model.live = None
+        self.band.model.offset = 0.0
+        self.band.model.preset = choice
+        if self.band.model.preset in COND_FADING:          # each band/time has its typical fading
+            self.fade_v.set(COND_FADING[self.band.model.preset])
+            self._set_fading()
         self.write("Conditions: %s%s" % (self.band.model.preset, "" if self.band.model.preset in CONDITIONS
                                           else " (band strength / loss / range / skip numbers)"))
         self._save_layout()
@@ -1371,6 +1647,8 @@ class App:
             else:
                 txt = "REAL HFLink station at %s  (%s)" % ("%s:%d" % st.addr if st.addr else "?",
                                                             "online" if age < 15 else "not heard for %.0f s" % age)
+            if self._offline(st):
+                txt += "\nOffline: click 'Make virtual' to have the simulator run it again."
             if st.noise_warn:
                 txt += "\nThis PC has its own LAN noise set (%s). Set it to blank so this band controls the noise." % st.noise_warn
         else:
@@ -1507,7 +1785,7 @@ class App:
         except Exception:
             pass
         c = st.country()
-        cfg.update(call=st.call, audio_mode="lan", net_peers="127.0.0.1:%d" % self.band.port, net_port=port,
+        cfg.update(call=st.call, sim_lock=True, audio_mode="lan", net_peers="127.0.0.1:%d" % self.band.port, net_port=port,
                    net_snr="", network=st.network, auto_checkin=st.auto_checkin,
                    checkin_text=st.status[:H.CHECKIN_TEXT_MAX], country=c, license_class=st.licence,
                    lic_ok="%s|%s" % (st.call, c), auto_setup_done=True, ptt_ok=True,
@@ -1581,11 +1859,22 @@ class App:
             r = np.maximum(np.array(rows, np.float32)[::-1], -180)
             self.wf = np.vstack([r, self.wf])[:WF_ROWS]
             self._draw_wf()
-        # speakers: simple AGC like a receiver, then 8 kHz -> 48 kHz
+        # speakers: receive filter + AGC like a radio, then 8 kHz -> 48 kHz
         if self.listen.get() and self.audio_stream is not None:
-            rms = float(np.sqrt(np.mean(x ** 2)) + 1e-6)
-            self.agc = 0.9 * self.agc + 0.1 * rms if rms < self.agc else 0.5 * self.agc + 0.5 * rms
-            y = x / self.agc * 0.12 * (self.vol.get() / 50.0)
+            from scipy.signal import butter, sosfilt, sosfilt_zi
+            want = self.filt_v.get()
+            if getattr(self, "_filt_kind", None) != want:
+                lo, hi = (1200, 1800) if want.startswith("Data") else (200, 3000)
+                self._sos = butter(4, [lo, hi], btype="band", fs=H.FS, output="sos")
+                self._zi = sosfilt_zi(self._sos) * 0.0
+                self._filt_kind = want
+            y, self._zi = sosfilt(self._sos, x, zi=self._zi)
+            rms = float(np.sqrt(np.mean(y ** 2)) + 1e-7)
+            # noise floor: follows quiet moments quickly, rises only slowly
+            self.nfl = rms if rms < getattr(self, "nfl", 1e9) else self.nfl * 1.01
+            level = max(rms, 2.5 * self.nfl)        # hiss plays well below signals, never pumped up
+            self.agc = level if level > self.agc else 0.92 * self.agc + 0.08 * level   # fast attack, slow release
+            y = y / self.agc * 0.15 * (self.vol.get() / 50.0)
             y = np.tanh(y).astype(np.float32)
             y = np.repeat(y, 6)                       # 8000 -> 48000 Hz
             y = np.convolve(y, np.ones(6, np.float32) / 6, mode="same").astype(np.float32)
@@ -1652,6 +1941,33 @@ class App:
             self.audio_stream = None
             self.audio_q.clear()
 
+    def _give_file(self):
+        """Copy a file into the selected station's Received files (so it can offer it to Get file)."""
+        from tkinter import filedialog
+        import shutil
+        st = self.band.stations.get(self.sel) if self.sel else None
+        if st is None:
+            self.write("Select a station first.")
+            return
+        p = filedialog.askopenfilename(title="File for %s's Received files" % st.call, parent=self.root)
+        if not p:
+            return
+        d = os.path.join(SIM_HOME, st.call, "received")
+        os.makedirs(d, exist_ok=True)
+        shutil.copy2(p, d)
+        self.write("%s now has %s in its Received files" % (st.call, os.path.basename(p)))
+
+    def _get_file(self):
+        from tkinter import simpledialog
+        st = self.band.stations.get(self.sel) if self.sel else None
+        if st is None or st.real:
+            self.write("Select a virtual station (or use Get file in its HFLink window).")
+            return
+        name = simpledialog.askstring("Get file", "File name to ask the net for:", parent=self.root)
+        if name and name.strip():
+            self.band.cmd_q.put(("getfile", st.call, name.strip()))
+            self.log_get = name
+
     def _rollcall(self):
         st = self.band.stations.get(self.sel) if self.sel else None
         if st is None or st.real:
@@ -1683,6 +1999,8 @@ class App:
                     self.logt.configure(state="disabled")
                 elif k == "error":
                     self.write(v)
+                elif k == "live":
+                    self._live_apply(v)
                 elif k == "new_real":
                     self._save_layout_soon = True
         except queue.Empty:
@@ -1704,13 +2022,36 @@ class App:
                     + ("\n%.2f, %.2f" % (st.lat, st.lon) if st.lat else ""))
         self._check_procs()
         self._monitor_poll()
+        self._monitor_note()
         self.root.after(250, self._poll)
+
+    def _monitor_note(self):
+        st = self.band.stations.get(self.sel) if self.sel else None
+        if st is None:
+            txt = "Hearing at: (select a station)"
+        elif st.real and (not st.addr or time.monotonic() - st.last_seen > 15):
+            txt = "%s is offline - nothing to hear" % st.call
+        elif (not st.real and st.tx is not None) or (st.real and len(st.rxbuf) > 0):
+            txt = "%s is transmitting (receiver muted)" % st.call
+        else:
+            txt = "Hearing at: %s" % st.call
+        if self.mon_l.cget("text") != txt:
+            self.mon_l.configure(text=txt)
+        show = st is not None and self._offline(st)
+        if show and not self.mkv_b.winfo_ismapped():
+            self._op_l.pack_forget()
+            self.mkv_b.pack(side="left", padx=(4, 0), after=self._op_b)
+        elif not show and self.mkv_b.winfo_ismapped():
+            self.mkv_b.pack_forget()
+            self._op_l.pack(side="left", padx=6)
 
     def _save_layout(self):
         m = self.band.model
         d = dict(model=dict(band=m.band, loss=m.loss, max_range=m.max_range, skip_from=m.skip_from,
-                            skip_to=m.skip_to, overrides=m.overrides, preset=m.preset),
-                 stations=[s.to_json() for s in self.band.stations.values()])
+                            skip_to=m.skip_to, overrides=m.overrides, preset=m.preset, fading=m.fading,
+                            live=m.live),
+                 stations=[dict(s.to_json(), real=False) if (s.call in self.procs or _sim_home_of(s.call))
+                           else s.to_json() for s in self.band.stations.values()])
         try:
             with open(LAYOUT, "w") as f:
                 json.dump(d, f, indent=1)
@@ -1722,6 +2063,9 @@ class App:
             d = json.load(open(LAYOUT))
         except Exception:
             self.write("New virtual net: use 'Add random...' or 'Load roster CSV...' to add stations.")
+            self.band.model.live = "Live 40m"
+            self.cond_v.set("Live 40m")
+            self._live_start()
             return
         m = d.get("model", {})
         for k in ("band", "loss", "max_range", "skip_from", "skip_to"):
@@ -1730,9 +2074,17 @@ class App:
                 self.mvars[k].set(str(m[k]))
         self.band.model.overrides = m.get("overrides", {})
         self.band.model.preset = m.get("preset", "Custom") if m.get("preset", "Custom") in CONDITIONS else "Custom"
+        self.band.model.fading = m.get("fading", "Off") if m.get("fading") in FADING else "Off"
+        self.fade_v.set(self.band.model.fading)
+        if m.get("live") in LIVE_BANDS or "live" not in m:      # older layouts: start following live conditions
+            self.band.model.live = m.get("live") if m.get("live") in LIVE_BANDS else "Live 40m"
+            self.cond_v.set(self.band.model.live)
+            self._live_start()
         self.cond_v.set(self.band.model.preset)
         n = 0
         for s in d.get("stations", []):
+            if s.get("real") and _sim_home_of(s.get("call", "")):
+                s = dict(s, real=False)      # was opened in an HFLink window here: virtual again
             st = Station(**s)
             if st.real:
                 self.band.stations[st.call] = st       # position remembered; goes online when it says hello
@@ -1745,12 +2097,12 @@ class App:
     def _quit(self):
         self.listen.set(False)
         self._listen_toggle()
+        self._save_layout()                 # (stations open in HFLink windows are saved as virtual)
         for proc, port, path in self.procs.values():
             try:
                 proc.terminate()
             except Exception:
                 pass
-        self._save_layout()
         self.band.running = False
         self.root.destroy()
 

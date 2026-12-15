@@ -1,58 +1,78 @@
 # HFLink protocol specification
 
-Version: HFLink 1.9.3-dev. This document, together with the source code `hflink.py`, is the public documentation of the HFLink technique, as required for amateur data emissions by FCC 47 CFR 97.309(a)(4). Nothing in the protocol is secret or proprietary.
+Version: HFLink 1.9.5 (development). This document, together with the source code `hflink.py`, is the public documentation of the HFLink technique, as required for amateur data emissions by FCC 47 CFR 97.309(a)(4). Nothing in the protocol is secret or proprietary. **1.9.5 changed the frame format: it doesn't work with 1.9.4 or earlier.**
 
 ## 1. Signal
 
 * Upper sideband. Audio 1250–1750 Hz (centre 1500 Hz). Occupied bandwidth 500 Hz, well within the 2.8 kHz HF data limit, and also within the 500 Hz limit of 97.221(c) for automatically controlled stations.
+* **Second channel** (file fill only, §8a): the same signal moved down to 600–1100 Hz (centre 850 Hz). Each station still sends one 500 Hz signal at a time.
 * Internal sample rate: 8000 Hz.
-* Frames start with a preamble and a header, followed by an optional payload. Several frames can be sent in one transmission, separated by 40 ms of silence.
+* A frame is a preamble, then one coded block (and, for OFDM levels, the OFDM data). Several frames can be sent in one transmission, separated by 40 ms of silence.
 
-## 2. Preamble (sync)
+## 2. Preamble (sync) and frame format
 
-14 symbols of 7-tone FSK, 62.5 baud (128 samples each), tone spacing 62.5 Hz. Tone *t* (0–6) is at 1500 + (t − 3)·62.5 Hz. The tone sequence is the 7×7 Costas array `3 1 4 0 6 5 2`, sent twice. Receivers use it for frame detection, timing, and frequency offset (±47 Hz coarse, then refined from the phase drift).
+14 symbols of 7-tone FSK, 62.5 baud (128 samples each), tone spacing 62.5 Hz. Tone *t* (0–6) is at 1500 + (t − 3)·62.5 Hz. **The tone pattern names the frame format** (pattern number = format number, `PRE_PATTERNS` in the source; any two patterns share at most 4–5 tones at any time or frequency shift). Receivers use it for frame detection, timing and frequency offset (±47 Hz coarse, then refined from the phase drift), and to know how long the coded block is. Each symbol's tone energy is normalized on its own before the 14 symbols are added up.
 
-## 3. Header
+| Format | Name | Used for | Modulation | Code | Data segments |
+|---|---|---|---|---|---|
+| 0 | ACK | frames without payload (ACK, NAK) | 16-MFSK 31.25 Bd | 1/2 | none |
+| 13 | ACK3 | the same, recommended level 3 or higher | 8-MFSK 62.5 Bd | 3/4 | none |
+| 1 | CTL | short control (≤ 24 bytes) | 16-MFSK 31.25 Bd | 1/2 | 1 × 24 |
+| 2 | CTL2 | control ≤ 48 bytes | 16-MFSK 31.25 Bd | 1/2 | 1 × 48 |
+| 14 | CTL3 | control ≤ 48 bytes on a good link (level 3+) | 8-MFSK 62.5 Bd | 3/4 | 1 × 48 |
+| 3 | HF1 | data / control ≤ 98 bytes | 16-MFSK 31.25 Bd | 1/2 | 1 × 98 |
+| 4 | HF2 | data ≤ 98 bytes | 8-MFSK 62.5 Bd | 1/2 | 1 × 98 |
+| 12 | HF2x2 | control ≤ 196 bytes | 8-MFSK 62.5 Bd | 1/2 | 2 × 98 |
+| 5 | HF2x4 | control ≤ 392 bytes | 8-MFSK 62.5 Bd | 1/2 | 4 × 98 |
+| 6 | HF3x2 | data ≤ 196 bytes | 8-MFSK 62.5 Bd | 3/4 | 2 × 98 |
+| 7–11 | HF4–HF8 | OFDM data | header block (8-MFSK 62.5 Bd, 1/2), then OFDM (§4) | | |
 
-9 bytes, Reed-Solomon RS(18,9) over GF(256), then sent as 8-MFSK at 62.5 baud (tones 1281.25 + k·62.5 Hz, Gray coded, 3 bits per symbol, 48 symbols).
+A sender uses the shortest format that fits the payload at the frame's level or any more robust level.
+
+## 3. Coded block (header and data together)
+
+* Content: the 9 header bytes below, then each data segment (fixed size for the format, zero padded) followed by its own CRC-16/CCITT (init 0xFFFF).
+* FEC: convolutional code K=7, generators 133/171 (octal), 6 tail bits; rate 3/4 puncturing [110/101]. The receiver uses soft-decision Viterbi decoding; soft values come from the tone energies (log-sum-exp over the tones carrying a 0 or a 1 in each bit).
+* **Interleaving over the whole block:** coded bit i is sent at position `perm[i]`, `perm = default_rng(n·16 + format).permutation(n)` (numpy), n = number of coded bits. Fill bits use `default_rng(7)`.
+* MFSK: tone k at `1500 − spacing·M/2 + spacing·(k + 0.5)` Hz (spacing = baud), continuous phase, Gray coded.
+* A block whose header CRC fails is kept for 40 s; if the next block with the same pattern (same station, frequency within 15 Hz) also fails, the soft values of both are added and decoded again (Chase combining).
 
 | Byte | Field |
 |---|---|
 | 0 | frame type (see §6) |
-| 1 | high nibble: speed level 1–8; low nibble: flags (1 = another frame follows in this transmission, 2 = last part of a message (legacy), 4 = sender has more data) |
-| 2 | session id (0 = not part of a connection) |
+| 1 | high nibble: speed level 1–8 (ACK: the level the receiver recommends); low nibble: flags (1 = another frame follows in this transmission, 4 = sender has more data) |
+| 2 | session id (0 = not part of a connection; file fill: the fill's id) |
 | 3 | sequence number |
 | 4–5 | payload length in bytes (big-endian). In ACK frames, bytes 4–5 and 6 together hold a 24-bit bitmap of the chunks received |
-| 6 | auxiliary (unused, 0) |
-| 7–8 | CRC-16/CCITT (init 0xFFFF) over bytes 0–6 |
+| 6 | auxiliary (file fill data: sender number 1–2) |
+| 7–8 | CRC-16/CCITT over bytes 0–6 |
 
-## 4. Payload modulation (speed levels)
+## 4. Speed levels
 
-| Level | Modulation | FEC |
-|---|---|---|
-| SL1 | 16-MFSK, 31.25 baud, spacing 31.25 Hz | Reed-Solomon, parity = 1.0 × data |
-| SL2 | 8-MFSK, 62.5 baud | Reed-Solomon, parity 0.75 × data |
-| SL3 | 4-MFSK, 125 baud | Reed-Solomon, parity 0.5 × data |
-| SL4 | OFDM, QPSK | convolutional, rate 1/2 |
-| SL5 | OFDM, QPSK | rate 3/4 |
-| SL6 | OFDM, 16QAM | rate 1/2 |
-| SL7 | OFDM, 16QAM | rate 3/4 |
-| SL8 | OFDM, 64QAM | rate 3/4 |
+| Level | Modulation | Code | Data per frame | Air time | Used from (SNR, 2500 Hz) |
+|---|---|---|---|---|---|
+| HF1 | 16-MFSK, 31.25 baud | 1/2 | 1 chunk (93 bytes) | 14.3 s | always |
+| HF2 | 8-MFSK, 62.5 baud | 1/2 | 1 chunk | 9.6 s | −1 dB |
+| HF3 | 8-MFSK, 62.5 baud | 3/4 | 2 chunks | 12.2 s | +3 dB |
+| HF4 | OFDM, QPSK | 1/2 | 4 chunks | ~10.7 s | +8 dB |
+| HF5 | OFDM, QPSK | 3/4 | 6 chunks | | +12 dB |
+| HF6 | OFDM, 16QAM | 1/2 | 8 chunks | | +15 dB |
+| HF7 | OFDM, 16QAM | 3/4 | 12 chunks | | +19 dB |
+| HF8 | OFDM, 64QAM | 3/4 | 18 chunks | | +24 dB |
 
-**MFSK levels (SL1–SL3):** tones are `1250 + spacing·(k + 0.5)` Hz, continuous phase, Gray coded. The payload plus a CRC-32 (zlib) is split into RS blocks of at most ⌊254/(1+r)⌋ data bytes. Each block gets max(8, ⌈k·r⌉) parity bytes, and the blocks are byte-interleaved.
+The thresholds were set from tests with HF fading (Watterson two-path: good 0.5 ms/0.1 Hz, moderate 1 ms/0.5 Hz, poor 2 ms/1 Hz). The ARQ also moves down when chunks are lost.
 
-**OFDM levels (SL4–SL8):**
+**OFDM levels (HF4–HF8):**
 * 16 subcarriers: FFT bins 41–56 of a 256-point FFT at 8 kHz, i.e. 1281.25–1750 Hz, 31.25 Hz apart.
 * Cyclic prefix 32 samples; symbol length 288 samples (36 ms).
-* A known QPSK pilot symbol starts the frame and follows every 8 data symbols; one more pilot ends the frame. Pilot phases: π/4 + π/2·[0,2,1,3,3,0,2,1,1,3,0,2,2,1,3,0].
+* A known QPSK pilot symbol starts the frame and **follows every 3 data symbols** (so 1–2 Hz Doppler can be tracked); one more pilot ends the frame. Pilot phases: π/4 + π/2·[0,2,1,3,3,0,2,1,1,3,0,2,2,1,3,0].
 * Coherent detection with pilot interpolation. QAM uses Gray mapping per axis.
-* FEC: convolutional code K=7, generators 133/171 (octal), 6 tail bits. Puncturing: rate 2/3 = [11/10], rate 3/4 = [110/101]. The receiver uses soft-decision Viterbi decoding.
-* The coded bits are interleaved over the whole frame by a pseudo-random permutation from numpy `default_rng(n).permutation(n)`, where n is the number of coded bits. Fill bits use `default_rng(7)`.
+* FEC: the same convolutional code, rate 1/2 or 3/4, interleaved over the whole OFDM frame with `default_rng(n).permutation(n)`.
 * The payload is divided into 98-byte chunks, each followed by its own CRC-16/CCITT.
 
 ## 5. Data chunks and selective-repeat ARQ
 
-Each DATA payload carries one chunk (MFSK levels) or up to 24 chunks of 98 bytes (OFDM levels). Chunk layout:
+Each DATA frame carries as many 98-byte chunks as its level holds (1 at HF1–HF2, 2 at HF3, 4–18 at HF4–HF8). Chunk layout:
 
 | Bytes | Field |
 |---|---|
@@ -83,14 +103,21 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 | 9 | DISCACK | `FROM>TO` |
 | 10 | ID | `CALL|ID` |
 | 11 | UNPROTO | `FROM>TO|text` (broadcast message) |
-| 13 | ROLLACK | `NCS|CALL1,CALL2,…` (stations logged) |
+| 13 | ROLLACK | `NCS|CALL1,CALL2,…[|Rr,Nn,Gggggg]` (stations logged so far; optional: second-chance round r with n groups starting g ms after the end of this frame) |
 | 14 | FIND | `ORIG|TARGET|query id|hops left|RELAY:snr,…` |
 | 15 | FOUND | `FROM|TO|ORIG|TARGET|query id|RELAY:snr,…|target snr` |
+| 16 | FREQ | `REQUESTER|file name|query id` (file request, §8a) |
+| 17 | FHAVE | `HOLDER|REQUESTER|query id|size|SHA-1 first 8 hex|snr` |
+| 18 | FILL | `REQUESTER|query id|HOLDER,level,blocks|HOLDER,level,blocks` or `REQUESTER|query id|DONE` |
+| 19 | FDATA | chunks: block number (3 bytes), length (1 byte), up to 93 file bytes |
 
 ## 7. Roll call check-ins (narrow parallel channels)
 
 * After a ROLLCALL ends, check-ins are sent in groups of 7, at the same time, on 7 channels 70 Hz apart: channel k has tone 0 at 1500 + (k − 3)·70 − 27.34 Hz.
 * Roster position p uses group ⌊p/7⌋ and channel p mod 7. Groups are 11.4 s + 1.6 s apart, timed from the end of the ROLLCALL frame, so no clock synchronization is used. Stations not on the roster pick a random free position.
+* Groups start every 15 s (one JS8 period); the ROLLCALL carries the gap to group 1 (`G`), so receivers need no clock.
+* Open positions: at least the setting (7 by default), and at least 1.5 × the HFLink stations the NCS heard in the last 2 h that aren't on its roster.
+* **Second chance:** if a roster station is missing or any newcomer checked in, the ROLLACK carries `R1,Nn,Gg`: n groups (2 if 5 or more newcomers, else 1) start g ms after the ROLLACK. Every station not in the list checks in again at a random position in those groups, and so does a station that hears the list but missed the ROLLCALL (once per NCS per 5 min). The NCS repeats this up to 3 rounds while each round logs someone new; the last ROLLACK has no `R`.
 * Each check-in: 8-FSK, 7.8125 baud, tone spacing 7.8125 Hz (62.5 Hz wide), Costas sync (7 symbols) at the start and at the end, 75 data symbols.
 * Data: callsign (10 chars) + status (8 chars), packed base-40 (alphabet ` 0-9A-Z/.-`) into 12 bytes, + CRC-16, + RS(28,14). Each station shifts its tones by the frequency offset it measured on the ROLLCALL, so that it lands on the net control station's channels.
 
@@ -108,14 +135,14 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 
 ### 7b. HFLink commands over JS8Call
 
-When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`). JS8Call does its own transmitting and timing. `GROUP` is the operator's setting, `@HFLINK` by default. SNR is in dB (2500 Hz), times are UTC `HHMM`.
+When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`), plus undirected messages, which arrive frame by frame as band activity (`RX.ACTIVITY`, put together per audio offset up to the end-of-message mark). JS8Call does its own transmitting and timing and puts the sender's callsign in front of every message (`W7ABC: HFL?`). `GROUP` is optional (the operator's setting, **blank by default**: a group makes every transmission longer); when blank, net-wide commands are sent bare. SNR is in dB (2500 Hz), times are UTC `HHMM`.
 
 | Message | Sent by | Meaning |
 |---|---|---|
-| `GROUP HFL?` | anyone | HFLink stations: who are you hearing? |
+| `[GROUP] HFL?` | anyone | HFLink stations: who are you hearing? |
 | `CALLER HFL C1 S1 T1 C2 S2 T2 C3 S3 T3` | every HFLink station that heard the HFL?, after 0–3 periods at random | the last 3 HFLink stations heard |
-| `GROUP HL20 C1 S1 T1 ...` | Call Out | I'm here; the last 3 HFLink stations I heard |
-| `GROUP HL30 TARGET` | Find | who can reach TARGET? |
+| `[GROUP] HL20 C1 S1 T1 ...` | Call Out | I'm here; the last 3 HFLink stations I heard |
+| `[GROUP] HL30 TARGET` | Find | who can reach TARGET? |
 | `CALLER HL31 TARGET [H1 S1 H2 S2 ...]` | the target (no hops, within 1 period) or a station with a measured path (hops H with the SNR of each hop, ending at TARGET; after 1–4 periods, strongest path first) | path offer |
 | `CALL HL40 FREQ` | Meet me on... | meet me on HFLink at FREQ MHz |
 | `CALL HL41` | answer to HL40 | OK, going there |
@@ -130,13 +157,22 @@ When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8
 * All routing information is kept **per band** (from the dial frequency): Stations heard, links, routes and failed hops on one band say nothing about another.
 * **FIND** is answered, never passed on blindly:
   * The **target** answers with FOUND 0.3–1.5 s after the FIND, and repeats the same FOUND once 12–14 s later.
-  * A station with **Network ON** answers only if it has a **measured path** to the target on this band, from its own Stations heard and links: direct, or through known stations, with every hop −6 dB or better. Its FOUND carries the whole path: itself (with the SNR it hears the searcher at, from Stations heard) and every hop to the target with its SNR. It waits 6 s (the target's window) plus up to 10 s (shorter for faster paths) plus 0–1 s random. If it hears another FOUND for the same search whose estimated delivery time is no more than 5 % worse than its own, it doesn't send.
+  * A station with **Network ON** answers only if it has a **measured path** to the target on this band, from its own Stations heard and links: direct, or through known stations, with every hop −8 dB or better. Its FOUND carries the whole path: itself (with the SNR it hears the searcher at, from Stations heard) and every hop to the target with its SNR. It waits 6 s (the target's window) plus up to 10 s (shorter for faster paths) plus 0–1 s random. If it hears another FOUND for the same search whose estimated delivery time is no more than 5 % worse than its own, it doesn't send.
   * Stations without a measured path **don't transmit**.
-* The originator waits 20 s after the first FOUND (up to 45 s in total), then chooses the path with the shortest estimated delivery time for the waiting messages: for each hop, size × 8 / est_bps(SNR) + 20 s link setup. For the first hop it uses its own Stations heard value when it has one. With no answer it searches once more, then reports that no station had a path.
+* The originator waits 20 s after the first FOUND (up to 45 s in total), then chooses the path with the shortest estimated delivery time for the waiting messages: for each hop, size × 8 / est_bps(SNR) + 20 s link setup. For the first hop it uses its own Stations heard value when it has one. With no answer it searches once more. If its own links then still give a path with every hop −9 dB or better, it uses that path; only otherwise does it report that no station had a path.
 * Hop SNR: each hop uses the weaker of its two directions, but a direction measured more than 10 minutes before the other is ignored. A hop measured in only one direction counts 3 dB weaker. Hops below −9 dB are never used. A decoded CONACK, DATA or ACK refreshes both directions (the link works both ways). A hop that didn't answer a full connect attempt is avoided for 30 minutes.
 * A destination heard directly within 2 h, with a hop SNR of +3 dB or better, is connected to directly without a FIND.
 * Paths known without a search (heard stations, HFL? answers, Call Outs, earlier answers) are used directly only if every hop is +3 dB or better. Otherwise a FIND is sent first, and the known path competes with the answers. It is used as the fallback if no answer comes.
 * **Store-and-forward:** routed messages (`R`) are delivered over normal ARQ links, one hop at a time. Each relay stores the message, then connects to the next hop.
+
+## 8a. File fill: two stations send one file at once
+
+* **Request:** a station sends FREQ with a file name. Any station that has a file with that name (any letter case) in its Received files, and has *Send my Received files when someone asks* on, answers FHAVE with the size and the first 8 hex digits of the file's SHA-1, in one of 3 random slots (one frame apart, listening first). A holder that hears 3 offers for the same request stays quiet.
+* **Choice:** the requester waits up to 40 s (3 s after the second offer), takes the version (size + SHA-1) most stations offered, and the two holders with the best SNR (the weaker of the two directions).
+* **Fill rounds:** the requester sends FILL, naming each holder with a level and the block numbers to send (blocks are 93 bytes of the file; ranges like `0-3 7`). 0.6 s after FILL ends, holder 1 sends FDATA on the normal channel (1250–1750 Hz) and holder 2 sends FDATA on the second channel (600–1100 Hz) **at the same time**; `aux` = holder number, session id = the fill's id. The requester listens on both channels (the second through a Hilbert-transformer frequency shift), records every block whose CRC is good, adjusts each holder's level like the ARQ, and sends the next FILL with the missing blocks. A FILL goes at the weaker holder's level (at most HF3) so both hear it.
+* A holder that misses 3 rounds is dropped; the other continues alone. With only one holder, everything goes on the normal channel.
+* **End:** when every block is in and the SHA-1 matches, the requester saves the file and sends `FILL …|DONE`.
+* **Rules:** each holder sends one 500 Hz signal; the second channel's RF range (dial + 600 to dial + 1100 Hz) is checked against the data segments like any other transmission.
 
 ## 9. Station identification (97.119)
 
