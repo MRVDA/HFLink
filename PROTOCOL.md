@@ -165,6 +165,48 @@ When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8
 * Paths known without a search (heard stations, HFL? answers, Call Outs, earlier answers) are used directly only if every hop is +3 dB or better. Otherwise a FIND is sent first, and the known path competes with the answers. It is used as the fallback if no answer comes.
 * **Store-and-forward:** routed messages (`R`) are delivered over normal ARQ links, one hop at a time. Each relay stores the message, then connects to the next hop.
 
+## 8c. Channels, FLAMP, partial files, FLMSG (1.9.7)
+
+* **Channel plan:** four 500 Hz channels; centers are the main channel's center plus -600, 0, +600, +1200 Hz.
+  Main = 1200 Hz, so channels sit at 600 / 1200 / 1800 / 2400 Hz (350-2650 Hz in all). Frames are the same on
+  every channel (the engine works at 1500 Hz internally and shifts audio in and out).
+* **Calling channel:** roll calls, Call Outs, notes, FIND/FOUND, FREQ/FHAVE/FILL and UNPROTO go on channel 2.
+* **Sessions:** a CONREQ may go on any channel the caller may use (first clear one in the order 2, 1, 3, 4). The
+  called station answers and the whole session stays on the channel the CONREQ arrived on; session frames
+  heard on another channel are ignored.
+* **Get file:** holder k in a FILL frame sends its FDATA on channel 2, 1, 3, 4 for k = 0..3. A holder entry with
+  no block ranges keeps its place (and channel). Holders offer (FHAVE) in 5 slots after the FREQ; the
+  requester's window (50 s) starts when its FREQ is transmitted, plus 20 s once if no offer arrived.
+* **Listen before transmit** per channel (preamble detection or band energy 3x above that channel's noise).
+* **Turn order** (no airtime): with 4+ stations heard in the last 120 s, the wait after the channel clears is
+  1.0 s + 1.5 s x place in line, where the line is the imported group roster order of the stations heard
+  (plus us), rotated by floor(wall clock / 15 s), guests after members; EMERGENCY waits 0.3-0.8 s.
+* **FLAMP:** MFSK32 detection on the configured spot (32 ms FFT windows, 8 s look: single tone in most
+  windows, >= 12 of 16 tone positions used, no tones off the grid, no dominant steady tone). While heard and
+  for 60 s after: no transmission (or, with the override, only channels that don't overlap FLAMP's +-320 Hz).
+* **Partial files:** stations record FREQ (name, id), the first FHAVE (size, checksum), FILL (frame sid -> id)
+  and keep FDATA blocks of that sid; the file is saved when all blocks are present and its SHA-1 check
+  matches. A Get file whose offer matches a partial file's checksum starts with those blocks filled in.
+* **FLMSG wrap format** (read from fldigi's text): `[WRAP:beg][WRAP:lf|crlf][WRAP:fn NAME]TEXT[WRAP:chksum XXXX][WRAP:end]`,
+  XXXX = CRC-16/MODBUS (poly 0xA001 reflected, init 0xFFFF) of `[WRAP:fn NAME]` + TEXT, upper-case hex.
+* **fldigi link:** XML-RPC `text.get_rx_length` and `text.get_rx(start, length)` only (read-only).
+
+## 8b. Held traffic, D2D, missing link and pickup (1.9.6)
+
+* **Queue ID:** every message gets a 4-character ID (`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`) when it is created, kept in the routed header's `id` through every relay.
+* **Notes** ride along with a Call Out (native T_NOTE = 20, payload `CALL|notes`, or after `HL20` over JS8Call). Tokens:
+  * `TW:A,B` - traffic waiting: I hold messages for A and B.
+  * `D2D:Q-D,...` - message Q was delivered to destination D (sent in Call Outs for 6 h after delivery).
+  * `CC:D` - I can carry traffic for D (offer; valid 30 min).
+* **D2D:** a station that hears `Q-D` moves its own held copy of message Q for D to its Archive ("D2D D"). Other messages for D are kept.
+* **Missing link:** a Network ON station that hears `TW:D` and has a measured path to D (every hop -8 dB or better) and hears the holder at -8 dB or better sends `CC:D` after 2 s + up to 20 s (shorter for better paths) + random, unless it hears another station's `CC:D` first. The holder hands its held traffic for D to the first carrier it hears (own traffic always; traffic held for others only with Network ON).
+* **Pickup:** a station that hears `TW:` naming itself asks the holder for it (T_PICKUP = 21, `REQ|HOLDER`, or `HOLDER HL51` over JS8Call) - automatically with Network ON or *auto pickup*, otherwise from the Forward box button. At most once per 10 minutes per holder. The holder then sends it directly.
+* **Network OFF relay:** routed traffic accepted by a Network OFF station is held in its Forward box until the operator clicks Forward.
+* **White list:** connects, relays, Get file and pickups from stations not allowed are ignored (no transmission). Roll call, HFL?, Call Out and Find are open.
+* **Storage:** Outbox, Forward box, Archive and D2D list in `state/outbox.json`; links per band in `state/network.json` (wall-clock times), written atomically.
+* **New data formats** (preamble patterns 15 and 16): HF1D (16-MFSK r1/2, 1x98) and HF2D (8-MFSK r1/2, 1x98) carry DATA/FDATA so light listeners can skip decoding them.
+* **Quieter net:** at most 5 data retries and 4 connect tries; 1 extra roll-call round; Get file offers stop at 2; a Network ON station stops its Find answer after hearing 2 others.
+
 ## 8a. File fill: two stations send one file at once
 
 * **Request:** a station sends FREQ with a file name. Any station that has a file with that name (any letter case) in its Received files, and has *Send my Received files when someone asks* on, answers FHAVE with the size and the first 8 hex digits of the file's SHA-1, in one of 3 random slots (one frame apart, listening first). A holder that hears 3 offers for the same request stays quiet.
