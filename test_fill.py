@@ -1,3 +1,11 @@
+# HFLink - Copyright (C) 2026 MRVDA (github.com/MRVDA/HFLink)
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
 """File fill test: a station asks for a file by name; stations that have it in Received files
 offer it, and the two best send different blocks at the same time (1500 Hz and 850 Hz).
 Usage: python test_fill.py [snr] [size]"""

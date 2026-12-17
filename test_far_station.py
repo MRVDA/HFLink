@@ -1,3 +1,11 @@
+# HFLink - Copyright (C) 2026 MRVDA (github.com/MRVDA/HFLink)
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
 """Far-station routing test (no radio, runs faster than real time): random 24-station map,
 roll call with SNR reports, then a 3 KB message to the farthest station.
 Usage: python test_far_station.py SEED   (try seeds 1-7; each should print DELIVERED)"""
