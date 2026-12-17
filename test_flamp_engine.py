@@ -24,51 +24,66 @@ def check(name, ok, detail=""):
     print("%-56s %s  %s" % (name, "OK " if ok else "FAIL", detail), flush=True)
 
 
-def flamp_run(override, js8ch, flamp_from=5, flamp_to=125, limit=600):
-    """W7QQQ sends a message to W7BBB while a FLAMP transfer (MFSK32 at 900 Hz) is on the air."""
-    cfg = dict(flamp_override=override, js8_channels=js8ch)
-    ms = S.MultiSim(["W7QQQ", "W7BBB"], 6, cfgs={"W7QQQ": cfg, "W7BBB": dict(cfg)}, seed=3)
+def flamp_run(flamp_spans, release_at=None, limit=400):
+    """W7QQQ sends a message to W7BBB while FLAMP (MFSK32 at 900 Hz) is on the air in flamp_spans."""
+    ms = S.MultiSim(["W7QQQ", "W7BBB"], 6, seed=3)
     ms.st["W7QQQ"]._hear("W7BBB", 6, 0)
     rng = np.random.default_rng(1)
-    fl = mfsk32(900, int((flamp_to - flamp_from) * H.FS), rng) * 0.3
-    tx_times, chans = [], set()
+    spans = [(a, b, mfsk32(900, int((b - a) * H.FS), rng) * 0.3) for a, b in flamp_spans]
     feeds = {c: ms.st[c].feed for c in ms.st}
+    tx = []
 
     def mk(c):
         def feed(x, now):
-            i = int((now - flamp_from) * H.FS)
-            if 0 <= i < len(fl):
-                seg = fl[i:i + len(x)]
-                x = np.array(x, float)
-                x[:len(seg)] += seg
+            x = np.array(x, float)
+            for a, b, fl in spans:
+                i = int((now - a) * H.FS)
+                if 0 <= i < len(fl):
+                    seg = fl[i:i + len(x)]
+                    x[:len(seg)] += seg
             return feeds[c](x, now)
         return feed
     for c in ms.st:
         ms.st[c].feed = mk(c)
-    for c in ms.st:
         o = ms.st[c].emit
 
         def em(ev, _c=c, _o=o, **kw):
-            if ev == "ptt" and kw.get("on"):
-                tx_times.append((_c, ms.t, ms.st[_c].sess_ch if ms.st[_c].state != "idle" else 2))
+            if ev == "ptt" and kw.get("on") and _c == "W7QQQ":
+                tx.append(ms.t)
             _o(ev, **kw)
         ms.st[c].emit = em
     ms.run(10)
     ms.st["W7QQQ"].cmd_send_msg("W7BBB", "", "Shelter count 42, need cots", [], ms.t)
-    ms.run(limit, stop=lambda: ms.events("W7BBB", "chat") or ms.events("W7BBB", "message"))
+    released = False
+
+    def stop():
+        nonlocal released
+        if release_at is not None and not released and ms.t >= release_at:
+            released = True
+            for c in ms.st:                 # both operators turn TX back on
+                ms.st[c].cmd_flamp_release(ms.t)
+        return ms.events("W7BBB", "chat") or ms.events("W7BBB", "message")
+    ms.run(limit, stop=stop)
     got = ms.events("W7BBB", "chat") + ms.events("W7BBB", "message")
-    during = [t for t in tx_times if flamp_from + 6 < t[1] < flamp_to]
-    return got, ms.t, during, tx_times
+    return got, ms.t, tx, ms
 
 
 def flamp_tests():
-    got, t, during, tx = flamp_run(False, False)
-    check("FLAMP on the air: HFLink keeps quiet", not during, "keyed up during FLAMP: %d" % len(during))
-    check("...and sends after FLAMP ends (+60 s)", bool(got) and t > 185, "delivered at %.0f s (FLAMP ended at 125 s)" % t)
-    got, t, during, tx = flamp_run(True, True)
-    chs = {c for _, _, c in during}
-    check("override + channels 3-4: sends during FLAMP on 3 or 4", bool(got) and t < 125 and chs <= {3, 4},
-          "delivered at %.0f s on channel(s) %s" % (t, sorted(chs)))
+    got, t, tx, ms = flamp_run([(5, 125)], release_at=None, limit=300)
+    check("FLAMP heard: TX off, still off after FLAMP ends", not got and not [x for x in tx if x > 12],
+          "keyed up: %d times in 300 s" % len([x for x in tx if x > 12]))
+    got, t, tx, ms = flamp_run([(5, 125)], release_at=200, limit=300)
+    first = min([x for x in tx if x >= 200] or [None]) if tx else None
+    check("operator turns TX back on: sends right away", bool(got) and first is not None and first - 200 <= 4.0,
+          "first key-up %.1f s after the click, delivered at %.0f s" % ((first - 200) if first else -1, t))
+    got, t, tx, ms = flamp_run([(5, 125)], release_at=None, limit=800)
+    first = min([x for x in tx if x > 12] or [None]) if tx else None
+    check("nothing at 900 Hz for 10 min: TX back on by itself", bool(got) and first is not None and 700 < first < 760,
+          "first key-up at %.0f s (FLAMP ended at 125 s)" % (first or -1))
+    got, t, tx, ms = flamp_run([(5, 60), (150, 250)], release_at=100, limit=150)
+    e = ms.st["W7QQQ"]
+    ms.run(60)
+    check("FLAMP heard again later: TX off again", e.flamp_latched, "latched: %s" % e.flamp_latched)
 
 
 def turn_order():
