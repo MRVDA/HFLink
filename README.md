@@ -239,6 +239,14 @@ How long it takes, and how weak a signal works (from simulation):
 * The receiving station sees the message with sender, relay path and subject. Attachments are saved automatically. **Received files** opens that folder.
 * The chat shows "Delivered: ..." when the station has it, or "Handed to relay X: ..." when a relay is carrying it onward.
 
+## Quick to key up (1.9.8)
+* HFLink listens all the time, so when you press a button it already knows whether the channel has been quiet. Quiet: it keys up right away (about 0.1 s in tests for Call Out, Roll Call, messages, Find, Get file and Connect). Busy: it waits for the other station to finish, then at most 4 s.
+* No more waiting for JS8 periods (was up to 15 s). Find answers, Get file offers and missing-link offers now come within 4 s, best first; stations that hear a better answer start stay quiet.
+* Listen-before-talk ignores the faint false "maybe a signal" readings noise produces (it used to hold off about 12% of the time on a quiet band); inside a link every possible frame still counts.
+
+## FLAMP: transmit OFF (1.9.8)
+* When FLAMP (MFSK32 at 900 Hz, adjustable) is heard, HFLink turns **transmit OFF** and shows a red **TX OFF: FLAMP** button on the status bar. Transmit comes back on when you click it, or by itself after **10 minutes with nothing heard at 900 Hz**. FLAMP heard again later turns it off again.
+
 ## Channels (1.9.7)
 * **Every channel listens before it transmits**, so HFLink never keys up on top of anyone, on any channel.
 * **Idle, HFLink receives on every channel it uses.** A transfer can start on any free channel: when channel 2 is busy with someone else's transfer, the next one goes on channel 1 (or 3–4 when both stations have them on), so two transfers can run at the same time. In the simulator two 2.5 KB transfers finished together in the time one takes alone (420 s against 2 × 213 s).
@@ -248,9 +256,8 @@ How long it takes, and how weak a signal works (from simulation):
 * **Retries:** Settings > Speed & Links > *Retries* (default 3, up to 5).
 * **Resource use:** the status bar shows HFLink's real CPU and memory use, measured by the computer (needs the `psutil` package, installed by the installer). Four channels cost about 4 MB of memory and under 10% of one CPU core in tests.
 
-## FLAMP on the air (1.9.7)
-* HFLink recognizes **FLAMP / fldigi MFSK32** on its spot (900 Hz by default; Settings > Channels > *FLAMP center*, change it if your group moves it). It turns channels 1–2 off within about 4 seconds at +6 to −3 dB (about 12 s at −6 dB) and brings them back 60 s after FLAMP ends. Listen-before-transmit covers the first seconds and anything weaker.
-* **While FLAMP is heard, HFLink doesn't transmit at all** (a net is likely underway). Settings > Channels > *While FLAMP is on: allow HFLink on channels 3-4* lets transfers carry on there instead; both stations need it on.
+## FLAMP detection (1.9.7)
+* HFLink recognizes **FLAMP / fldigi MFSK32** on its spot (900 Hz by default; Settings > Channels > *FLAMP center*, change it if your group moves it) within about 4 seconds at +6 to −3 dB (about 12 s at −6 dB). Listen-before-transmit covers the first seconds and anything weaker. What happens then: see *FLAMP: transmit OFF* above.
 * Tested against HFLink, JS8Call, PSK31, CW and Olivia at the same spot: none of them was mistaken for FLAMP.
 
 ## FLMSG forms and fldigi (1.9.7)

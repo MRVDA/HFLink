@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.7-dev"
+VERSION = "1.9.8-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -184,10 +184,13 @@ DEAD_LINK_S = 1800.0        # a hop that didn't answer is avoided for this long
 ONE_WAY_MARGIN = 3.0        # dB taken off a hop measured in one direction only
 REACH_SNR = -8.0            # a hop at least this good counts as a usable path (data works to ~-9 dB);
                             # weak paths answer last and stay quiet if a better one was heard
-TARGET_WINDOW_S = 6.0       # after a FIND, only the target answers for this long
-TARGET_REPEAT_S = 12.0      # the target repeats its answer once, after the relays' window opened
+TARGET_WINDOW_S = 0.5       # after a FIND, the target answers first (relays from 0.5 s on, best path first)
+FLAMP_AUTO_ON_S = 600.0     # transmit comes back on by itself after 10 min with no FLAMP heard
+MAX_WAIT_S = 4.0            # 1.9.8: no wait before transmitting is longer than this
+TARGET_REPEAT_S = 4.0       # the target repeats its answer once (listen-before-talk keeps it apart)
 FIND_WAIT_S = 45.0          # how long a search waits for answers
-FIND_DECIDE_S = 20.0        # after the first Find answer, wait this long for better paths
+FIND_DECIDE_S = 4.5         # after the last Find answer, this long with nothing more heard: decide
+JS8_DECIDE_S = 20.0         # the same through JS8Call (its answers come on 15 s periods)
 ROUTE_FRESH = 3600
 FWD_RETRIES = 3
 CC_HOLD_S = 1800            # an offer to carry ("CC") stays in our notes for 30 min
@@ -275,7 +278,7 @@ FILL_MAX_HOLDERS = 4
 SESSION_TYPES = {T_CONREQ, T_CONACK, T_DATA, T_ACK, T_NAK, T_DISC, T_DISCACK}
 FILL_BLOCK = 93                        # file bytes per block (block = one 98-byte chunk)
 FILL_SLOTS = 5                         # offer slots after a file request
-FREQ_WAIT_S = 60.0                     # how long a file request waits for offers (5 slots + listen-before-talk)
+FREQ_WAIT_S = 6.0                      # offers start within 4 s; more keep the window open while they come
 FILL_MAX_MISSES = 3
 # header flags (low nibble of byte 1)
 F_FOLLOW = 1   # another frame follows in this same transmission
@@ -1404,7 +1407,7 @@ class FlampDetector:
     Tested against HFLink, JS8Call, PSK31, CW and Olivia (no false alarms) - test_flamp_detect.py."""
     WIN = 256
     LOOK_S = 8.0
-    HOLD_S = 60.0
+    HOLD_S = 6.0                 # + the 8 s look: about 10 s after the last FLAMP signal
 
     def __init__(self, center):
         self.hist = []
@@ -1463,6 +1466,7 @@ class Receiver:
 
     THRESH = 2.4
     BUSY_SCORE = 3.2
+    BUSY_LBT = 3.0
 
     def __init__(self):
         self.buf = np.zeros(0, np.float32)
@@ -1480,7 +1484,13 @@ class Receiver:
 
     @property
     def busy(self):
-        return bool(self.cands)          # a frame may be arriving (false syncs are very rare)
+        return bool(self.cands)          # a frame may be arriving (used for turn-taking in a link)
+
+    @property
+    def busy_strong(self):
+        # for listen-before-talk when idle: a preamble well above what noise produces (noise peaks
+        # at ~2.6, real frames score 3.8+ at -6 dB), so starting a transmission isn't held up by noise
+        return any(c["score"] >= self.BUSY_LBT for c in self.cands)
 
     def reset(self):
         self.base = self.end
@@ -1745,6 +1755,7 @@ class Engine:
         self.fill = None
         self.state = "idle"
         self.flamp = None
+        self.flamp_latched = False    # FLAMP was heard: no transmitting until the operator says so
         self._session_only = False
         self._setup_channels()
         self.ctrlq = deque()          # unconnected frames waiting (CQ, beacon, unproto)
@@ -1923,18 +1934,22 @@ class Engine:
         return [c for c in chs if c == 2 or c not in self.pb_off]
 
     def tx_channels(self, now):
-        """Channels we may transmit on right now. While FLAMP (MFSK32) is heard: none, unless the
-        operator allows channels 3-4 (Settings); channels that overlap FLAMP are never used."""
-        chs = self.rx_channels()
+        """Channels we may transmit on right now: none after FLAMP was heard, until the operator
+        turns transmit back on."""
         if self.flamp_heard(now):
-            if not self.cfg.get("flamp_override"):
-                return []
-            chs = [c for c in chs if c not in self.flamp_chs()]
-        return chs
+            return []
+        return self.rx_channels()
 
     def flamp_heard(self, now):
-        d = getattr(self, "flamp", None)
-        return bool(d is not None and d.active(now))
+        return bool(getattr(self, "flamp_latched", False))
+
+    def cmd_flamp_release(self, now=0.0):
+        """The operator turns transmit back on after FLAMP. The same FLAMP transfer won't switch it
+        off again; FLAMP heard again later (after it has stopped) does."""
+        if self.flamp_latched:
+            self.flamp_latched = False
+            self.emit("flamp", on=False)
+            self.emit("log", text="Transmit back ON (turned on by the operator)")
 
     def flamp_chs(self):
         """Channels that overlap FLAMP's spot (MFSK32 is about 630 Hz wide)."""
@@ -1944,7 +1959,7 @@ class Engine:
 
     def channel_busy(self, ch=2):
         r = self.rxs.get(ch)
-        if r is not None and ch in self._fed and r.busy:
+        if r is not None and ch in self._fed and (r.busy if self._in_link() else r.busy_strong):
             return True
         if self.js8 is not None and self.js8.ptt:      # JS8Call is transmitting on this radio
             return True
@@ -1991,7 +2006,9 @@ class Engine:
             return random.uniform(0.3, 0.8)
         if len(crowd) < 4:
             return random.uniform(1.0, 4.0)
-        return 1.0 + self.TURN_STEP * self.turn_place(crowd, self.wall()) + random.uniform(0, 0.4)
+        n = len(crowd) + 1
+        step = min(self.TURN_STEP, 3.0 / max(1, n - 1))       # the whole line fits in 4 s
+        return 0.5 + step * self.turn_place(crowd, self.wall()) + random.uniform(0, 0.3)
 
     def turn_place(self, crowd, wall):
         # only the imported group roster: it's the same at every station (what each station has
@@ -2009,6 +2026,11 @@ class Engine:
         k = int(wall // JS8_PERIOD) % len(members)
         line = members[k:] + members[:k] + guests
         return line.index(self.mycall)
+
+    def _in_link(self):
+        """In a link (a frame from the other station may be on its way): any preamble counts as busy.
+        Otherwise (idle, or about to call): only a clear preamble does."""
+        return self.state in ("connected", "disconnecting") or (self.state == "connecting" and self.await_kind)
 
     def _pick_session_channel(self, now):
         """Calling: the main channel if it's clear, else the first clear channel we may use."""
@@ -2666,7 +2688,8 @@ class Engine:
         t_mine = path_time(whole)
         p = ("%s|%s|%s|%s|%s|%s|%d" % (self.mycall, sender, orig, target, qid, ",".join(entries),
                                        round(snrs[-1]))).encode()
-        delay = TARGET_WINDOW_S + min(16.0, t_mine / 20.0) + random.uniform(0, 1.5)
+        # better path = earlier (within 4 s); others hear it start, wait, and drop out if it's as good
+        delay = TARGET_WINDOW_S + min(3.0, t_mine / 60.0) + random.uniform(0, 0.4)
         self.timed.append([now + delay, (T_FOUND, 1, p), None, ("found", qid, t_mine)])
         self.emit("log", text="%s is looking for %s; we have a path (%s), answering in %.0f s"
                   % (orig, target, fmt_hops([self.mycall] + rel + [target], snrs), delay))
@@ -2711,8 +2734,7 @@ class Engine:
             if mine is not None:
                 snrs = [mine] + snrs[1:]
             fp["answers"].append((relays, snrs))
-            if fp["decide"] is None:
-                fp["decide"] = now + FIND_DECIDE_S   # wait for other (maybe better) paths
+            fp["decide"] = now + FIND_DECIDE_S       # another (maybe better) answer may follow right away
             return
         if self.mycall in relays:            # pass it back toward the originator
             i = relays.index(self.mycall)
@@ -2723,7 +2745,7 @@ class Engine:
     def _net_tick(self, now):
         for target, fp in list(self.find_pending.items()):
             nbytes = max(500, sum(len(i["inner"]) for i in self.waiting.get(target, [])))
-            if fp["answers"] and (now >= fp["decide"] or now > fp["until"]):
+            if fp["answers"] and ((now >= fp["decide"] and not self.channel_busy()) or now > fp["until"]):
                 del self.find_pending[target]
                 cands = [a for a in list(fp["answers"]) + ([fp["fallback"]] if fp.get("fallback") else [])
                          if not self._route_dead(a[0], target, now)]
@@ -2993,13 +3015,18 @@ class Engine:
             if self.flamp is not None:
                 was = self.flamp.active(now)
                 self.flamp.feed(x, now)
-                if self.flamp.active(now) != was:
-                    self.emit("flamp", on=not was)
-                    self.emit("log", text=("FLAMP (MFSK32) heard at %d Hz - channels %s paused%s" % (
-                        cfg_float(self.cfg, "flamp_hz", 900.0),
-                        " and ".join(str(c) for c in sorted(self.flamp_chs())),
-                        "" if self.cfg.get("flamp_override") else "; HFLink stays off the air until it ends")
-                        if not was else "FLAMP ended (60 s quiet) - all channels back"))
+                if self.flamp_latched and now - self.flamp.last_seen >= FLAMP_AUTO_ON_S:
+                    self.flamp_latched = False
+                    self.emit("flamp", on=False)
+                    self.emit("log", text="Nothing heard at %d Hz for 10 minutes - transmit back ON"
+                              % cfg_float(self.cfg, "flamp_hz", 900.0))
+                if self.flamp.active(now) and not was and not self.flamp_latched:
+                    # FLAMP heard: transmit OFF until the operator turns it back on
+                    self.flamp_latched = True
+                    self.emit("flamp", on=True)
+                    self.emit("log", text="FLAMP (MFSK32) heard at %d Hz - TRANSMIT OFF until you click "
+                                          "the red 'TX OFF: FLAMP' button, or 10 minutes with nothing heard there."
+                              % cfg_float(self.cfg, "flamp_hz", 900.0))
             self._passband_check(now)
         for c in CH_OFF:
             if self.channel_busy(c):
@@ -3311,7 +3338,7 @@ class Engine:
             # offers in 5 slots (up to 4 holders), listen-before-talk on top
             # (3 s of jitter inside a slot: two holders in the same slot rarely start together, and
             # the later one hears the first and waits)
-            delay = 1.0 + random.randrange(FILL_SLOTS) * (frame_airtime(1, 30, T_FHAVE) + 1.5) + random.uniform(0, 3.0)
+            delay = 0.5 + random.uniform(0, 3.4)
             pl = "%s|%s|%s|%d|%s|%d" % (self.mycall, req, qid, len(data), sha, round(f.snr))
             self.timed.append([now + delay, (T_FHAVE, 1, pl.encode()), None, ("fhave", qid, sha)])
             self.emit("log", text="%s asked for file %s: we have it (%d bytes), offering" % (req, name, len(data)))
@@ -3411,11 +3438,11 @@ class Engine:
                 fl["quiet_from"] = now
             # an offer may be arriving, or a holder is waiting its 1-4 s after the last one: decide
             # only after 5 s of quiet (at most 20 s past the window)
-            if now < fl["until"] + 20 and (fl.get("quiet_from") is None or now - fl["quiet_from"] < 5.0):
+            if now < fl["until"] + 45 and (fl.get("quiet_from") is None or now - fl["quiet_from"] < 4.5):
                 return None
             if not offers and not fl.get("ext"):
                 fl["ext"] = True                 # a late offer may still be on its way: wait 20 s more
-                fl["until"] = now + 20.0
+                fl["until"] = now + 8.0
                 return None
             if not offers:
                 self.fill = None
@@ -3595,7 +3622,7 @@ class Engine:
         if not mp:
             return
         t_mine = path_time([snr] + mp[1])
-        delay = 2.0 + min(20.0, t_mine / 15.0) + random.uniform(0, 2)
+        delay = 0.5 + min(3.0, t_mine / 60.0) + random.uniform(0, 0.4)
         self.cc_out[d] = now
         self.timed.append([now + delay, (T_NOTE, 1, ("%s|CC:%s" % (self.mycall, d)).encode()), None,
                            ("cc", d)])
@@ -4225,7 +4252,7 @@ class Engine:
                 snrs = [first] + [x for _, x in hops]
             fp["answers"].append((relays, snrs))
             if fp["decide"] is None:
-                fp["decide"] = now + FIND_DECIDE_S + 2 * P
+                fp["decide"] = now + JS8_DECIDE_S + 2 * P
         elif cmd == "HL40" and to == self.mycall and args:
             self.emit("meet_request", call=frm, freq=args[0], via="JS8")
         elif cmd == "HL41" and to == self.mycall:
@@ -4269,7 +4296,7 @@ class Engine:
     def period_wait(self):
         """Seconds until the next JS8 transmit period (15 s on the PC clock), if the operator
         wants HFLink's announcements on JS8 timing. Receiving never depends on it."""
-        if not self.cfg.get("js8_timing", True):
+        if not self.cfg.get("js8_timing", False):
             return 0.0
         w = (-self.wall()) % JS8_PERIOD
         return 0.0 if w < 0.2 or w > JS8_PERIOD - 0.05 else w
@@ -4301,7 +4328,7 @@ class Engine:
                                 text="Call Out: %s" % (", ".join("%s %+d" % (c, round(x)) for c, x, _ in ents)
                                                        or "no stations heard yet")))
         self.emit("log", text="Call Out queued for the next %s period%s" % (
-            "JS8" if self.cfg.get("js8_timing", True) else "transmit", (" (%s)" % why) if why else ""))
+            "JS8" if self.cfg.get("js8_timing", False) else "transmit", (" (%s)" % why) if why else ""))
 
     def _nbm_feed(self, x, now):
         """Always-on narrow listener: decodes the last 17 s every 4 s, so Call Outs and roll calls
@@ -4587,8 +4614,7 @@ class Engine:
         allowed = self.tx_channels(now)
         if not allowed:
             if self.flamp_heard(now):
-                self._why_quiet("FLAMP (MFSK32) on the air - HFLink is not transmitting until it ends "
-                                "(Settings > Channels to allow channels 3-4)")
+                self._why_quiet("FLAMP was heard - transmit is OFF until you turn it back on")
             return False
         if self.fill_tx is not None and self.state == "idle":
             return self.fill_tx[2] in allowed
@@ -4737,7 +4763,7 @@ class Engine:
             self.emit("ptt", on=True)
             return np.concatenate([q["audio"], np.zeros(int(0.04 * FS), np.float32)])
         elif due and now - due[0]["at"] > 1.0:          # channel busy: try the next period
-            due[0]["at"] = now + ((self.period_wait() or JS8_PERIOD) if self.cfg.get("js8_timing", True)
+            due[0]["at"] = now + ((self.period_wait() or JS8_PERIOD) if self.cfg.get("js8_timing", False)
                                   else random.uniform(1.0, 3.0))
         self._net_tick(now)
         # automatic delivery link: everything sent -> disconnect
@@ -4836,7 +4862,7 @@ class Engine:
             t, lvl, fl, sq, ax, p = frames[0]
             L = len(build_frame(t, lvl, fl, 0, sq, ax, p)) / FS + 0.04 + float(self.cfg.get("txdelay", 0.15))
             end_wall = self.wall() + L
-            if self.cfg.get("js8_timing", True):
+            if self.cfg.get("js8_timing", False):
                 t0_wall = math.ceil((end_wall + ROLLCALL_GAP) / JS8_PERIOD) * JS8_PERIOD
             else:
                 t0_wall = end_wall + ROLLCALL_GAP
@@ -4847,7 +4873,7 @@ class Engine:
             L = len(build_frame(t, lvl, fl, 0, sq, ax, p)) / FS + 0.04 + float(self.cfg.get("txdelay", 0.15))
             end_wall = self.wall() + L
             t0_wall = (math.ceil((end_wall + ROLLCALL_GAP) / JS8_PERIOD) * JS8_PERIOD
-                       if self.cfg.get("js8_timing", True) else end_wall + ROLLCALL_GAP)
+                       if self.cfg.get("js8_timing", False) else end_wall + ROLLCALL_GAP)
             self.rack_gap = t0_wall - end_wall
             frames[0] = (t, lvl, fl, sq, ax, p.replace(b"G00000", b"G%05d" % int(self.rack_gap * 1000)))
         # station ID (FCC 97.119) while connected - interval chosen by the operator (0 = off)
@@ -6234,7 +6260,7 @@ DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto"
                 flrig_autostart=True, flrig_path="",
                 resp_timeout=5.0, idle_disc_min=15, auto_checkin=True, rc_reports=True, checkin_text="",
                 id_interval_min=10, id_at_end=True, freqs="", js8_enabled=True, js8_group="", share_files=True,
-                js8_host="127.0.0.1", js8_port=2442, auto_hfl=True, js8_timing=True, callout_remind_min=0,
+                js8_host="127.0.0.1", js8_port=2442, auto_hfl=True, js8_timing=False, callout_remind_min=0,
                 callout_auto_min=0, ask_callout_qsy=True, callout_after_missed=False, hold_hours=24,
                 auto_pickup=False, wl_mode="auto", wl_extra="",
                 rollcall_text="Stations please check in", open_slots=7, roster=[],
@@ -6256,6 +6282,9 @@ def load_cfg():
     if cfg.get("ptt") == "flrig" and not cfg.get("ptt_v2"):   # older versions: switch to auto (still flrig)
         cfg["ptt"] = "auto"
     cfg["ptt_v2"] = True
+    if cfg.get("timing_v") != 2:            # 1.9.8: no waiting for JS8 periods (was up to 15 s)
+        cfg["js8_timing"] = False
+        cfg["timing_v"] = 2
     if cfg.get("levels_version") != 2:      # settings from the old 5-level version
         cfg["max_level"] = NLEVELS
         cfg["levels_version"] = 2
@@ -6430,8 +6459,9 @@ class App:
         self.js8_l.pack(side="right", padx=8)
         self.cpu_l = ttk.Label(st, text="", style="Dim.TLabel")
         self.cpu_l.pack(side="right", padx=6)
-        self.flamp_l = tk.Label(st, text="", bg=BG, fg="#e0a040", font=("Segoe UI", 9, "bold"))
-        self.flamp_l.pack(side="right", padx=4)
+        self.flamp_l = tk.Button(st, text="", bg=BG, fg="white", font=("Segoe UI", 9, "bold"), relief="flat",
+                                 bd=0, padx=8, activebackground="#c03028", command=self._flamp_release)
+        self.flamp_l.pack(side="left", padx=4)
         self.root.after(3000, self._cpu_tick)
         self.prog = ttk.Progressbar(st, length=180, mode="determinate")
         self.prog.pack(side="right", padx=10)
@@ -6743,6 +6773,10 @@ class App:
                                          a.get("oid"), a.get("desc"), a.get("status")))
 
     # ---------------------------------------------------------- 1.9.7: channels, partial files, forms
+    def _flamp_release(self):
+        if self.engine is not None and self.engine.flamp_latched:
+            self.cmd("flamp_release", time.monotonic())
+
     def _ch34_look(self):
         on = bool(self.cfg.get("js8_channels"))
         self.ch34_b.configure(text="Ch 3-4 ON" if on else "Ch 3-4 OFF", bg="#2f6b3a" if on else PANEL,
@@ -7718,7 +7752,8 @@ class App:
                 elif ev == "partials":
                     self._fill_partials(kw["rows"])
                 elif ev == "flamp":
-                    self.flamp_l.configure(text=" FLAMP on the air " if kw["on"] else "")
+                    self.flamp_l.configure(text=" TX OFF: FLAMP " if kw["on"] else "",
+                                           bg=RED if kw["on"] else BG)
                 elif ev == "fldigi":
                     self.write("fldigi %s" % ("connected (receive only)" if kw["connected"] else
                                               "not reachable - is it running with XML-RPC on?"), "sys")
@@ -7864,7 +7899,7 @@ class App:
         # grey = channels FLAMP has paused
         e = self.engine
         main = e.main_hz() if e is not None else MAIN_HZ
-        paused = e.flamp_chs() if (e is not None and e.flamp_heard(e.now_feed)) else set()
+        paused = set(CH_OFF) if (e is not None and e.flamp_latched) else set()
         for c, off in CH_OFF.items():
             if c in (3, 4) and not self.cfg.get("js8_channels"):
                 continue
@@ -7930,7 +7965,7 @@ class App:
                       "a label may follow, e.g. 7.105 40m home, 14.105 20m)", "entry", None),
             "js8_channels": ("Use channels 3-4 (1800 / 2400 Hz, the JS8 area)", "combo", yesno),
             "slow_pc": ("Slower computer: listen on the main channel only", "combo", yesno),
-            "flamp_detect": ("Detect FLAMP (MFSK32) and stay off it", "combo", yesno),
+            "flamp_detect": ("FLAMP (MFSK32) heard: transmit OFF until I turn it on (or 10 min quiet)", "combo", yesno),
             "flamp_hz": ("FLAMP center on the waterfall (Hz)", "entry", None),
             "flamp_mode": ("FLAMP mode", "combo", ["MFSK32"]),
             "flamp_override": ("While FLAMP is on: allow HFLink on channels 3-4", "combo", yesno),
@@ -7988,7 +8023,7 @@ class App:
                                       "ask_callout_qsy", "callout_after_missed"]),
             ("Station ID", ["id_interval_min", "id_at_end"]),
             ("Speed & Links", ["max_level", "start_level", "resp_timeout", "idle_disc_min", "max_hops", "retries"]),
-            ("Channels", ["js8_channels", "slow_pc", "flamp_detect", "flamp_hz", "flamp_mode", "flamp_override"]),
+            ("Channels", ["js8_channels", "slow_pc", "flamp_detect", "flamp_hz", "flamp_mode"]),
             ("Network", ["wl_mode", "wl_extra", "share_files", "hold_hours", "auto_pickup", "partial_hours"]),
             ("fldigi & FLMSG", ["fldigi_on", "fldigi_host", "fldigi_port", "flmsg_path", "flmsg_copy"]),
             ("LAN test", ["net_snr", "net_peers", "net_port"]),

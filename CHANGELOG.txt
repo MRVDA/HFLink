@@ -1,5 +1,17 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.8-dev  (2026-12-17)  Keys up right away; FLAMP turns transmit off
+  Works with 1.9.7 on the air.
+  - Buttons key up right away when the channel has been quiet (tests: about 0.1 s); after someone
+    else's transmission, at most 4 s. No more JS8-period waits (was up to 15 s; setting still there).
+  - Find answers, Get file offers and missing-link offers within 4 s (best first); Find decides 4.5 s
+    after the last answer; turn order squeezed into 4 s.
+  - Listen-before-talk no longer held up by noise (false "busy" about 12% of the time before);
+    inside a link every possible frame still counts.
+  - FLAMP heard at 900 Hz: transmit OFF until the operator clicks the red TX OFF: FLAMP button, or 10 minutes with
+    nothing heard there. Replaces the 1.9.7 "pause channels 1-2" and the channels 3-4 override.
+  - New test: test_latency.py.
+
 1.9.7-dev  (2026-12-17)  Four channels, FLAMP awareness, FLMSG and fldigi, partial files
   NOT compatible on the air with 1.9.6 or older: the main channel moved from 1500 to 1200 Hz.
   Update every station.
