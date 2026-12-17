@@ -2,7 +2,7 @@
 
 HFLink is a free, open sound-card data mode with ARQ (automatic repeat request) for HF SSB. It runs on Windows, Linux and macOS, and it keys your radio through **flrig**.
 
-* **Signal:** 1250–1750 Hz (1500 Hz center, 500 Hz wide). Set the radio to USB-D/DATA.
+* **Signal:** 500 Hz wide. From 1.9.7 HFLink has four channels inside 300–2700 Hz, so older radios with a 2.4 kHz filter hear all of them: **1** 350–850 (600 Hz), **2** 950–1450 (1200 Hz, the main/calling channel), **3** 1550–2050 (1800 Hz) and **4** 2150–2650 (2400 Hz). Channels 1–2 are always on; 3–4 (the JS8 area) only with the **Ch 3-4** button. Set the radio to USB-D/DATA. *1.9.7 is not compatible on the air with 1.9.6 or older (main channel moved from 1500 to 1200 Hz): update every station.*
 * **Speed levels HF1–HF8:** eight levels that adapt on their own. Speeds below were measured in simulation with full ARQ (connect, ACKs, turnarounds and resends included), with **HF fading** (two-path Watterson channel) as well as clean noise:
 
 | Level | Modulation | Used from (SNR, 2500 Hz) |
@@ -28,7 +28,7 @@ HFLink is a free, open sound-card data mode with ARQ (automatic repeat request) 
 * **Error correction:** every frame is one block with a K=7 convolutional code and soft-decision Viterbi decoding, spread over the whole frame, header included, so a short fade can't take out the header. The preamble's tone pattern tells the receiver which kind of frame follows. A frame that fails is kept and combined with its repeat. Every 98-byte chunk carries its own CRC, so nothing damaged is ever shown or saved.
 * **ARQ with selective repeat:** each ACK lists which chunks of a frame arrived, so only the damaged chunks are sent again. The starting speed is set from the SNR of the connect exchange. The speed climbs after clean frames and drops when chunks are lost.
 * **Features (emcomm only, no CQ):** network relaying with Find (SNR-based path choice), group roster CSV import, Roll Call with assigned check-in slots, broadcast (unconnected) messages to a call or ALL, connected chat, file transfer (files are compressed automatically), and an automatic station ID every 10 minutes and on connect and disconnect.
-* **Waterfall:** dark theme, with orange markers at the passband edges.
+* **Waterfall:** dark theme, 300–2700 Hz, with the channel edges marked: orange = channel 2 (main), blue = channel 1, green = channels 3–4 when on, grey = channels paused for FLAMP.
 
 HFLink only talks to other HFLink stations (and to JS8Call users through its published JS8 commands). The full protocol is in `PROTOCOL.md` and `hflink.py`, so it is publicly documented as FCC 97.309 requires.
 
@@ -95,8 +95,19 @@ HFLink never just sits there without telling you why:
 * **Station set Away** holding your own traffic: **I'm here - send now**.
 * **Roll call in progress**: a note that your traffic will go out when it ends.
 
-## Outbox
-The **Outbox** button (bottom bar) shows every message that is queued, being searched for, or being sent, and any that **failed**. Nothing is dropped. A failed message stays there until you **Retry** or **Delete** it. When a relay station can't deliver a message, it keeps the message in its own Outbox and sends the original sender a delivery notice.
+## Outbox, held traffic and the Forward box
+The **Outbox** button (bottom bar) shows every message that is queued, being searched for, being sent, or **held**. Each message has a 4-character **queue ID** (e.g. `7KQ9`) that stays with it through every relay.
+
+* A message that can't be delivered now is **held**, not dropped. Your Call Outs then tell the net you hold traffic for that station (`TW:` note). If a Network ON station that can reach it hears that, it offers to carry it (the "missing link"), and you hand it over. If the destination itself comes back on the air, it asks you for it (pickup).
+* When a held message is delivered by anyone, the station that delivered it says so in its next Call Out (`D2D` note, e.g. `7KQ9 D2D W7XYZ`). Every station holding a copy of that message moves it to its **Archive**, so it's never sent twice.
+* **Forward box** (red count on the bottom bar): traffic other stations sent through you that is waiting. With **Network OFF** nothing goes on by itself: click **Forward** (or Forward all) when you want to help. With **Network ON** your station forwards automatically - you're volunteering to the net until you turn Network off. The Forward box window also has the **Archive** (delivered, handed on, or expired) and a **Get my traffic** button when a station says it holds traffic for you.
+* Held traffic is kept 24 hours by default (Settings > Network > Keep held traffic for; 0 = until delivered). The Outbox, Forward box, Archive and what your station knows about the net are saved on disk (HFLink/state), so a crash, a restart or a Settings change loses nothing.
+
+## Who can use your station (white list)
+Settings > Network > *Who can use my station*: **auto** (default) lets everyone in until you import a group roster; then only roster stations plus the callsigns in *Also allow these callsigns*. **everyone** and **roster** set it by hand. It covers connects, relaying through you, Get file and pickup; others are ignored quietly (written in the log only). Roll calls, HFL?, Call Outs and Find stay open to everyone. EMERGENCY lets everyone in.
+
+## JS8Call relay for short texts
+When JS8Call is connected and a text of 200 characters or less needs relays, HFLink opens **JS8 relay**: pick up to 3 relays from dropdowns of the HFLink stations heard (SNR and age). Each next list shows only the stations the previous relay reported hearing, HFLink suggests a chain, and the path is shown before you send. It goes out as JS8Call's own relay (`R1>R2>DEST>text`); HFLink shows DELIVERED when the destination's ACK comes back. Longer messages and anything with attachments go through the HFLink network. The **JS8 relay...** button opens it any time.
 
 ## LAN test mode warning
 When **Audio goes to** is *LAN test*, HFLink asks at startup whether to switch to Radio, and shows an orange **LAN TEST MODE - NOT ON THE AIR** banner the whole time.
@@ -117,6 +128,7 @@ Each release is a zip with its version in the name, e.g. `HFLink-1.4.0-dev.zip`.
 * Switch back with **Audio goes to → Radio (sound card)**.
 
 ## Virtual Net (band simulator with a US/Canada map)
+New in 1.9.6: **Speed** (1x, 2x, 5x, 10x, Max) runs the virtual net faster than real time (it drops back to 1x while a real HFLink window is on the air, and the speaker is off above 1x); a **Key-ups** counter shows how often radios keyed up and for how long (per station when selected; Reset count to start over); fading now has a steady part on good conditions (much less dropout on Good), and live HamQSL ratings move fading both ways. Blue waterfall lines mark the second channel (600-1100 Hz).
 Double-click **Start Virtual Net** on one PC (PC1). It simulates an HF band with virtual operators on a map of the US and Canada. Real HFLink PCs in **LAN test** mode join it automatically and appear on the map.
 
 * **Add random stations** or **load a roster CSV** (uses each station's grid square). Drag stations to move them.
@@ -227,14 +239,40 @@ How long it takes, and how weak a signal works (from simulation):
 * The receiving station sees the message with sender, relay path and subject. Attachments are saved automatically. **Received files** opens that folder.
 * The chat shows "Delivered: ..." when the station has it, or "Handed to relay X: ..." when a relay is carrying it onward.
 
-## Get file: two stations send one file at once
+## Channels (1.9.7)
+* **Every channel listens before it transmits**, so HFLink never keys up on top of anyone, on any channel.
+* **Idle, HFLink receives on every channel it uses.** A transfer can start on any free channel: when channel 2 is busy with someone else's transfer, the next one goes on channel 1 (or 3–4 when both stations have them on), so two transfers can run at the same time. In the simulator two 2.5 KB transfers finished together in the time one takes alone (420 s against 2 × 213 s).
+* **Older radios:** HFLink compares the band noise on each channel with the main channel. A channel whose outer edge is 10 dB lower than the main channel's is outside the radio's receive filter, so it's left out (and logged) until a wider filter brings it back. In the simulator a 2.1 kHz filter dropped channel 4 and kept 1–3; a normal radio kept all four.
+* **Slower computers:** Settings > Channels > *Slower computer* listens on the main channel only.
+* **Turn order in a crowd:** with 4 or more stations heard in the last 2 minutes, stations take turns after the channel clears instead of a random wait: EMERGENCY first, then the group roster order, guests last, and the order rotates every 15 s so nobody is always last. Every station works the order out from what it already knows, so nothing extra goes on the air; 1.5 s per place in line.
+* **Retries:** Settings > Speed & Links > *Retries* (default 3, up to 5).
+* **Resource use:** the status bar shows HFLink's real CPU and memory use, measured by the computer (needs the `psutil` package, installed by the installer). Four channels cost about 4 MB of memory and under 10% of one CPU core in tests.
+
+## FLAMP on the air (1.9.7)
+* HFLink recognizes **FLAMP / fldigi MFSK32** on its spot (900 Hz by default; Settings > Channels > *FLAMP center*, change it if your group moves it). It turns channels 1–2 off within about 4 seconds at +6 to −3 dB (about 12 s at −6 dB) and brings them back 60 s after FLAMP ends. Listen-before-transmit covers the first seconds and anything weaker.
+* **While FLAMP is heard, HFLink doesn't transmit at all** (a net is likely underway). Settings > Channels > *While FLAMP is on: allow HFLink on channels 3-4* lets transfers carry on there instead; both stations need it on.
+* Tested against HFLink, JS8Call, PSK31, CW and Olivia at the same spot: none of them was mistaken for FLAMP.
+
+## FLMSG forms and fldigi (1.9.7)
+* **Over HFLink:** attach the form file FLMSG saved (ICS-213, radiogram, your group's custom forms) to a New Message. HFLink carries it with full error correction, relays it and holds it for pickup like any other message. It arrives exact (simulator: 2 minutes at −3 dB, direct or through a relay).
+* **Forms** (bottom bar) lists the FLMSG forms in Received files, with **Open in FLMSG**. Settings > fldigi & FLMSG > *Also copy received forms to FLMSG's folder* puts a wrapped copy in NBEMS.files/WRAP/recv as well.
+* **From fldigi (receive only):** Settings > fldigi & FLMSG > *Listen to fldigi*. HFLink reads what fldigi has copied through fldigi's XML-RPC port (7362) and **never changes fldigi's settings**, so FLAMP and FLMSG keep running beside it. A form is saved only when its checksum (the same one FLMSG uses) is good. If every copy heard is damaged, HFLink lines the copies up and rebuilds the form when the checksum confirms it (simulator: 2 copies 92%, 3 copies 98% at light copy errors; never a wrong form).
+* **FLAMP blocks** (copying FLAMP files through fldigi and filling their missing blocks) are planned but not in this version.
+
+## Partial files: every station keeps the blocks it hears (1.9.7)
+* Any HFLink station that hears a Get file transfer keeps every good block, even when the file isn't for it, and saves the whole file when it has all of them (receive only, it never keys up for this).
+* A file fill that stops short keeps its blocks. **Partial files** (bottom bar) shows each one with a block map and **Get missing blocks**, which asks the net only for the blocks still missing.
+* Your own file fills: with **Network ON** HFLink asks for the rest by itself once, 10 minutes after the transfer stopped; with Network OFF it tells you and waits for you.
+* Partial files are kept 48 hours (Settings > Network) and survive a restart.
+
+## Get file: up to four stations send one file at once
 **Get file...** (bottom bar) asks the net for a file by name, for example a bulletin or form other stations already received. Any station that has a file with that name in its **Received files**, and has *Send my Received files when someone asks* on (Settings > Speed & Links, on by default), offers it.
 
-* HFLink picks the version most stations have (same size and checksum) and the **two best-heard** stations that offer it.
-* **Both send at the same time:** one on the normal channel (1250–1750 Hz) and one on a **second channel at 600–1100 Hz** (850 Hz center, well below JS8Call). Your HFLink listens on both and tells each station which blocks to send next, so a 3 KB file comes in about twice as fast (test at +6 dB: 143 s with two stations, 278 s with one).
+* HFLink picks the version most stations have (same size and checksum) and the best-heard stations that offer it: one per channel you have on (2 with channels 1–2, 4 with channels 3–4 too).
+* **They send at the same time,** each on its own channel. Your HFLink listens on all of them and tells each station which blocks to send next (simulator, 4 KB at +6 dB: about 375 s from one station, 170–215 s from two to three).
 * If one of them fades out, the other carries on alone. With only one station offering, it all goes on the normal channel.
 * The file is checked (SHA-1) before it's saved in your Received files.
-* Your radio's receive filter must pass 600–1750 Hz (a normal 2.4–3 kHz SSB/data width is fine; a narrow 500 Hz data filter around 1500 Hz would cut off the second channel).
+* Your radio's receive filter should pass 300–2700 Hz (a normal 2.4 kHz SSB width is fine; the passband check leaves out any channel your filter cuts off).
 
 ## Network: Find a station and relay through other stations
 **Network ON/OFF** (top right) decides whether other stations may use yours as a relay. When it's ON, your station answers searches with paths it knows and accepts messages and files for other stations, then delivers them onward. When it's OFF, your station only answers searches for its own call.

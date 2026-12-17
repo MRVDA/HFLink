@@ -17,7 +17,7 @@ import sim_test as S
 
 
 def fill_test(snr=6, size=3000, holders=("W7AAA", "W7BBB"), others=("N7CCC",), seed=3, limit=1800):
-    calls = ["W7AAA"] + list(holders) + list(others)
+    calls = ["W7QQQ"] + list(holders) + list(others)
     blob = bytes(np.random.default_rng(seed).integers(0, 256, size, dtype=np.uint8))
     cfgs = {}
     for c in calls:
@@ -27,14 +27,14 @@ def fill_test(snr=6, size=3000, holders=("W7AAA", "W7BBB"), others=("N7CCC",), s
             with open(os.path.join(d, "Bulletin_1214.b2s"), "wb") as f:
                 f.write(blob)
     ms = S.MultiSim(calls, snr, cfgs=cfgs, seed=seed)
-    R = ms.st["W7AAA"]
+    R = ms.st["W7QQQ"]
     R.cmd_get_file("bulletin_1214.b2s", 0)
     w0 = time.time()
-    ms.run(limit, stop=lambda: any(k["what"] in ("done", "failed") for k in ms.events("W7AAA", "fill"))
+    ms.run(limit, stop=lambda: any(k["what"] in ("done", "failed") for k in ms.events("W7QQQ", "fill"))
            and not any(ms.tx.values()))
-    ev = ms.events("W7AAA", "fill")
+    ev = ms.events("W7QQQ", "fill")
     start = [k for k in ev if k["what"] == "start"]
-    files = ms.events("W7AAA", "file")
+    files = ms.events("W7QQQ", "file")
     ok = bool(files and files[0]["data"] == blob)
     end = [k for k in ev if k["what"] in ("done", "failed")]
     tx = {c: len(ms.events(c, "tx_frame")) for c in calls}

@@ -1,5 +1,54 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.7-dev  (2026-12-17)  Four channels, FLAMP awareness, FLMSG and fldigi, partial files
+  NOT compatible on the air with 1.9.6 or older: the main channel moved from 1500 to 1200 Hz.
+  Update every station.
+  - Four 500 Hz channels inside 300-2700 Hz (600 / 1200 main / 1800 / 2400 Hz) so older radios
+    with a 2.4 kHz filter hear all of them. 1-2 always on, 3-4 with the Ch 3-4 button.
+    Listen before transmit on every channel; receive on all of them while idle.
+  - Transfers start on any free channel: two transfers can run at the same time.
+  - Get file from up to four stations at once (one per channel).
+  - Passband check: a channel outside the radio's receive filter is left out automatically.
+  - Turn order when there's a crowd (EMERGENCY first, roster order, guests last, rotating).
+  - FLAMP (MFSK32) detection: HFLink stays off the air while FLAMP is heard (setting to allow
+    channels 3-4 instead); FLAMP's spot is adjustable (900 Hz default).
+  - Partial files: every station keeps the blocks of transfers it hears; Get missing blocks asks
+    only for the rest; own broken fills ask again by themselves with Network ON. Kept 48 h.
+  - FLMSG: forms over HFLink, Forms window with Open in FLMSG, optional copy to FLMSG's folder.
+  - fldigi, receive only: FLMSG forms copied from fldigi are checksum-checked and rebuilt from
+    damaged copies. fldigi's settings are never changed; FLAMP can keep running.
+  - Retries: setting, default 3 (max 5).
+  - Home frequencies dropdown takes labels (e.g. "7.105 40m home").
+  - Status bar shows HFLink's real CPU and memory use (psutil).
+  - Get file offers: 5 slots and a 50 s window (up to 4 offers), the window starts when the request
+    actually goes out, and waits 20 s more for a late offer.
+  - New tests: test_multichannel.py, test_flamp_engine.py, test_blocks_fldigi.py, test_flmsg.py,
+    test_channels.py, test_flamp_detect.py.
+
+1.9.6-dev  (2026-12-15)  Held traffic and the network, JS8Call relay, white list, fixes
+  Works with 1.9.5 on the air (two new data formats are added; update every station soon).
+  - Fixes from the code review:
+    * Messages being sent were lost when Settings restarted the engine - now kept (and saved to disk).
+    * A failed flrig frequency read no longer reuses the last frequency: HFLink won't key up.
+    * Outbox IDs can't collide after a restart (4-character queue IDs).
+    * Install update refuses a zip with any path outside the HFLink folder.
+    * Simulator: long frames were cut when the PC fell behind; virtual stations no longer decode
+      other stations' data while idle.
+  - Saved on disk: Outbox, Forward box, Archive, and the network's links (survive a crash or restart).
+  - Held traffic: undeliverable messages are held (24 h default, Settings > Network) and announced in
+    Call Outs; the missing link offers to carry them; the destination picks them up when it returns;
+    D2D notes archive copies that were delivered elsewhere.
+  - Forward box with a red count: relay traffic held by a Network OFF station until you click Forward.
+  - JS8Call relay for texts of 200 characters or less (dropdowns of stations heard, suggested chain).
+  - White list (Settings > Network): auto / everyone / roster, plus extra callsigns. EMERGENCY bypasses.
+  - Waterfall shows 300-2700 Hz with blue lines for the second channel (600-1100 Hz).
+  - Quieter: fewer retries and connect tries, fewer extra roll-call rounds, Find and Get file
+    answers stop once enough stations have answered.
+  - Virtual Net: speed 1x-10x and Max, key-up and airtime counter, fading with a steady part on
+    good conditions (far fewer dropouts on Good), live ratings move fading both ways.
+  - New tests: test_network.py (held traffic, missing link, pickup, D2D, Forward box, saved Outbox,
+    restart mid-delivery, unique IDs, frequency-read failure, update paths).
+
 1.9.5-dev  (2026-12-14)  New modem (HF1-HF8), Get file from two stations at once, fading simulator
   EVERY STATION MUST UPDATE: the frame format changed. 1.9.5 can't talk to 1.9.4 or older (JS8Call
   commands and roll-call check-ins are unchanged).
