@@ -288,3 +288,6 @@ How long it takes, and how weak a signal works (from simulation):
 * **sim_test.py** has offline tests, faster than real time: `python sim_test.py modem | arq | speed | rollcall | relay`.
 * Dependencies: numpy, scipy, sounddevice, reedsolo, pyserial (see requirements.txt). Python 3.9 or newer.
 * Map outlines in the simulator: Natural Earth (public domain).
+
+## License
+Copyright (C) 2026 MRVDA. HFLink is free software under the **GNU General Public License v3.0** (see `LICENSE`). You may use, copy, share and change it. If you share a changed version, you must keep this copyright notice, publish your source code, and release it under the same license. HFLink comes with no warranty.
