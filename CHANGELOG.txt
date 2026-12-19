@@ -1,5 +1,21 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.10-dev  (2026-12-18)  EMERGENCY records nothing; publishing cleanup; Canada; flrig PTT
+  Works with 1.9.9 on the air (no protocol change).
+  - EMERGENCY: a warning, then Go. No provision to pick, nothing to type. Nothing about it is
+    written to any file: no emergency_log.txt, nothing in the daily log while it's on, not saved in
+    the settings file, not in a problem report.
+  - The daily log no longer keeps HFLink's notes about transmissions it refused (wrong segment,
+    mode or frequency). The pop-up still says why.
+  - Removed a leftover "Operator away (FCC 97.221)" link-ending path that could never run.
+  - Canada: no transmitting on 60 m (RBR-4 C21 emission limits); station ID at least every
+    30 min in Canadian mode (0 or a longer setting counts as 30).
+  - flrig PTT: one more try with a longer wait; if flrig answers but doesn't key, the log says to
+    check flrig's PTT setting (Config > Setup > PTT-Generic).
+  - Report a problem: the window again says to send the zip to K7VDA on Telegram.
+  - test_latency: Roll Call allowed up to 15 s (it starts on the next JS8 period).
+  - Every file in the zip: GPL-3.0 notice, made-up callsigns in tests and examples.
+
 1.9.9-dev  (2026-12-18)  Network OFF asks first, Limits, HAVE?, resume
   Works with 1.9.8 on the air (an older station just doesn't answer HAVE?; files then go in full).
   - Network OFF: nothing is transmitted unless the operator presses something. Roll calls ask
@@ -250,7 +266,7 @@ Virtual Net updates (sent as a separate file with 1.9.0-dev; included from 1.9.1
 1.7.0-dev  (2026-12-12)
   - EMERGENCY override button: lifts segment / license-class / unattended limits for a set time
     after a warning, the choice of provision (FCC 97.403, 97.405, MARS, or foreign equivalent)
-    and typed confirmation. Logged to emergency_log.txt with every transmission's frequency.
+    and typed confirmation. (1.9.10: replaced by a warning and Go; nothing is recorded.)
   - Low power and Operator buttons moved to the status row (the toolbar was crowded).
 
 1.6.0-dev  (2026-12-12)  FCC Part 97 compliance

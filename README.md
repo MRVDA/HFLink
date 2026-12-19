@@ -69,22 +69,19 @@ In **Settings > Country rules**, choose **Canada**, then your qualification unde
 | Bands and bandwidth (RBR-4 Schedule I) | Canada has **no legal data sub-bands**: data may be used anywhere in an amateur band, within the band's maximum bandwidth. HFLink checks that the whole 500 Hz signal is inside a Canadian band (160–10 m, the 60 m channels and 5.3515–5.3665 MHz, 6 m, 2 m). It also checks the bandwidth limit, which our signal is far under (the tightest is 1 kHz on 30 m). Please still follow the voluntary RAC band plan for digital modes. |
 | Qualification below 30 MHz | **Basic only** may not transmit below 30 MHz, so HFLink won't. Basic with Honours, Basic + Morse, and Basic + Advanced have all HF bands. |
 | Station ID (RBR-4) | Canada requires ID at the start and end of each exchange and at least every 30 minutes. HFLink's ID (in every frame type and every 10 minutes) meets both countries' rules. |
-| Unattended / relaying (RBR-4 s.11) | Canada has no FCC-style automatic-control segments. Automatic retransmission below 29.5 MHz is allowed only for signals from stations whose operators are qualified for HF, which every HF station on the network is. **Settings > Unattended station (Canada)**: *Answer only* (default: the same cautious behaviour as US stations away from the ACDS segments) or *Full relay*, if you've checked that your licence and situation allow it. |
+| Unattended / relaying (RBR-4 s.11) | Canada has no FCC-style automatic-control segments. Automatic retransmission below 29.5 MHz is allowed only for signals from stations whose operators are qualified for HF, which every HF station on the network is. What your station does on its own is set by **Network ON/OFF**, the same as for US stations. |
 | Codes and ciphers (Regs s.47) | Only codes that are not secret. HFLink's codes are all published in PROTOCOL.md. What you send is your responsibility. |
-| Emergency (Regs s.48) | Emergency messages for a person, government or relief organization may be passed between amateur stations. Choose **Canada s.48** in the EMERGENCY dialog. That provision permits the traffic but doesn't extend the bands. Going outside them needs the distress basis (ITU RR No. 4.9). |
+| Emergency (Regs s.48) | Emergency messages for a person, government or relief organization may be passed between amateur stations. The EMERGENCY warning lists **Canada s.48**: it permits the traffic but doesn't extend the bands. Going outside them needs the distress basis (ITU RR No. 4.9). |
 | US–Canada traffic | Third-party traffic between the US and Canada is permitted. Each station checks its own country's rules before it transmits. |
 
-**Emergency traffic override.** The red **EMERGENCY** button lifts HFLink's segment, licence-class and unattended-operation limits for 15–120 minutes, or **until you end it**. It turns on only after you:
-1. read a warning that transmitting outside your privileges violates FCC Part 97, the ITU Radio Regulations and other countries' rules,
-2. choose the provision that applies:
-   * FCC **97.403**: essential communication for the immediate safety of human life or immediate protection of property, when normal communication systems are not available.
-   * FCC **97.405**: a station in distress, or assisting one.
-   * **MARS**: you hold a MARS license and are on an assigned MARS frequency, under DoD authority rather than Part 97.
-   * **Canada s.48**: emergency messages on behalf of a person, government or relief organization, to amateur stations only.
-   * Distress / safety of life in any country: ITU RR No. 4.9 and your country's equivalent.
-3. type **EMERGENCY** to confirm.
+**Emergency traffic override.** The red **EMERGENCY** button lifts HFLink's segment, licence-class and unattended-operation limits for 15–120 minutes, or **until you end it**. It shows a warning first: transmitting outside your privileges is against FCC Part 97, the ITU Radio Regulations and other countries' rules unless an emergency provision truly applies:
+* FCC **97.403**: essential communication for the immediate safety of human life or immediate protection of property, when normal communication systems are not available.
+* FCC **97.405**: a station in distress, or assisting one.
+* **MARS**: you hold a MARS license and are on an assigned MARS frequency, under DoD authority rather than Part 97.
+* **Canada s.48**: emergency messages on behalf of a person, government or relief organization, to amateur stations only.
+* Distress / safety of life in any country: ITU RR No. 4.9 and your country's equivalent.
 
-A red banner across the window counts down the time left, or shows "until you end it". Timed overrides end by themselves; press **END EMERGENCY** to end any of them. Restarting HFLink always ends it, and it must be acknowledged again. The start, the provision you chose, every transmission (with its dial frequency) and the end are written to `HFLink\emergency_log.txt` for your records. Station ID is still sent. These provisions are for real emergencies only, not drills or exercises.
+Pick how long, and press **Go**. A red banner counts down the time left, or shows "until you end it". Timed overrides end by themselves; press **END EMERGENCY** to end any of them. Restarting HFLink always ends it. **Nothing about it is written to any file**: not to a log, not to the settings file, not to a problem report. Station ID is still sent. These provisions are for real emergencies only, not drills or exercises.
 
 **For unattended relay stations:** if you leave a station relaying while you're away, put the dial inside an automatic-control segment. For example, an 80 m dial at 3.585 MHz puts the signal at 3.5863–3.5868 MHz.
 
@@ -280,7 +277,7 @@ The optional automatic Call Out timer becomes a reminder pop-up.
 **Also:** waterfall smoothing (Settings > Station: Off / Low / Medium / High, default Medium); the new globe icon on the window, the taskbar and a desktop shortcut (Windows: made once on first start, and by the installer); and **Report a problem** (top bar).
 
 ### Report a problem
-Click **Report a problem**, write a few lines about what happened, and click **Save report...**. You choose where the zip goes on your computer. Send it to **W7ABC on Telegram**. The zip holds your description, HFLink's log for today and yesterday, your version and settings, and the stations heard (callsigns, SNR, times). It leaves out your roster, message contents, passwords and keys.
+Click **Report a problem**, write a few lines about what happened, and click **Save report...**. You choose where the zip goes on your computer. Send it to **K7VDA on Telegram**. The zip holds your description, HFLink's log for today and yesterday, your version and settings, and the stations heard (callsigns, SNR, times). It leaves out your roster, message contents, passwords and keys.
 
 ## Quick to key up (1.9.8)
 * HFLink listens all the time, so when you press a button it already knows whether the channel has been quiet. Quiet: it keys up right away (about 0.1 s in tests for Call Out, Roll Call, messages, Find, Get file and Connect). Busy: it waits for the other station to finish, then at most 4 s.

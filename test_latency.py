@@ -56,7 +56,11 @@ ACTIONS = [
 if __name__ == "__main__":
     for name, act in ACTIONS:
         dt = keyup_after(act)
-        check("%s: quiet channel" % name, dt is not None and dt <= 4.0, "%.1f s" % dt if dt is not None else "never")
+        # 1.9.9: a roll call starts on the next 15 s JS8 period (so its check-in groups line up);
+        # everything else keys up within 4 s
+        lim = 15.5 if name == "Roll Call" else 4.0
+        check("%s: quiet channel" % name, dt is not None and dt <= lim, ("%.1f s" % dt if dt is not None else "never")
+              + ("  (waits for the next JS8 period)" if name == "Roll Call" else ""))
     for name, act in ACTIONS[:3]:
         dt = keyup_after(act, busy_before=True)
         check("%s: pressed while someone transmits" % name, dt is not None,
