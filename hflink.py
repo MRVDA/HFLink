@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.9-dev"
+VERSION = "1.9.10-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -928,7 +928,7 @@ RULES_TEXT = {
                                 "separate ID (default every 10 min and at the end) is set in Settings."),
         ("No encryption - 97.113(a)(4)", "HFLink never encrypts. What you send is your responsibility."),
         ("Public technique - 97.309(a)(4)", "PROTOCOL.md and the source code are included."),
-        ("Emergencies - 97.403 / 97.405", "EMERGENCY button, with a warning, your chosen provision and a log."),
+        ("Emergencies - 97.403 / 97.405", "EMERGENCY button, with a warning."),
     ],
     "CA": [
         ("Bands and bandwidth - RBR-4 Schedule I", "No legal data sub-bands: any part of a band within its "
@@ -936,13 +936,14 @@ RULES_TEXT = {
                                                    "Please follow the voluntary RAC band plan."),
         ("Qualification below 30 MHz - RBR-4", "Basic only: no HF. Honours, Morse or Advanced: all HF bands."),
         ("Station ID - RBR-4", "Start and end of each exchange and at least every 30 min. HFLink IDs every "
-                               "frame type; the separate ID interval is set in Settings."),
+                               "frame type; in Canadian mode the separate ID goes at least every 30 min "
+                               "(0 or a longer setting counts as 30). No HFLink transmitting on 60 m."),
         ("Retransmission - RBR-4 s.11", "Automatic retransmission below 29.5 MHz only of signals from "
                                         "HF-qualified operators. Relaying is on only when you turn Network ON."),
         ("Codes and ciphers - Regs s.47", "Only codes that are not secret. HFLink's codes are public "
                                           "(PROTOCOL.md)."),
         ("Emergencies - Regs s.48", "Emergency messages for a person, government or relief organization, "
-                                    "amateur stations only. EMERGENCY button, with a warning and a log."),
+                                    "amateur stations only. EMERGENCY button, with a warning."),
     ],
 }
 
@@ -1006,6 +1007,10 @@ def ca_band_ok(cfg, lo, hi):
     if hi <= 30.0 and cfg.get("license_class") in ("Basic only", "Canada: Basic only"):
         return False, ("Basic Qualification alone does not permit transmitting below 30 MHz (RBR-4 s.3; needs "
                        "Honours, Morse Code or Advanced). Change 'Licence' in Settings if you hold one of those.")
+    if lo < 5.45 and hi > 5.25:
+        # 1.9.10: 60 m in Canada (RBR-4 condition C21) allows only certain emission designators;
+        # HFLink's 500 Hz signal may not be one of them, so HFLink doesn't transmit there
+        return False, "HFLink doesn't transmit on 60 m in Canada (RBR-4 limits 60 m to set emission types)"
     for a, b, maxbw in CA_BANDS:
         if a <= lo and hi <= b:
             if bw_hz > maxbw:
@@ -1061,7 +1066,7 @@ def tx_check(cfg, dial_hz, mode, attended=True, span=None):
     return "ok", ""
 
 
-# Emergency traffic override. The operator must choose the provision it relies on.
+# Emergency provisions (shown in the EMERGENCY warning; nothing is chosen, recorded or saved).
 EMERGENCY_BASES = {
     "97.403": ("FCC 47 CFR 97.403 - essential communication for the immediate safety of human life and "
                "immediate protection of property, when normal communication systems are not available."),
@@ -1081,17 +1086,6 @@ def app_home(cfg=None):
     """HFLink's data folder (the folder holding 'received'), e.g. ~/HFLink."""
     rx = (cfg or {}).get("rx_dir") or os.path.join(os.path.expanduser("~"), "HFLink", "received")
     return os.path.dirname(rx)
-
-
-def emergency_log(cfg, text):
-    p = os.path.join(os.path.dirname(cfg.get("rx_dir", os.path.expanduser("~"))), "emergency_log.txt")
-    try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f:
-            f.write("%s UTC  %s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()), cfg.get("call"), text))
-    except OSError:
-        pass
-    return p
 
 
 def emergency_active(cfg):
@@ -1852,7 +1846,6 @@ class Engine:
         self.auto_batch = None        # items being delivered on the current auto link
         self.now_feed = 0.0
         self.policy = None            # callable(now) -> (policy, reason); see tx_check()
-        self.restricted = False       # unattended outside 97.221(b) segments: respond only
         self._last_why = None
         self.id_pending = False
         self.failed = []              # Outbox: messages that could not be delivered (never dropped)
@@ -5145,13 +5138,6 @@ class Engine:
     def _session_turn(self, now, after_peer):
         """Build the list of frames for our turn in a connected session."""
         fr = []
-        if self.restricted and self.we_initiated and self.state == "connected" and not self.want_disc:
-            # operator went away during a link we started: finish it (ACK, then disconnect)
-            self.emit("log", text="Operator away: ending our link to %s (FCC 97.221)" % self.peer)
-            self.unacked = False
-            self.outstanding = {}
-            self.cur = None
-            self.want_disc = True
         for t, p in self.pending_ctrl:
             fr.append((t, 1, 0, 0, 0, p))
         self.pending_ctrl = []
@@ -5313,7 +5299,6 @@ class Engine:
                 self._prompt_once("block:" + why, "tx_blocked", why=why)
             return None
         self._prompted = {k for k in self._prompted if not k.startswith("block:")}
-        self.restricted = False
         frames, expect = [], False
         rx_busy = self.rx.busy
         # file fill: our blocks for someone's request (holder), or our own request (requester)
@@ -5536,6 +5521,8 @@ class Engine:
             frames[0] = (t, lvl, fl, sq, ax, p.replace(b"G00000", b"G%05d" % int(self.rack_gap * 1000)))
         # station ID (FCC 97.119) while connected - interval chosen by the operator (0 = off)
         idm = float(self.cfg.get("id_interval_min", 10) or 0)
+        if is_canada(self.cfg) and (idm <= 0 or idm > 30):
+            idm = 30.0                 # RBR-4 s.9: call sign at least every 30 min during an exchange
         if idm > 0 and self.state in ("connected", "disconnecting") and now - self.last_id > idm * 60 - 30:
             frames.append((T_ID, 2, 0, 0, 0, ("%s|ID" % self.mycall).encode()))
         if any(f[0] in (T_CONREQ, T_CONACK, T_DISC, T_DISCACK, T_ROLLCALL, T_CHECKIN, T_ROLLACK, T_ID, T_UNPROTO,
@@ -6267,9 +6254,24 @@ class PTT:
             try:
                 self.flrig.rig.set_ptt(1 if on else 0)
             except Exception as e:
-                self.log("flrig PTT error: %s" % e)
-                if on:          # flrig may have restarted: reconnect for next time
-                    self.flrig = flrig_probe(self.cfg)[0] or self.flrig
+                # 1.9.10: flrig can be slow to key some radios: one more try with a longer wait
+                ok = False
+                try:
+                    p2 = _flrig_proxy(self.cfg, timeout=8.0)
+                    p2.rig.set_ptt(1 if on else 0)
+                    ok = True
+                    self.flrig = p2
+                except Exception as e2:
+                    e = e2
+                if not ok:
+                    answers = flrig_probe(self.cfg, timeout=2.0)[0] is not None
+                    if answers:
+                        self.log("flrig answered but did not %s the radio (%s). Check flrig's PTT setting: "
+                                 "Config > Setup > PTT-Generic." % ("key" if on else "unkey", e))
+                    else:
+                        self.log("flrig PTT error: %s (flrig isn't answering - is it running?)" % e)
+                    if on:          # flrig may have restarted: reconnect for next time
+                        self.flrig = flrig_probe(self.cfg)[0] or self.flrig
         if self.line:
             try:
                 if on:
@@ -6660,9 +6662,6 @@ class AudioDriver(threading.Thread):
                 self.log("NOT TRANSMITTING: " + why)
                 self.engine.tx_done(time.monotonic())
                 return
-        if emergency_active(self.cfg):
-            emergency_log(self.cfg, "transmitted %.1f s, dial %s, mode %s" % (
-                len(x8k) / FS, _fmt_freq(self.dial) or "unknown", self.mode or "?"))
         y = resample_poly(x8k, self.factor, 1) if self.factor > 1 else x8k
         y = y.astype(np.float32)          # drive level: applied in _out_cb (live slider)
         lead = np.zeros(int(float(self.cfg.get("txdelay", 0.15)) * self.rate), np.float32)
@@ -6928,7 +6927,7 @@ DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto"
                 rollcall_text="Stations please check in", open_slots=7, roster=[],
                 audio_mode="card", net_snr="10", net_peers="", net_port=47011,
                 license_class="General", freq_unknown="block",
-                emergency_until=0, emergency_basis="",
+                emergency_until=0,
                 network=False, max_hops=3, group=[], rc_list="Heard stations",
                 rx_dir=os.path.join(os.path.expanduser("~"), "HFLink", "received"))
 
@@ -6954,8 +6953,9 @@ def load_cfg():
 
 
 def save_cfg(cfg):
+    out = {k: v for k, v in cfg.items() if k not in ("emergency_until", "emergency_basis")}   # memory only
     with open(CFG_PATH, "w") as f:
-        json.dump(cfg, f, indent=2)
+        json.dump(out, f, indent=2)
 
 
 # ------------------------------------------------------------------ GUI
@@ -7295,8 +7295,13 @@ class App:
     def cmd(self, name, *args):
         self.cmd_q.put((name, args))
 
+    NOFILE_PREFIX = ("NOT TRANSMITTING", "Transmit blocked", "Can't transmit")
+
     def _file_log(self, kind, text):
-        """Everything shown is also saved: HFLink/logs/YYYY-MM-DD.txt (local time)."""
+        """What's shown is also saved: HFLink/logs/YYYY-MM-DD.txt (local time). Never saved: anything
+        while the EMERGENCY override is on, and HFLink's notes about transmissions it refused."""
+        if emergency_active(self.cfg) or str(text).startswith(self.NOFILE_PREFIX):
+            return
         try:
             d = os.path.join(app_home(self.cfg), "logs")
             os.makedirs(d, exist_ok=True)
@@ -7776,27 +7781,19 @@ class App:
             tree.insert("", "end", iid=str(r["oid"]), values=("%s  %s" % (r["oid"], r["desc"]), r["status"]))
 
     # ---------------------------------------------------------- emergency override
-    def _emg_log(self, text):
-        return emergency_log(self.cfg, text)
-
     def _emg_look(self):
         if emergency_active(self.cfg):
             if float(self.cfg["emergency_until"]) == -1:
-                self.emg_l.configure(text=" EMERGENCY OVERRIDE (%s) - until you end it " % (
-                    self.cfg.get("emergency_basis", "?")))
+                self.emg_l.configure(text=" EMERGENCY OVERRIDE - until you end it ")
             else:
                 left = float(self.cfg["emergency_until"]) - time.time()
-                self.emg_l.configure(text=" EMERGENCY OVERRIDE (%s) - %d:%02d left " % (
-                    self.cfg.get("emergency_basis", "?"), left // 60, left % 60))
+                self.emg_l.configure(text=" EMERGENCY OVERRIDE - %d:%02d left " % (left // 60, left % 60))
             if not self.emg_l.winfo_ismapped():
                 self.emg_l.pack(fill="x", pady=(0, 3))
             self.emg_b.configure(text="END EMERGENCY", bg=RED, fg="white")
         else:
             if self.cfg.get("emergency_until"):
-                self.cfg["emergency_until"] = 0
-                save_cfg(self.cfg)
-                self._emg_log("emergency override ended (expired)")
-                self.write("Emergency override ended. Normal %s limits are back in force." % COUNTRIES[country(self.cfg)]["short"], "sys")
+                self.cfg["emergency_until"] = 0          # in memory only: never saved
             if self.emg_l.winfo_ismapped():
                 self.emg_l.pack_forget()
             self.emg_b.configure(text="EMERGENCY", bg="#5a1f1c", fg="#f0d0cc")
@@ -7819,12 +7816,11 @@ class App:
         ttk.Button(f, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
 
     def emergency(self):
+        """EMERGENCY override (1.9.10): a warning, then go. Kept in memory only - nothing is written to
+        any file (no log, not in the settings file, not in a problem report)."""
         tk, ttk = self.tk, self.ttk
         if emergency_active(self.cfg):
             self.cfg["emergency_until"] = 0
-            save_cfg(self.cfg)
-            self._emg_log("emergency override ended by operator")
-            self.write("Emergency override ended. Normal %s limits are back in force." % COUNTRIES[country(self.cfg)]["short"], "sys")
             self._emg_look()
             return
         win = tk.Toplevel(self.root)
@@ -7835,64 +7831,35 @@ class App:
         f = ttk.Frame(win, padding=14)
         f.pack(fill="both", expand=True)
         tk.Label(f, text="WARNING", bg=BG, fg=RED, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        provs = "\n".join("  - " + EMERGENCY_BASES[k] for k in COUNTRIES[country(self.cfg)]["emergency"])
         ttk.Label(f, wraplength=640, justify="left", text=(
             "This lifts HFLink's limits on band segments, license-class privileges and unattended operation. "
-            "Transmitting outside your privileges VIOLATES national and international rules (%s, the ITU Radio "
-            "Regulations, and the rules of other countries) and can bring enforcement action, " % (
-                "FCC Part 97" if not is_canada(self.cfg) else "the Canadian Radiocommunication Regulations and RBR-4") +
-            "UNLESS one of the emergency provisions below truly applies to you right now.\n\n"
-            "These provisions cover real emergencies only, not drills, nets or exercises. Use normal frequencies "
-            "and privileges first whenever they work. Station identification is still sent. "
-            "The start, the provision you choose, and the end are recorded in "
-            "emergency_log.txt.")).pack(anchor="w", pady=(4, 10))
-        ttk.Label(f, text="Which provision applies? (required)").pack(anchor="w")
-        basis = tk.StringVar(value="")
-        for k in COUNTRIES[country(self.cfg)]["emergency"]:
-            txt = EMERGENCY_BASES[k]
-            tk.Radiobutton(f, text=txt, variable=basis, value=k, wraplength=620, justify="left", anchor="w",
-                           bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG, activeforeground=FG,
-                           font=("Segoe UI", 10)).pack(anchor="w", pady=2, fill="x")
+            "Transmitting outside your privileges is against %s, the ITU Radio Regulations and other countries' "
+            "rules, unless an emergency provision truly applies to you right now:\n\n%s\n\n"
+            "These cover real emergencies only, not drills, nets or exercises. Use normal frequencies and "
+            "privileges first whenever they work. Station identification is still sent." % (
+                "FCC Part 97" if not is_canada(self.cfg) else "the Canadian Radiocommunication Regulations and RBR-4",
+                provs))).pack(anchor="w", pady=(4, 10))
         row = ttk.Frame(f)
-        row.pack(anchor="w", pady=(10, 2))
+        row.pack(anchor="w", pady=(4, 2))
         ttk.Label(row, text="Override for").pack(side="left")
         dur = tk.StringVar(value="30 min")
         ttk.Combobox(row, textvariable=dur, values=["15 min", "30 min", "60 min", "120 min", "until I end it"],
                      width=14, state="readonly").pack(side="left", padx=4)
         ttk.Label(row, text="(timed overrides end by themselves; any can be ended sooner)").pack(side="left")
-        row2 = ttk.Frame(f)
-        row2.pack(anchor="w", pady=(8, 2))
-        ttk.Label(row2, text='To confirm, type EMERGENCY:').pack(side="left")
-        conf = tk.StringVar()
-        ttk.Entry(row2, textvariable=conf, width=14).pack(side="left", padx=6)
-        msg = ttk.Label(f, text="", foreground=RED)
-        msg.pack(anchor="w")
 
         def go():
-            if basis.get() not in EMERGENCY_BASES:
-                msg.configure(text="Choose the provision that applies.")
-                return
-            if conf.get().strip().upper() != "EMERGENCY":
-                msg.configure(text="Type EMERGENCY to confirm.")
-                return
             if dur.get().startswith("until"):
                 self.cfg["emergency_until"] = -1
-                how = "until ended by the operator"
             else:
-                mins = float(dur.get().split()[0])
-                self.cfg["emergency_until"] = time.time() + 60 * mins
-                how = "for %g min" % mins
-            self.cfg["emergency_basis"] = basis.get()
-            save_cfg(self.cfg)
-            p = self._emg_log("EMERGENCY OVERRIDE STARTED %s under %s" % (how, EMERGENCY_BASES[basis.get()]))
-            self.write("EMERGENCY OVERRIDE active %s under %s. Logged to %s" % (how, basis.get(), p), "err")
+                self.cfg["emergency_until"] = time.time() + 60 * float(dur.get().split()[0])
             win.destroy()
             self._emg_look()
 
         bb = ttk.Frame(f)
         bb.pack(anchor="e", pady=(10, 0))
         ttk.Button(bb, text="Cancel", command=win.destroy).pack(side="left", padx=4)
-        ttk.Button(bb, text="I understand - start override", command=go).pack(side="left")
-
+        ttk.Button(bb, text="Go", command=go).pack(side="left")
 
     def _lan_look(self):
         if self.cfg.get("audio_mode") == "lan":
@@ -8908,7 +8875,7 @@ class App:
             "callout_auto_min": ("Call Out automatically every (min, 0=off)", "entry", None),
             "ask_callout_qsy": ("Ask to Call Out after a frequency change", "combo", yesno),
             "callout_after_missed": ("Call Out after hearing a roll call I missed", "combo", yesno),
-            "id_interval_min": ("Station ID every (min, 0=off)", "entry", None),
+            "id_interval_min": ("Station ID every (min, 0=off; Canada: at most 30)", "entry", None),
             "id_at_end": ("Station ID at the end of a link", "combo", yesno),
             "flrig_host": ("flrig host", "entry", None),
             "flrig_port": ("flrig port", "entry", None),
@@ -9151,14 +9118,14 @@ class App:
         win.protocol("WM_DELETE_WINDOW", lambda: close(False))
 
     # ---------------------------------------------------------- 1.9.9: Report a problem
-    REPORT_DROP_KEYS = ("roster", "group", "wl_extra", "heard_seed", "rc_list")
+    REPORT_DROP_KEYS = ("roster", "group", "wl_extra", "heard_seed", "rc_list", "emergency_until", "emergency_basis")
     REPORT_MSG_KEEP = ("***", "check-in", "ROLL CALL", "Roll call", "Call Out", "Path to", "Could not", "HELD",
                        "Delivered", "Handed", "Not sent", "Transmit", "Channel", "Switched", "fldigi", "Suggested",
                        "No known path", "Gave up", "Problem report", "Settings")
 
     def report_problem(self):
         """A short description + today's log in one zip the tester saves where they like and sends
-        to W7QQQ on Telegram. Leaves out the roster, message contents, passwords and keys."""
+        to K7VDA on Telegram. Leaves out the roster, message contents, passwords and keys."""
         tk, ttk = self.tk, self.ttk
         win = tk.Toplevel(self.root)
         win.title("Report a problem")
@@ -9202,8 +9169,8 @@ class App:
             except OSError as e:
                 st.configure(text="Could not save it: %s" % e)
                 return
-            st.configure(text="Saved: %s\n\nPlease send this zip to W7QQQ on Telegram. Thank you!" % p)
-            self.write("Problem report saved to %s - send it to W7QQQ on Telegram." % p, "ok")
+            st.configure(text="Saved: %s\n\nPlease send this zip to K7VDA on Telegram. Thank you!" % p)
+            self.write("Problem report saved to %s - send it to K7VDA on Telegram." % p, "ok")
             self._show_file(p)
             for w_ in bf.winfo_children():
                 w_.destroy()
