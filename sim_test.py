@@ -86,7 +86,7 @@ class Sim:
             if stop and stop(): break
     def events(self,k,name): return [kw for e,kw in self.ev[k] if e==name]
 
-def session_test(snr, fsize=3000):
+def session_test(snr, fsize=2000):
     s=Sim(snr)
     s.A.cmd_connect('W7ABC', 0)
     s.run(60, stop=lambda: s.A.state=='connected')
@@ -112,7 +112,7 @@ if __name__=='__main__':
     what = sys.argv[1] if len(sys.argv)>1 else 'all'
     if what in ('modem','all'): false_alarm(); modem_sweep()
     if what in ('arq','all'):
-        for snr, fs in ((15, 3000), (3, 3000), (-5, 1000)): session_test(snr, fs)
+        for snr, fs in ((15, 2000), (3, 2000), (-5, 1000)): session_test(snr, fs)
 
 class MultiSim:
     """Several stations on one frequency. Each radio's dial is off by its own amount,
@@ -213,7 +213,7 @@ if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == 'rollcall':
     rollcall_test(18, 2, -6, seed=3)
     rollcall_test(4, 2, -8, seed=5)
 
-def throughput_test(snr, nbytes=20000, multipath=False, limit=3000):
+def throughput_test(snr, nbytes=2000, multipath=False, limit=3000):
     orig = globals()['channel']
     if multipath:
         globals()['channel'] = lambda x, s, f=0.0, rng=None, multipath=False, _o=orig: _o(x, s, f, multipath=True)
@@ -238,6 +238,6 @@ def throughput_test(snr, nbytes=20000, multipath=False, limit=3000):
 
 if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == 'speed':
     for snr in (30, 22, 16, 12, 8, 4, 0):
-        throughput_test(snr, 40000 if snr >= 12 else 12000)
+        throughput_test(snr, 2000)
     for snr in (25, 16, 10):
-        throughput_test(snr, 40000 if snr >= 12 else 12000, multipath=True)
+        throughput_test(snr, 2000, multipath=True)

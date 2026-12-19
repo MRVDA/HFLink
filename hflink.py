@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.10-dev"
+VERSION = "1.9.11-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -289,6 +289,12 @@ TNAMES.update({T_FREQ: "FREQ", T_FHAVE: "FHAVE", T_FILL: "FILL", T_FDATA: "FDATA
 # network notes (ride along with Call Outs) and pickup requests
 T_NOTE, T_PICKUP = 20, 21
 TNAMES.update({T_NOTE: "NOTE", T_PICKUP: "PICKUP"})
+# 1.9.11: the requester runs the Get file offers like net control - "next, please" (header only)
+T_FNEXT = 22
+TNAMES.update({T_FNEXT: "FNEXT"})
+OFFER_GAP_S = 0.4          # a holder keys up this long after its turn is called
+OFFER_SILENT_S = 2.0       # nothing heard this long into a turn: that station doesn't have it
+OPEN_TURNS = 4             # turns for holders the requester didn't name, spread by callsign
 
 
 def parse_notes(words):
@@ -1831,6 +1837,7 @@ class Engine:
         self.fill = None              # file fill we asked for (requester)
         self.serve = {}               # file fills we help with (holder): qid -> state
         self.fill_tx = None           # holder: (due, frames, shift Hz)
+        self.offer_tx = None          # holder: our offer, waiting for our turn (1.9.11)
         self.tx_span = None           # audio range (Hz) of the transmission being made
         self._frame_sid = 0
         self.find_pending = {}        # target -> dict(qid, until)
@@ -1886,6 +1893,7 @@ class Engine:
         self.lim_override = False     # operator said "Send now anyway" (one file delivery)
         self._limit_state = None
         self.ch_link_seen = {c: -1e9 for c in CH_OFF}   # another HFLink link decoded on this channel
+        self.ch_hfl_seen = {c: -1e9 for c in CH_OFF}    # any HFLink frame decoded on this channel
         self.rx_qids = {}             # queue IDs of messages delivered to us -> wall time (HAVE?)
         self.rx_partial = {}          # "QID|sha" -> cut-off incoming message we can resume
         self.rx_next_key = None
@@ -2013,6 +2021,13 @@ class Engine:
         fc = cfg_float(self.cfg, "flamp_hz", 900.0)
         lo, hi = fc - 320, fc + 320
         return {c for c in CH_OFF if self.ch_hz(c) - 250 < hi and self.ch_hz(c) + 250 > lo}
+
+    def _hflink_near(self, now):
+        """HFLink frames were decoded just now on a channel that overlaps FLAMP's spot (or on the main
+        channel next to it)."""
+        chs = set(self.flamp_chs()) | {2}
+        return any(now - self.ch_hfl_seen.get(c, -1e9) < 20.0 for c in chs) or any(
+            self.rxs[c].busy_strong for c in chs if c in self.rxs and c in self._fed)
 
     def channel_busy(self, ch=2):
         r = self.rxs.get(ch)
@@ -3204,6 +3219,15 @@ class Engine:
                     self.emit("flamp", on=False)
                     self.emit("log", text="Nothing heard at %d Hz for 10 minutes - transmit back ON"
                               % cfg_float(self.cfg, "flamp_hz", 900.0))
+                if self.flamp.active(now) and not was and not self.flamp_latched and self._hflink_near(now):
+                    # 1.9.11: HFLink signals on channels 1 and 2 at once (two links, or two Get file
+                    # senders) have the same 31.25 Hz tone spacing and together fill MFSK32's tone grid.
+                    # That's us, not FLAMP: don't turn transmit off for it.
+                    self.flamp.last_seen = -1e9
+                    if now - getattr(self, "_flamp_skip_log", -1e9) > 60:
+                        self._flamp_skip_log = now
+                        self.emit("log", text="Sound at %d Hz looks like FLAMP, but it's HFLink traffic on channels "
+                                              "1-2 - transmit stays on" % cfg_float(self.cfg, "flamp_hz", 900.0))
                 if self.flamp.active(now) and not was and not self.flamp_latched:
                     # FLAMP heard: transmit OFF until the operator turns it back on
                     self.flamp_latched = True
@@ -3282,13 +3306,15 @@ class Engine:
             return
         if t == T_FREQ and len(parts) >= 3:
             self.ov_q[parts[2]] = dict(req=parts[0].upper(), name=os.path.basename(parts[1]), t=now)
-        elif t == T_FHAVE and len(parts) >= 5:
-            q = self.ov_q.get(parts[2])
+        elif t == T_FHAVE and len(parts) >= 4:
+            try:
+                qid, size, sha = ((parts[2], int(parts[3]), parts[4]) if len(parts) >= 6 else
+                                  (parts[1], int(parts[2], 16), parts[3]))
+            except ValueError:
+                return
+            q = self.ov_q.get(qid)
             if q is not None and "sha" not in q:
-                try:
-                    q.update(size=int(parts[3]), sha=parts[4], src=parts[0].upper())
-                except ValueError:
-                    pass
+                q.update(size=size, sha=sha, src=parts[0].upper())
         elif t == T_FILL and len(parts) >= 2:
             if parts[1] in self.ov_q:
                 self.ov_sid[f.sid] = parts[1]
@@ -3482,11 +3508,36 @@ class Engine:
             self.emit("log", text="File request: finish the current link or file fill first")
             return
         qid = "%04X" % random.randint(0, 0xFFFF)
-        self.fill = dict(stage="ask", name=name, qid=qid, sid=random.randint(1, 255), t0=now,
-                         until=now + FREQ_WAIT_S + frame_airtime(1, 40, T_FREQ), offers=[], seq=0)
-        self.ctrlq.append((T_FREQ, 1, ("%s|%s|%s" % (self.mycall, name, qid)).encode("utf-8")))
+        # 1.9.11: name the stations we hear best (they answer one at a time, in that order); a short
+        # code per station keeps the request as short as before. No roster needed: it's who we hear
+        # now, best first. Stations we didn't name answer afterwards, in open turns.
+        base = "%s|%s|%s|" % (self.mycall, name, qid)
+        cap = 48 if len(base.encode("utf-8")) <= 44 else SEG_CAP
+        room = max(0, (cap - len(base.encode("utf-8"))) // 4)
+        names = self._offer_list(now)[:min(room, len(self._fill_chs()) + 2, 6)]
+        payload = base + "".join("%04X" % call_hash(c) for c in names)
+        seq_ = list(range(len(names))) + [100 + j for j in range(OPEN_TURNS)]
+        self.fill = dict(stage="ask", name=name, qid=qid, sid=(int(qid, 16) & 255) or 1, t0=now,
+                         until=now, deadline=now + 240, offers=[], seq=0, names=names, turns=seq_,
+                         ti=-1, ask_tx=False, next_ti=0, turn=None, turn_t0=None)
+        self.ctrlq.append((T_FREQ, 1, payload.encode("utf-8")))
         self.emit("fill", what="asking", name=name)
         self.emit("log", text="Asking the net for file %s (stations that have it will offer it)" % name)
+
+    def _offer_list(self, now):
+        """Stations we hear now, best first (fresh Stations heard, good enough to carry data)."""
+        rows = [(snr, c) for c, (t, snr) in self.heard.items()
+                if c != self.mycall and now - t < HEARD_FRESH and snr >= REACH_SNR]
+        return [c for _, c in sorted(rows, reverse=True)]
+
+    def _offer_go(self, sv, now, jitter=0.0, again=False, aux=None):
+        """Our turn to offer (holder): one short offer right after the requester's call. again: an
+        extra turn after a collision (our first offer may not have been heard)."""
+        if sv.get("active") or (sv.get("offered") and not again):
+            return
+        sv["my_aux"] = aux
+        self.offer_tx = dict(due=now + OFFER_GAP_S + jitter, pl=sv["pl"], qid=sv["qid"],
+                             until=now + OFFER_GAP_S + jitter + 3.0)
 
     def _fill_busy(self, now):
         if self.fill is not None:
@@ -3529,36 +3580,79 @@ class Engine:
                 self.emit("log", text="%s asked for file %s - not offering: %s" % (req, name, why))
                 return
             sha = self._sha8(data)
-            self.serve[qid] = dict(req=req, data=data, sha=sha, name=name, last=now, active=False, offers=0)
-            # offers in 3 slots (one frame each) so they don't collide; listen before talk too
-            # offers in 5 slots (up to 4 holders), listen-before-talk on top
-            # (3 s of jitter inside a slot: two holders in the same slot rarely start together, and
-            # the later one hears the first and waits)
-            delay = 0.5 + random.uniform(0, 3.4)
-            pl = "%s|%s|%s|%d|%s|%d" % (self.mycall, req, qid, len(data), sha, round(f.snr))
-            self.timed.append([now + delay, (T_FHAVE, 1, pl.encode()), None, ("fhave", qid, sha)])
-            self.emit("log", text="%s asked for file %s: we have it (%d bytes), offering" % (req, name, len(data)))
-        elif t == T_FHAVE and len(parts) >= 6:
-            h, req, qid, size, sha, snr = parts[:6]
+            codes = parts[3] if len(parts) > 3 else ""
+            codes = [codes[i:i + 4].upper() for i in range(0, len(codes) - 3, 4)]
+            mine = "%04X" % call_hash(self.mycall)
+            idx = codes.index(mine) if mine in codes else None
+            pl = "%s|%s|%X|%s" % (self.mycall, qid, len(data), sha)        # short offer (fits 24 bytes)
+            try:
+                sid = (int(qid, 16) & 255) or 1
+            except ValueError:
+                sid = 0
+            sv = self.serve[qid] = dict(req=req, data=data, sha=sha, name=name, last=now, active=False, offers=0,
+                                        qid=qid, sid=sid, idx=idx, bucket=call_hash(self.mycall + qid) % OPEN_TURNS,
+                                        named=bool(codes), offered=False, pl=pl)
+            first = idx == 0 or (not codes and sv["bucket"] == 0)
+            sv["turns_heard"] = [0 if codes else 100]
+            if first:
+                self._offer_go(sv, now, aux=sv["turns_heard"][0])   # the request itself calls the first turn
+            if first:
+                when = "offering now"
+            elif idx is not None:
+                when = "offering at turn %d" % (idx + 1)
+            else:
+                when = "offering in open turn %d" % (sv["bucket"] + 1)
+            self.emit("log", text="%s asked for file %s: we have it (%d bytes), %s" % (req, name, len(data), when))
+        elif t == T_FHAVE and len(parts) >= 4:
+            try:
+                if len(parts) >= 6:                       # older form: CALL|REQ|QID|size|sha|snr
+                    h, req, qid, size, sha, tsnr = parts[0], parts[1], parts[2], int(parts[3]), parts[4], float(parts[5])
+                else:                                     # 1.9.11: CALL|QID|size(hex)|sha
+                    h, req, qid, size, sha, tsnr = parts[0], None, parts[1], int(parts[2], 16), parts[3], None
+            except ValueError:
+                return
             h = h.upper()
             self._hear(h, f.snr, now)
             fl = self.fill
-            if fl and fl["stage"] == "ask" and qid == fl["qid"] and req.upper() == self.mycall:
-                try:
-                    fl["offers"].append(dict(call=h, size=int(size), sha=sha, rx=f.snr, tx=float(snr)))
-                except ValueError:
-                    return
-                self.emit("log", text="%s has %s (%s bytes), heard %+.0f dB" % (h, fl["name"], size, f.snr))
-                if len(fl["offers"]) >= len(self._fill_chs()):
-                    fl["until"] = min(fl["until"], now + 3.0)       # one holder per channel is all we use
+            if fl and fl["stage"] == "ask" and qid == fl["qid"] and (req is None or req.upper() == self.mycall):
+                if not any(o["call"] == h for o in fl["offers"]):
+                    fl["offers"].append(dict(call=h, size=size, sha=sha, rx=f.snr, tx=f.snr if tsnr is None else tsnr))
+                    self.emit("log", text="%s has %s (%d bytes), heard %+.0f dB" % (h, fl["name"], size, f.snr))
+                if fl.get("turn") is not None:
+                    fl["turn"]["got"] = True
             sv = self.serve.get(qid)
             if sv is not None and not sv["active"]:
                 sv["offers"] += 1
                 if sv["offers"] >= FILL_MAX_HOLDERS:   # one per channel is all a file fill uses: stay quiet
                     self.timed = [tm for tm in self.timed if not (tm[3] and tm[3][0] == "fhave" and tm[3][1] == qid)]
+        elif t == T_FNEXT:
+            # the requester calls the next turn: aux = place in its list, or 100+ = open turn
+            for qid_, sv in self.serve.items():
+                if sv.get("sid") != f.sid or sv.get("active"):
+                    continue
+                a = f.aux
+                th = sv.setdefault("turns_heard", [])
+                th.append(a)
+                if a < 100 and sv.get("idx") == a and not sv.get("offered"):
+                    self._offer_go(sv, now, aux=a)
+                elif a >= 100 and (sv.get("idx") is None or a > 100):
+                    j = a - 100
+                    if j < OPEN_TURNS and sv["bucket"] == j and not sv.get("offered"):
+                        self._offer_go(sv, now, random.uniform(0, 0.3), aux=a)
+                    elif j >= OPEN_TURNS:
+                        # extra turn after a collision: only the stations that offered in the turn
+                        # that collided (the one just before this pair), split in two by a callsign code
+                        k = j - OPEN_TURNS
+                        back = 2 if k % 2 == 0 else 3          # th[-1] is this turn
+                        collided = th[-back] if len(th) >= back else None
+                        if (collided is not None and sv.get("my_aux") == collided and
+                                (call_hash(qid_ + self.mycall) >> (4 + k // 2)) % 2 == k % 2):
+                            self._offer_go(sv, now, random.uniform(0, 0.3), again=True, aux=a)
         elif t == T_FILL and len(parts) >= 2:
             req, qid = parts[0].upper(), parts[1]
             self._hear(req, f.snr, now)
+            if self.offer_tx is not None and self.offer_tx["qid"] == qid:
+                self.offer_tx = None                      # the transfer has started
             sv = self.serve.get(qid)
             if sv is None or req != sv["req"]:
                 return
@@ -3625,21 +3719,41 @@ class Engine:
         if fl is None:
             return None
         if fl["stage"] == "ask":
-            if now < fl["until"]:
-                return None
             offers = fl["offers"]
-            if rx_busy or self.channel_busy(2):
-                fl["quiet_from"] = None
-            elif fl.get("quiet_from") is None:
-                fl["quiet_from"] = now
-            # an offer may be arriving, or a holder is waiting its 1-4 s after the last one: decide
-            # only after 5 s of quiet (at most 20 s past the window)
-            if now < fl["until"] + 45 and (fl.get("quiet_from") is None or now - fl["quiet_from"] < 4.5):
+            if fl.get("ask_tx") or fl.get("ti", -1) < 0:
+                if now > fl["deadline"]:
+                    self.fill = None
+                    self.emit("fill", what="failed", name=fl["name"], why="the request could not be sent")
                 return None
-            if not offers and not fl.get("ext"):
-                fl["ext"] = True                 # a late offer may still be on its way: wait 20 s more
-                fl["until"] = now + 8.0
+            tt = fl["turn"]
+            age = now - fl["turn_t0"]
+            # the first 0.6 s of a turn can't hold an offer yet (the holder keys 0.4 s in): readings
+            # then are left over from before our own call
+            busy = (self.channel_busy(2) or self.rxs[2].busy_strong) and age >= 0.6
+            if busy:
+                tt["busy"], tt["quiet"] = True, None
+            elif tt["quiet"] is None:
+                tt["quiet"] = now
+            done = ((tt["got"] and not busy and now - tt["quiet"] >= 0.4) or
+                    (not tt["busy"] and age >= OFFER_SILENT_S) or
+                    (tt["busy"] and not busy and now - tt["quiet"] >= 1.2) or age > 25)
+            if not done:
                 return None
+            a = fl["turns"][fl["ti"]]
+            if tt["busy"] and not tt["got"] and a >= 100 and fl.get("retried", 0) < 2:
+                # an open turn collided: two extra turns right away; the stations that collided split
+                # between them by a second callsign code (a second collision splits once more)
+                r = fl.get("retried", 0)
+                fl["retried"] = r + 1
+                fl["turns"][fl["ti"] + 1:fl["ti"] + 1] = [100 + OPEN_TURNS + 2 * r, 100 + OPEN_TURNS + 2 * r + 1]
+            nxt = fl["ti"] + 1
+            # open turns are only worth their airtime while we have fewer than 2 stations: a third or
+            # fourth sender saves less than the empty turns cost
+            if nxt < len(fl["turns"]) and fl["turns"][nxt] >= 100 and len(offers) >= 2:
+                nxt = len(fl["turns"])
+            if len(offers) < len(self._fill_chs()) and nxt < len(fl["turns"]):
+                fl["ask_tx"], fl["next_ti"] = True, nxt
+                return [(T_FNEXT, 1, 0, 0, fl["turns"][nxt], b"")]
             if not offers:
                 self.fill = None
                 self.emit("fill", what="failed", name=fl["name"], why="no station offered it")
@@ -4271,6 +4385,7 @@ class Engine:
         return True
 
     def _on_frame(self, f, now):
+        self.ch_hfl_seen[getattr(f, "ch", 2)] = now
         if f.type in SESSION_TYPES or f.type in (T_FILL, T_FDATA):
             ch = getattr(f, "ch", 2)
             if self.state == "idle" or f.sid != self.sid or ch != self.sess_ch:
@@ -4292,7 +4407,7 @@ class Engine:
             if valid_call(holder) == self.mycall:
                 self._on_pickup(req, now)
             return
-        if t in (T_FREQ, T_FHAVE, T_FILL, T_FDATA):
+        if t in (T_FREQ, T_FHAVE, T_FILL, T_FDATA, T_FNEXT):
             if ok or (t == T_FDATA and f.chunks):
                 self._on_fill_frame(f, now)
             return
@@ -5316,6 +5431,17 @@ class Engine:
                 self._frame_sid = (self.fill or {}).get("sid", 0)
                 return self._render(fr)
             return None
+        # our turn to offer a file (Get file): right after the requester called it
+        ot = self.offer_tx
+        if self.state == "idle" and ot is not None and now >= ot["due"]:
+            if now > ot["until"]:
+                self.offer_tx = None
+            elif not self.channel_busy(2) and not self.rxs[2].busy_strong:
+                self.offer_tx = None
+                sv = self.serve.get(ot["qid"])
+                if sv is not None:
+                    sv["offered"] = True
+                return self._render([(T_FHAVE, 1, 0, 0, 0, ot["pl"].encode())])
         if self.state == "idle" and self.fill is not None and now >= self.fill["until"]:
             fr = self._fill_tick(now, rx_busy)
             if fr:
@@ -5455,8 +5581,8 @@ class Engine:
                 t, lvl, p = self.ctrlq.popleft()
                 frames = [(t, lvl, 0, 0, 0, p)]
                 if t == T_FREQ and self.fill is not None and self.fill["stage"] == "ask":
-                    # the offer window starts when the request actually goes out
-                    self.fill["until"] = now + FREQ_WAIT_S + frame_airtime(1, 40, T_FREQ)
+                    # turn 1 starts when the request has gone out
+                    self.fill["ask_tx"], self.fill["next_ti"] = True, 0
             elif self.state == "idle" and any(tm[0] <= now for tm in self.timed):
                 due = [tm for tm in self.timed if tm[0] <= now]
                 for tm in due:
@@ -5541,7 +5667,7 @@ class Engine:
                 flags |= F_FOLLOW
             sid = self.sid if t not in (T_ROLLCALL, T_CHECKIN, T_ROLLACK, T_UNPROTO, T_FIND, T_FOUND,
                                         T_FREQ, T_FHAVE) else 0
-            if t in (T_FILL, T_FDATA):
+            if t in (T_FILL, T_FDATA, T_FNEXT):
                 sid = self._frame_sid
             audio.append(build_frame(t, lvl, flags, sid, seq, aux, p))
             audio.append(gap)
@@ -5556,6 +5682,12 @@ class Engine:
     def tx_done(self, now):
         self.tx_busy = False
         self.tx_span = None
+        fl0 = self.fill
+        if fl0 is not None and fl0.get("stage") == "ask" and fl0.get("ask_tx"):
+            fl0["ask_tx"] = False               # our request / "next" has gone out: that turn starts now
+            fl0["ti"] = fl0.get("next_ti", 0)
+            fl0["turn_t0"] = now
+            fl0["turn"] = dict(busy=False, got=False, quiet=None)
         if self._tx_start is not None:
             self.tx_log.append((self._tx_start, now))
             self._tx_start = None

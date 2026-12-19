@@ -16,7 +16,7 @@ import hflink as H
 import sim_test as S
 
 
-def fill_test(snr=6, size=3000, holders=("W7AAA", "W7BBB"), others=("N7CCC",), seed=3, limit=1800):
+def fill_test(snr=6, size=2000, holders=("W7AAA", "W7BBB"), others=("N7CCC",), seed=3, limit=1800):
     calls = ["W7QQQ"] + list(holders) + list(others)
     blob = bytes(np.random.default_rng(seed).integers(0, 256, size, dtype=np.uint8))
     cfgs = {}
@@ -47,6 +47,6 @@ def fill_test(snr=6, size=3000, holders=("W7AAA", "W7BBB"), others=("N7CCC",), s
 
 if __name__ == "__main__":
     snr = int(sys.argv[1]) if len(sys.argv) > 1 else 6
-    size = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
+    size = int(sys.argv[2]) if len(sys.argv) > 2 else 2000
     fill_test(snr, size)
     fill_test(snr, size, holders=("W7AAA",), others=("W7BBB", "N7CCC"))

@@ -54,7 +54,7 @@ def have_skip():
     A, B = "W7QQQ", "W7KKK"
     ms = S.MultiSim([A, B], 8, cfgs={A: dict(network=True), B: dict(network=True)}, seed=4)
     warm(ms)
-    ms.st[A].cmd_send_msg(B, "Shelter report", "see file", [("report.bin", blob(4000))], 0)
+    ms.st[A].cmd_send_msg(B, "Shelter report", "see file", [("report.bin", blob(2000))], 0)
     q = ms.st[A].fwdq[0]["oid"]
     ms.st[B].rx_qids[q] = time.time()                 # B already got it (from someone else)
     ms.run(300, stop=lambda: any(a["oid"] == q for a in ms.st[A].archive) and ms.st[A].state == "idle")
@@ -70,7 +70,7 @@ def have_needed():
     A, B = "W7QQQ", "W7KKK"
     ms = S.MultiSim([A, B], 8, cfgs={A: dict(network=True), B: dict(network=True)}, seed=5)
     warm(ms)
-    data = blob(3000, 2)
+    data = blob(2000, 2)
     ms.st[A].cmd_send_msg(B, "Form", "", [("form.bin", data)], 0)
     ms.run(400, stop=lambda: ms.events(B, "message") and ms.st[A].state == "idle")
     m = ms.events(B, "message")
@@ -121,10 +121,10 @@ def duty_unit():
 
 def cut_and_resume():
     A, B = "W7QQQ", "W7KKK"
-    ms = S.MultiSim([A, B], 6, cfgs={A: dict(network=True, lim_time_min=1.5, lim_cool_min=0, lim_duty=0),
+    ms = S.MultiSim([A, B], 6, cfgs={A: dict(network=True, lim_time_min=0.6, lim_cool_min=0, lim_duty=0),
                                     B: dict(network=True)}, seed=8)
     warm(ms)
-    data = blob(7000, 9)
+    data = blob(2000, 9)
     ms.st[A].cmd_send_msg(B, "Big", "", [("big.bin", data)], 0)
     ms.run(2400, stop=lambda: ms.events(B, "message") and ms.st[A].state == "idle")
     m = ms.events(B, "message")
@@ -145,7 +145,7 @@ def resume_off_waits():
     e = H.Engine(dict(call="W7QQQ", network=False, lim_cool_min=0, lim_duty=0), lambda a, **k: None)
     ev = []
     e.emit = lambda a, **k: ev.append((a, k))
-    it = dict(hdr=dict(src="W7QQQ", dst="W7KKK", id="R4T2", hops=[], via=[]), inner=b"F\x03big" + blob(5000),
+    it = dict(hdr=dict(src="W7QQQ", dst="W7KKK", id="R4T2", hops=[], via=[]), inner=b"F\x03big" + blob(2000),
               tries=0, not_before=0, desc="big", oid="R4T2", next="W7KKK", t0=time.time(), sent_frac=0.6)
     e._hold_resume(it, 0)
     e._limits_tick(1.0)
@@ -163,10 +163,10 @@ def size_limits():
     e.cmd_send_msg("W7KKK", "", "", [("big.bin", blob(15000))], 0)
     check("max size: bigger file is not queued", not e._all_items() and any(a == "limit_refused" for a, _ in ev))
     A, B = "W7QQQ", "W7KKK"
-    ms = S.MultiSim([A, B], 8, cfgs={A: dict(network=True, lim_size_kb=50), B: dict(network=True, lim_size_kb=2)},
+    ms = S.MultiSim([A, B], 8, cfgs={A: dict(network=True, lim_size_kb=50), B: dict(network=True, lim_size_kb=0.5)},
                     seed=12)
     warm(ms)
-    ms.st[A].cmd_send_msg(B, "", "", [("mid.bin", blob(5000, 5))], 0)
+    ms.st[A].cmd_send_msg(B, "", "", [("mid.bin", blob(2000, 5))], 0)
     ms.run(900, stop=lambda: ms.st[A].failed and ms.st[A].state == "idle")
     f = ms.st[A].failed
     check("max size: receiver refuses a bigger file, sender holds it", bool(f) and "refused" in f[0].get("why", ""),

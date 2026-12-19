@@ -106,8 +106,9 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 | 13 | ROLLACK | `NCS|CALL1,CALL2,…[|Rr,Nn,Gggggg]` (stations logged so far; optional: second-chance round r with n groups starting g ms after the end of this frame) |
 | 14 | FIND | `ORIG|TARGET|query id|hops left|RELAY:snr,…` |
 | 15 | FOUND | `FROM|TO|ORIG|TARGET|query id|RELAY:snr,…|target snr` |
-| 16 | FREQ | `REQUESTER|file name|query id` (file request, §8a) |
-| 17 | FHAVE | `HOLDER|REQUESTER|query id|size|SHA-1 first 8 hex|snr` |
+| 16 | FREQ | `REQUESTER|file name|query id|codes` (file request, §8a; codes = 4 hex digits per named station, in answer order; may be empty) |
+| 17 | FHAVE | `HOLDER|query id|size (hex)|SHA-1 first 8 hex` (1.9.11; the older `HOLDER|REQUESTER|query id|size|sha|snr` is still understood) |
+| 22 | FNEXT | header only: session id = query id & 255, `aux` = the turn being called (0-99 = place in the request's list, 100+ = open turn) (1.9.11) |
 | 18 | FILL | `REQUESTER|query id|HOLDER,level,blocks|HOLDER,level,blocks` or `REQUESTER|query id|DONE` |
 | 19 | FDATA | chunks: block number (3 bytes), length (1 byte), up to 93 file bytes |
 
@@ -186,8 +187,7 @@ These ride inside a normal ARQ link as small application messages (the first byt
   called station answers and the whole session stays on the channel the CONREQ arrived on; session frames
   heard on another channel are ignored.
 * **Get file:** holder k in a FILL frame sends its FDATA on channel 2, 1, 3, 4 for k = 0..3. A holder entry with
-  no block ranges keeps its place (and channel). Holders offer (FHAVE) in 5 slots after the FREQ; the
-  requester's window (50 s) starts when its FREQ is transmitted, plus 20 s once if no offer arrived.
+  no block ranges keeps its place (and channel). Offers are called one turn at a time (FNEXT, 1.9.11, see 8a).
 * **Listen before transmit** per channel (preamble detection or band energy 3x above that channel's noise).
 * **Turn order** (no airtime): with 4+ stations heard in the last 120 s, the wait after the channel clears is
   1.0 s + 1.5 s x place in line, where the line is the imported group roster order of the stations heard
@@ -220,8 +220,10 @@ These ride inside a normal ARQ link as small application messages (the first byt
 
 ## 8a. File fill: two stations send one file at once
 
-* **Request:** a station sends FREQ with a file name. Any station that has a file with that name (any letter case) in its Received files, and has *Send my Received files when someone asks* on, answers FHAVE with the size and the first 8 hex digits of the file's SHA-1, in one of 3 random slots (one frame apart, listening first). A holder that hears 3 offers for the same request stays quiet.
-* **Choice:** the requester waits up to 40 s (3 s after the second offer), takes the version (size + SHA-1) most stations offered, and the two holders with the best SNR (the weaker of the two directions).
+* **Request (1.9.11):** a station sends FREQ with a file name and up to 6 codes naming the stations it hears best right now (fresh Stations heard, best SNR first, -8 dB or better; code = 16-bit callsign hash in 4 hex digits, as in the roll-call reports). The list is cut so the request still fits the short 48-byte block (about 8 s). No roster is needed: the list comes from what this station hears.
+* **Offers, one at a time (the requester calls each turn):** the station named first offers right after the FREQ ends; then the requester calls each next turn with FNEXT (header only, about 1.5 s). A holder offers (FHAVE, short form, fits 24 bytes: about 4.8 s) 0.4 s after its turn is called. A named station that doesn't have the file stays quiet; after 2 s of nothing the requester calls the next turn.
+* **Open turns** for holders the requester didn't name (or every holder, if it named nobody): 4 turns; a holder answers only in turn `hash(call + query id) mod 4`. If an open turn is heard busy but no offer decodes (a collision), the requester calls two extra turns at once; only the stations that offered in the turn that collided answer, split between the two by another bit of the same hash (up to two splits).
+* **Choice:** as soon as the requester has one offer per channel it uses (2, or 4 with channels 3-4) it stops calling turns. It takes the version (size + SHA-1) most stations offered and the holders it hears best. A holder that hears the FILL stops waiting for its turn.
 * **Fill rounds:** the requester sends FILL, naming each holder with a level and the block numbers to send (blocks are 93 bytes of the file; ranges like `0-3 7`). 0.6 s after FILL ends, holder 1 sends FDATA on the normal channel (1250–1750 Hz) and holder 2 sends FDATA on the second channel (600–1100 Hz) **at the same time**; `aux` = holder number, session id = the fill's id. The requester listens on both channels (the second through a Hilbert-transformer frequency shift), records every block whose CRC is good, adjusts each holder's level like the ARQ, and sends the next FILL with the missing blocks. A FILL goes at the weaker holder's level (at most HF3) so both hear it.
 * A holder that misses 3 rounds is dropped; the other continues alone. With only one holder, everything goes on the normal channel.
 * **End:** when every block is in and the SHA-1 matches, the requester saves the file and sends `FILL …|DONE`.

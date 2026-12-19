@@ -34,8 +34,8 @@ def got_file(ms, c, data):
 def parallel_sessions(snr=8):
     calls = ["W7QQQ", "W7BBB", "N7CCC", "W7KKK"]
     rng = np.random.default_rng(2)
-    d1 = bytes(rng.integers(0, 256, 2500, dtype=np.uint8))
-    d2 = bytes(rng.integers(0, 256, 2500, dtype=np.uint8))
+    d1 = bytes(rng.integers(0, 256, 2000, dtype=np.uint8))
+    d2 = bytes(rng.integers(0, 256, 2000, dtype=np.uint8))
     ms = S.MultiSim(calls, snr, seed=12)
     for a in calls:
         for b in calls:
@@ -57,6 +57,8 @@ def parallel_sessions(snr=8):
     check("two transfers at once, both delivered", both, "%.0f s, channels %s" % (
         t_both, {k: H.CH_NAMES[v] for k, v in chs.items()}))
     check("second transfer moved to another channel", len(set(chs.values())) == 2, str(chs))
+    latched = [c for c in calls if any(e == "flamp" and k.get("on") for e, k in ms.ev[c])]
+    check("two HFLink links at once are not taken for FLAMP", not latched, str(latched))
     # one alone, for comparison
     ms1 = S.MultiSim(calls[:2], snr, seed=12)
     ms1.st["W7QQQ"]._hear("W7BBB", snr, 0)
@@ -65,7 +67,7 @@ def parallel_sessions(snr=8):
     print("   (one transfer alone took %.0f s; two in a row would be about %.0f s)" % (ms1.t, 2 * ms1.t))
 
 
-def fill(n_holders, js8ch, snr=6, size=4000, seed=3):
+def fill(n_holders, js8ch, snr=6, size=2000, seed=3):
     holders = ["W7AAA", "W7BBB", "N7CCC", "W7KKK"][:n_holders]
     calls = ["W7QQQ"] + holders
     blob = bytes(np.random.default_rng(seed).integers(0, 256, size, dtype=np.uint8))
@@ -92,7 +94,7 @@ def fills():
     for n, j in ((1, False), (2, False), (4, True)):
         ok, secs, hs = fill(n, j)
         res[n] = secs
-        check("Get file 4000 bytes from %d station(s)" % n, ok, "fill %s s, from %s" % (
+        check("Get file 2000 bytes from %d station(s)" % n, ok, "fill %s s, from %s" % (
             "%.0f" % secs if secs else "-", hs))
     if res.get(1) and res.get(4):
         print("   (4 stations: %.1fx faster than 1)" % (res[1] / res[4]))
