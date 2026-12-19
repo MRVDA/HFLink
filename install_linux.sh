@@ -41,6 +41,7 @@ Name=HFLink
 Comment=HF ARQ chat and file transfer
 Exec="$(pwd)/start_hflink.sh"
 Path=$(pwd)
+Icon=$(pwd)/hflink_icon.png
 Terminal=false
 Categories=HamRadio;Network;
 EOF

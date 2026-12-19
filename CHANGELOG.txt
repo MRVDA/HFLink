@@ -1,5 +1,37 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.9-dev  (2026-12-18)  Network OFF asks first, Limits, HAVE?, resume
+  Works with 1.9.8 on the air (an older station just doesn't answer HAVE?; files then go in full).
+  - Network OFF: nothing is transmitted unless the operator presses something. Roll calls ask
+    "Check in?" (closes when the check-in moment passes); no HFL? answers, no Find answers for other
+    stations, no Get file offers, no automatic Call Outs (the timer becomes a reminder). Held
+    traffic, pickups and missing-link handovers ask "Send now?" (stays until answered). Replies to
+    a station calling us by name (connect, Find for our call) still go out.
+  - Limits (Settings > Limits, also in the New Message window): minimum SNR for files (-5 dB),
+    max time per file per connection (7 min), max file size (10 KB: sending, relaying, receiving,
+    Get file), cooldown between file transfers (10 min), TX duty limit (50% of any 10 minutes).
+    Texts, ACKs, Call Outs, check-ins and EMERGENCY are never held. One file per connection.
+    The Forward button counts down while files wait; click it for "Send now anyway?".
+    A receiver refuses a file over its limit and says so in its disconnect (no retries).
+  - HAVE? before any file delivery: HV (has it) / DL (delivered) / NE (needs it) / part held.
+    Only what's needed is sent; a pop-up (closes after 30 s) shows what was skipped and the
+    airtime saved. Also a local check of delivered (D2D) notices first.
+  - Resume: a cut-off file (time limit or dropped link) continues from where it stopped. The
+    receiver keeps the part for 48 h. Pop-up "Resume sending ...? 60% already sent": Network ON
+    goes ahead after 15 s with no answer, Network OFF waits for Yes. Outbox Retry resumes too.
+  - Hearing a Call Out from a station we hold traffic for: delivery starts within 4 s (Network OFF:
+    asks first). Searches for that station stop; it's right here.
+  - Calls stay on the main channel (1200 Hz) unless another HFLink link is running there (noise
+    and other modes no longer push a call to 600 Hz, where Slow PC stations can't hear it).
+  - Find searches once (no repeat).
+  - Roll calls start on JS8 periods again (check-in groups aligned); everything else stays at 4 s max.
+  - Waterfall smoothing (Off / Low / Medium / High, default Medium).
+  - Report a problem button: description + scrubbed logs in a zip you save and send to K7VDA on
+    Telegram (no roster, message contents, passwords or keys).
+  - New icon (globe) on the window, taskbar and a desktop shortcut (Windows).
+  - README fixes (one extra roll-call round, channel plan in the FCC table); simple README updated.
+  - New test: test_limits.py.
+
 1.9.8-dev  (2026-12-17)  Keys up right away; FLAMP turns transmit off
   Works with 1.9.7 on the air.
   - Buttons key up right away when the channel has been quiet (tests: about 0.1 s); after someone

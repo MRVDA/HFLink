@@ -159,7 +159,9 @@ def rollcall_test(n_roster=10, n_new=3, snr=-3, seed=7):
     roster = ['W7A%02d' % i for i in range(n_roster)]
     new = ['N7N%02d' % i for i in range(n_new)]
     calls = ['N0NCS'] + roster + new
-    ms = MultiSim(calls, snr, cfgs={'N0NCS': dict(roster=roster, open_slots=7)}, seed=seed)
+    cfgs = {c: dict(network=True) for c in calls}        # 1.9.9: Network OFF stations ask before checking in
+    cfgs['N0NCS'] = dict(roster=roster, open_slots=7, network=True)
+    ms = MultiSim(calls, snr, cfgs=cfgs, seed=seed)
     ms.st[roster[1]].cfg['checkin_text'] = 'PWR OK'
     ms.st['N0NCS'].cmd_rollcall('net roll call')
     ms.run(360, stop=lambda: ms.events("N0NCS", "rollcall_done") and not any(ms.tx.values()))
