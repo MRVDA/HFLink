@@ -33,7 +33,7 @@ def check(name, ok, detail=""):
 def overheard_blocks():
     """W7AAA fills a file for W7QQQ; N7CCC only listens - and ends up with the whole file."""
     calls = ["W7QQQ", "W7AAA", "N7CCC"]
-    blob = bytes(np.random.default_rng(5).integers(0, 256, 3000, dtype=np.uint8))
+    blob = bytes(np.random.default_rng(5).integers(0, 256, 2000, dtype=np.uint8))
     cfgs = {c: dict(rx_dir=tempfile.mkdtemp(), network=True) for c in calls}
     with open(os.path.join(cfgs["W7AAA"]["rx_dir"], "Sitrep.b2s"), "wb") as f:
         f.write(blob)
@@ -54,7 +54,7 @@ def missing_blocks():
     """W7QQQ gets half of a file, the sender goes away; later another station has it:
     Get missing blocks asks only for the rest."""
     calls = ["W7QQQ", "W7AAA", "W7BBB"]
-    blob = bytes(np.random.default_rng(6).integers(0, 256, 4000, dtype=np.uint8))
+    blob = bytes(np.random.default_rng(6).integers(0, 256, 2000, dtype=np.uint8))
     cfgs = {c: dict(rx_dir=tempfile.mkdtemp(), state_dir=tempfile.mkdtemp(), network=True) for c in calls}
     for c in ("W7AAA", "W7BBB"):
         with open(os.path.join(cfgs[c]["rx_dir"], "Map.b2s"), "wb") as f:

@@ -315,8 +315,9 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 ## Get file: up to four stations send one file at once
 **Get file...** (bottom bar) asks the net for a file by name, for example a bulletin or form other stations already received. Any station with **Network ON** that has a file with that name in its **Received files** (within its file size limit, and not cooling down), and has *Send my Received files when someone asks* on (Settings > Speed & Links, on by default), offers it.
 
+* **Stations offer one at a time, called by your HFLink (1.9.11).** Your request names the stations you hear best right now, best first; each one answers in its turn, and a station that doesn't have the file just stays quiet for 2 s. Stations you didn't name get their own turns after that, spread by callsign so they don't talk over each other. No roster is needed, and an old or missing roster doesn't matter. It stops calling as soon as it has one station per channel.
 * HFLink picks the version most stations have (same size and checksum) and the best-heard stations that offer it: one per channel you have on (2 with channels 1–2, 4 with channels 3–4 too).
-* **They send at the same time,** each on its own channel. Your HFLink listens on all of them and tells each station which blocks to send next (simulator, 4 KB at +6 dB: about 375 s from one station, 170–215 s from two to three).
+* **They send at the same time,** each on its own channel. Your HFLink listens on all of them and tells each station which blocks to send next (simulator, 2,000 bytes at +6 dB: 187 s from one station, 99 s from two, 74 s from three, 69 s from four).
 * If one of them fades out, the other carries on alone. With only one station offering, it all goes on the normal channel.
 * The file is checked (SHA-1) before it's saved in your Received files.
 * Your radio's receive filter should pass 300–2700 Hz (a normal 2.4 kHz SSB width is fine; the passband check leaves out any channel your filter cuts off).
