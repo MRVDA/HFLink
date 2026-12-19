@@ -50,6 +50,12 @@ def missing_link():
     qid = held[0]["oid"] if held else None
     links.update({pair(A, M), pair(M, D)})            # M is back
     ms.st[A].cmd_callout(ms.t)                        # A's Call Out carries TW:W7KKK
+    # 1.9.9: A has Network OFF: it asks its operator before handing the message to M
+    ms.run(600, stop=lambda: any(k.startswith("cc:") for k in ms.st[A].asks))
+    ask = [k for k in ms.st[A].asks if k.startswith("cc:")]
+    check("Network OFF: sender asks before handing over", bool(ask), str(list(ms.st[A].asks)))
+    for k in ask:
+        ms.st[A].cmd_answer(k, True, ms.t)
     ms.run(900, stop=lambda: ms.events(D, "chat") or ms.events(D, "message"))
     got = ms.events(D, "chat") + ms.events(D, "message")
     check("missing link: delivered through the returning station", bool(got),
@@ -93,6 +99,12 @@ def pickup():
     ms.run(150, stop=lambda: ms.st[A].failed)
     links.add(pair(A, D))
     ms.st[A].cmd_callout(ms.t)
+    # 1.9.9: A has Network OFF, so it asks its operator before sending (nothing goes out by itself)
+    ms.run(600, stop=lambda: any(k.startswith("held:") for k in ms.st[A].asks))
+    ask = [k for k in ms.st[A].asks if k.startswith("held:")]
+    check("Network OFF: holder asks before sending held traffic", bool(ask), str(list(ms.st[A].asks)))
+    for k in ask:
+        ms.st[A].cmd_answer(k, True, ms.t)
     ms.run(600, stop=lambda: ms.events(D, "chat") or ms.events(D, "message"))
     got = ms.events(D, "chat") + ms.events(D, "message")
     check("pickup: held traffic picked up by its destination", bool(got),

@@ -22,7 +22,7 @@ def fill_test(snr=6, size=3000, holders=("W7AAA", "W7BBB"), others=("N7CCC",), s
     cfgs = {}
     for c in calls:
         d = tempfile.mkdtemp(prefix="hfl_%s_" % c)
-        cfgs[c] = dict(rx_dir=d)
+        cfgs[c] = dict(rx_dir=d, network=True)        # 1.9.9: Get file holders need Network ON
         if c in holders:
             with open(os.path.join(d, "Bulletin_1214.b2s"), "wb") as f:
                 f.write(blob)

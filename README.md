@@ -52,9 +52,9 @@ HFLink enforces the rules it can check by itself. The control operator remains r
 
 | Rule | What HFLink does |
 |---|---|
-| Bandwidth (97.307: 2.8 kHz max for HF data) | The signal is 500 Hz wide (1250–1750 Hz audio). |
+| Bandwidth (97.307: 2.8 kHz max for HF data) | Each HFLink signal is 500 Hz wide, on one of four channels inside 300–2700 Hz audio (centres 600, 1200, 1800, 2400 Hz; 1200 is the main/calling channel). |
 | Data segments (97.305) | Before every transmission, HFLink reads the dial frequency from flrig and checks that the whole signal falls inside the RTTY/data segment for your **license class** (set it in Settings). Outside the segment, in LSB, or on 60 m, it won't transmit. If flrig can't report the frequency, it won't transmit unless you choose "Allow – I check the frequency myself". |
-| Automatic control (97.221) | HFLink never guesses whether you're at the station (you may be at another computer running another radio). What it does on its own is set by you in Settings: **Network ON/OFF** (relaying), answering roll calls and HFL?, auto-replies and the optional Call Out timer. Automatic-control rules are the operator's responsibility. The automatic-control segments are 3.585–3.600, 7.100–7.105, 10.140–10.150, 14.0950–14.0995, 14.1005–14.112, 18.105–18.110, 21.090–21.100, 24.925–24.930, 28.120–28.189 MHz, and 6 m and up. |
+| Automatic control (97.221) | HFLink never guesses whether you're at the station (you may be at another computer running another radio). What it does on its own is set by you: with **Network OFF** nothing is sent unless you press something (HFLink asks with a pop-up); with **Network ON** it answers roll calls, HFL? and searches, relays and delivers by itself. Automatic-control rules are the operator's responsibility. The automatic-control segments are 3.585–3.600, 7.100–7.105, 10.140–10.150, 14.0950–14.0995, 14.1005–14.112, 18.105–18.110, 21.090–21.100, 24.925–24.930, 28.120–28.189 MHz, and 6 m and up. |
 | Station ID (97.119) | The callsign goes out in every connect, disconnect, roll call, check-in, broadcast, Find, HFL? and Call Out frame. The separate ID is your choice in Settings: every 10 minutes by default (any interval, or off) and at the end of a link (on or off). |
 | No encryption (97.113(a)(4)) | HFLink only uses public compression (zlib) and never encrypts anything itself. **What you send is your responsibility:** HFLink does not inspect or block files, so don't send encrypted content. |
 | Publicly documented technique (97.309(a)(4)) | **PROTOCOL.md** describes every frame, code and timing. The full source code is included. |
@@ -92,7 +92,7 @@ A red banner across the window counts down the time left, or shows "until you en
 HFLink never just sits there without telling you why:
 * **Can't transmit** (outside your segment/band, wrong mode, frequency unknown): a pop-up gives the reason, with **Open Settings** and **EMERGENCY...** buttons.
 * **Channel busy for 60 s** while your traffic waits: **Transmit anyway** or **Keep waiting**.
-* **Station set Away** holding your own traffic: **I'm here - send now**.
+* **Network OFF** and HFLink would otherwise send something by itself: **Send now? / Check in? / Resume?** (see New in 1.9.9).
 * **Roll call in progress**: a note that your traffic will go out when it ends.
 
 ## Outbox, held traffic and the Forward box
@@ -144,7 +144,7 @@ Double-click **Start Virtual Net** on one PC (PC1). It simulates an HF band with
 * **Find in the log:** every station that hears a Find logs what it decided: answering (with its path), quiet (no path, or which hop was too weak), or cancelled because a better answer was heard.
 * **Send test message** and **Start roll call from here** work from any virtual station. The log shows routes, relays, deliveries and the SNR reports the roll-call caller receives.
 * **Power:** new stations get a random 25–45 W, a realistic digital-mode power. **All power 25–45 W** resets every virtual station. Band strength is the SNR a 35 W station gets.
-* **Waterfall and speakers:** the strip under the map shows the waterfall of what the selected station hears (0–3000 Hz; orange lines mark HFLink's 1250–1750 Hz). Tick **Listen on speakers** to hear it. **Data 1200–1800** (default) works like a narrow data filter so HFLink signals stand out; **Wide 200–3000** is the whole passband. The AGC works like a radio's: fast attack, slow release, and it doesn't pump the hiss up between transmissions. The label shows when there's nothing to hear (station offline) or the station is transmitting (receiver muted). Black rows mean that station was transmitting.
+* **Waterfall and speakers:** the strip under the map shows the waterfall of what the selected station hears (0–3000 Hz; orange lines mark HFLink's main channel). Tick **Listen on speakers** to hear it. **Data 1200–1800** (default) works like a narrow data filter so HFLink signals stand out; **Wide 200–3000** is the whole passband. The AGC works like a radio's: fast attack, slow release, and it doesn't pump the hiss up between transmissions. The label shows when there's nothing to hear (station offline) or the station is transmitting (receiver muted). Black rows mean that station was transmitting.
 * The Virtual Net log is also saved to `HFLink/virtual_net/logs/YYYY-MM-DD.txt`.
 * 24 virtual stations use about 5% of a typical PC's CPU (40 maximum).
 
@@ -167,7 +167,7 @@ Click **Low power** (top right) on PCs that struggle, such as a laptop also runn
 ## HFL? roll call, Call Out and JS8Call
 **HFL?** asks "which HFLink stations are out there, and who do you hear?". Every HFLink station that decodes it answers with **the last 3 HFLink stations it heard, with their SNR and the time**. Every machine on frequency learns from all the answers, so the whole network knows who can reach whom.
 
-* **With JS8Call running** (Settings: *Use JS8Call when it's running*; in JS8Call enable the TCP Server API under Settings > Reporting), the **HFL? Roll Call** button sends just `HFL?` through JS8Call. JS8Call puts your callsign in front, so it goes out as `W7ABC: HFL?`. (A JS8 group is optional, Settings > JS8Call; blank by default because it makes every transmission longer.) HFLink stations answer as ordinary JS8 messages, spread over the next minute, e.g. `W7MID: W7ABC HFL W7XYZ +08 1830 K7AAA -02 1822` (call, SNR, UTC time). JS8Call does the transmitting and timing. HFLink reads JS8 signals anywhere on the waterfall, usually above 1800 Hz, while its own signals stay at 1250–1750 Hz on the same frequency.
+* **With JS8Call running** (Settings: *Use JS8Call when it's running*; in JS8Call enable the TCP Server API under Settings > Reporting), the **HFL? Roll Call** button sends just `HFL?` through JS8Call. JS8Call puts your callsign in front, so it goes out as `W7ABC: HFL?`. (A JS8 group is optional, Settings > JS8Call; blank by default because it makes every transmission longer.) HFLink stations answer as ordinary JS8 messages, spread over the next minute, e.g. `W7MID: W7ABC HFL W7XYZ +08 1830 K7AAA -02 1822` (call, SNR, UTC time). JS8Call does the transmitting and timing. HFLink reads JS8 signals anywhere on the waterfall; its own signals use the 600 and 1200 Hz channels (and 1800 / 2400 Hz only if you turn on Ch 3-4).
 * **Without JS8Call**, the same button runs HFLink's own roll call (below), with the same answers sent on the narrow channels.
 * **Only HFLink stations count.** Stations heard and the routing map only include stations that send HFLink commands or HFLink signals. Plain JS8 traffic is ignored, so every path HFLink knows can carry HFLink traffic.
 * **Missed the HFL? itself?** A station that hears the answers but never heard the HFL? waits until they're over, then sends a **Call Out** so it's heard too (Settings: *Call Out after hearing a roll call I missed*).
@@ -200,7 +200,7 @@ Enter your HFLink frequencies in Settings (MHz, separated by commas, e.g. `7.115
 **Stations heard is kept per band.** A station heard on 40 m doesn't count on 20 m: propagation differs by band and time of day, and distance alone says little (20 m works long-haul by day and dies at night; 80 m at night and 40 m by day are regional). When you change bands, HFLink switches to that band's list.
 
 ## Roll Call (parallel check-ins, WSJT-X style)
-Without JS8Call, **HFL? Roll Call** runs this roll call (anything typed in the message box is sent as the roll-call text). Every listening station that isn't connected checks in automatically, and **up to 7 stations check in at the same time**:
+Without JS8Call, **HFL? Roll Call** runs this roll call (anything typed in the message box is sent as the roll-call text). Every listening station with Network ON that isn't connected checks in automatically (Network OFF: it asks **Check in?**), and **up to 7 stations check in at the same time**:
 
 * **The 500 Hz is split into 7 narrow check-in channels,** 62 Hz wide and 70 Hz apart (1290–1710 Hz). Each check-in is a robust 8-FSK signal (11.4 s) carrying the callsign and up to 8 characters of status. Net control decodes every one it finds in the passband at once, like WSJT-X.
 * **Roster stations get a fixed position.** The roll call carries net control's roster in order. Position 1–7 is group 1, channels 1–7; position 8–14 is group 2; and so on. Groups follow one after another, 15 s each (one JS8 period). Known stations never double.
@@ -208,7 +208,7 @@ Without JS8Call, **HFL? Roll Call** runs this roll call (anything typed in the m
 * **No clock sync is needed to take part.** Each station counts its slot from the end of the roll-call frame itself. Net control starts the roll call on a JS8 period and sends the gap to group 1 in the frame, so the groups line up with JS8 periods, but nobody's clock has to be right.
 * **Automatic frequency correction:** each station measures how far off frequency net control sounds and corrects its own check-in to match, so the radios' dials can be off by ±40 Hz and check-ins still land on the right channel.
 * **Confirmation:** at the end, net control sends the list of stations it logged. Each station sees either "logged your check-in" or "did NOT log your check-in".
-* **Second chance.** If a roster station is missing or new stations checked in (two new stations can pick the same channel and step on each other), the list also opens one more group: every station that wasn't logged checks in again on a new random channel, and so does a station that missed the roll call itself but hears the list. Up to 3 extra rounds, stopping when no one new gets through; a crowd of newcomers gets 2 groups (14 channels) to spread out in.
+* **Second chance.** If a roster station is missing or new stations checked in (two new stations can pick the same channel and step on each other), the list also opens one more group: every station that wasn't logged checks in again on a new random channel, and so does a station that missed the roll call itself but hears the list. One extra round; a crowd of newcomers gets 2 groups (14 channels) to spread out in.
 * **Enough open positions:** net control opens at least 1.5 positions for every HFLink station it has heard lately that isn't on its roster.
 * Every station on frequency also decodes the check-ins and sees who checked in. No one starts other transmissions until the roll call is over.
 * **HFL? answers.** By default the roll call is an HFL? (Settings: *My roll calls ask HFL?*): after the check-ins, each station sends a second short signal in its own slot with the last 3 HFLink stations it heard, their SNRs and how long ago. All 7 stations of a group still send at once. **Every station on frequency** learns these links. This roughly doubles the roll-call time, so turn it off if you only want attendance.
@@ -234,10 +234,53 @@ How long it takes, and how weak a signal works (from simulation):
 * Names and regions show up next to callsigns in check-ins and messages.
 
 ## Sending messages and files (no manual connect)
-* **New Message / Attach** opens a message window with To, Subject, the message text and **Attach files...** (several files, 500 kB total). Press **Send** and you're done. HFLink queues it, connects to the station by itself (directly, or through relays if it can't hear it), delivers the message with its attachments, and disconnects.
+* **New Message / Attach** opens a message window with To, Subject, the message text and **Attach files...** (up to your file size limit, 10 KB by default - see Limits). Press **Send** and you're done. HFLink queues it, connects to the station by itself (directly, or through relays if it can't hear it), delivers the message with its attachments, and disconnects.
 * The quick box at the bottom works the same way: type a callsign in the Call box, type a line, and press **Send**. If you're already connected to someone, Send is normal live chat.
 * The receiving station sees the message with sender, relay path and subject. Attachments are saved automatically. **Received files** opens that folder.
 * The chat shows "Delivered: ..." when the station has it, or "Handed to relay X: ..." when a relay is carrying it onward.
+
+## New in 1.9.9
+**Network OFF means nothing goes out by itself.** With Network OFF, HFLink only transmits when you press something. Where it used to act on its own, it now asks with a small pop-up that doesn't stop anything else:
+* a roll call: **Check in?** (the question closes when your check-in moment has passed). No HFL? heard-list answers in this mode.
+* a station asks for traffic you hold, or you hear its Call Out: **Send now?**
+* a station offers to carry traffic you hold (missing link): **Send now?**
+* someone holds traffic for you: **Get your traffic?**
+* a file transfer was cut off: **Resume?**
+HFLink stays quiet for searches for other stations, Get file requests and HFL?. It still answers a station that calls **you** by name (a connect, or a Find for your call), so people can reach you.
+The optional automatic Call Out timer becomes a reminder pop-up.
+
+**Limits** (Settings > Limits, and the same five dropdowns in the New Message window). They keep long data runs from overheating a radio's final amplifier:
+
+| Limit | Default | Choices |
+|---|---|---|
+| Minimum SNR for sending files | −5 dB | −10 to 0 dB |
+| Max time per file (per connection) | 7 min | 3 to 15 min |
+| Max file size (sending, relaying, receiving, Get file) | 10 KB | 2 to 50 KB |
+| Cooldown between file transfers | 10 min | Off, 2, 5, 10, 15, 30 min |
+| TX duty limit (time on the air in any 10 minutes) | 50 % | Off, 30, 50, 75 % |
+
+* Short texts, ACKs, Call Outs, check-ins and EMERGENCY are never held back. Only file sending waits.
+* One file per connection; the cooldown starts when your radio stops sending file data (Get file blocks count too).
+* While file traffic waits, the **Forward** button counts down (e.g. *Forward 2 waiting 3:12*) and the Outbox says "cooling down, sends at 14:05". Click the Forward button for **Send now anyway? Yes / No**.
+* A file bigger than the receiving station's limit is refused: the receiver says so in its disconnect, and the sender holds it with the reason (no retries).
+* Relays use their own limits.
+
+**HAVE? before any file goes out.** When HFLink connects to deliver a file, it first asks `HAVE? 7KQ9 3MXP` (queue IDs). The other station answers each one: **HV** (already has it), **DL** (already delivered to its destination) or **NE** (needs it), or tells which part it already holds. Only what's needed is sent, and a pop-up shows what was skipped and about how much airtime that saved (it closes by itself after 30 s). Short text messages skip the question (asking would take longer than sending).
+
+**Resume.** When a file is cut off (the max time per file, or a link that drops), the receiving station keeps what arrived for 48 hours. After the cooldown a pop-up asks **Resume sending R4T2 to W7XYZ? 60% already sent.** With Network ON it continues by itself after 15 s if you don't answer; with Network OFF it waits for your Yes. Only the missing part is sent. **Retry** in the Outbox resumes too.
+
+**Held traffic goes when its station is heard.** When you hear the Call Out of a station you hold traffic for, HFLink starts delivering within 4 seconds (Network OFF: it asks first).
+
+**Calls stay on 1200 Hz.** A call goes out on the main channel, where every station listens (including Slow PC stations, which hear only that one). It moves to 600 Hz only if another HFLink link is actually running on 1200 Hz; noise or other modes don't move it.
+
+**Find searches once.** One search, 45 s for answers; if none, the message is held and your next Call Out tells the net you hold it.
+
+**Roll calls run on JS8 periods again**, so the check-in groups line up. Everything else still keys up right away (4 s at most).
+
+**Also:** waterfall smoothing (Settings > Station: Off / Low / Medium / High, default Medium); the new globe icon on the window, the taskbar and a desktop shortcut (Windows: made once on first start, and by the installer); and **Report a problem** (top bar).
+
+### Report a problem
+Click **Report a problem**, write a few lines about what happened, and click **Save report...**. You choose where the zip goes on your computer. Send it to **W7ABC on Telegram**. The zip holds your description, HFLink's log for today and yesterday, your version and settings, and the stations heard (callsigns, SNR, times). It leaves out your roster, message contents, passwords and keys.
 
 ## Quick to key up (1.9.8)
 * HFLink listens all the time, so when you press a button it already knows whether the channel has been quiet. Quiet: it keys up right away (about 0.1 s in tests for Call Out, Roll Call, messages, Find, Get file and Connect). Busy: it waits for the other station to finish, then at most 4 s.
@@ -273,7 +316,7 @@ How long it takes, and how weak a signal works (from simulation):
 * Partial files are kept 48 hours (Settings > Network) and survive a restart.
 
 ## Get file: up to four stations send one file at once
-**Get file...** (bottom bar) asks the net for a file by name, for example a bulletin or form other stations already received. Any station that has a file with that name in its **Received files**, and has *Send my Received files when someone asks* on (Settings > Speed & Links, on by default), offers it.
+**Get file...** (bottom bar) asks the net for a file by name, for example a bulletin or form other stations already received. Any station with **Network ON** that has a file with that name in its **Received files** (within its file size limit, and not cooling down), and has *Send my Received files when someone asks* on (Settings > Speed & Links, on by default), offers it.
 
 * HFLink picks the version most stations have (same size and checksum) and the best-heard stations that offer it: one per channel you have on (2 with channels 1–2, 4 with channels 3–4 too).
 * **They send at the same time,** each on its own channel. Your HFLink listens on all of them and tells each station which blocks to send next (simulator, 4 KB at +6 dB: about 375 s from one station, 170–215 s from two to three).
@@ -289,7 +332,7 @@ How long it takes, and how weak a signal works (from simulation):
 2. It sends one search (through JS8Call as `HL30 CALL` when JS8Call is running).
 3. **The target answers first**, within a couple of seconds, and repeats its answer once about 12 s later in case the first one was lost.
 4. **Stations with Network ON answer only if they have a measured path** to the target on this band (every hop −8 dB or better, from their own Stations heard; a hop heard in one direction only counts 3 dB weaker). They answer strongest-path first, after the target's quiet window. A station that hears an equal or better answer stays quiet. **Stations without a path don't transmit at all**: nothing is passed on blindly, so the band doesn't flood.
-5. HFLink waits 20 s after the first answer, then picks the path with the shortest estimated delivery time for your message (every hop's speed plus link setup), using its own Stations heard for the first hop. If nothing answers, it searches once more. If its own Stations heard and HFL? answers still show a path that should carry data (every hop −9 dB or better), it tries that path. Only if there's none does it tell you nobody reported a path: run an **HFL?** roll call or ask that station to **Call Out**.
+5. HFLink waits 4.5 s after the last answer, then picks the path with the shortest estimated delivery time for your message (every hop's speed plus link setup), using its own Stations heard for the first hop. It searches only once. If nothing answers and its own Stations heard and HFL? answers still show a path that should carry data (every hop −9 dB or better), it tries that path. Only if there's none does it tell you nobody reported a path: run an **HFL?** roll call or ask that station to **Call Out**.
 
 **Stations you hear well are sent to directly.** If Stations heard shows the station at +3 dB or better (heard within 2 hours), HFLink connects straight to it with no search. If it doesn't answer, HFLink avoids that hop for 30 minutes and searches the network for another path.
 

@@ -1,0 +1,130 @@
+# HFLink in plain words
+
+*For version 1.9.9 (development). The full manual is README.md.*
+
+## What is HFLink?
+
+HFLink is a program that lets ham radio stations send **messages, files and forms to each other over HF radio**, with no internet. It was made for emergency communications (MAGNET).
+
+Think of it like email over the radio:
+
+* You type a message or attach a file and press **Send**.
+* HFLink finds the other station, connects, sends it, and checks that it arrived **exactly right**. Anything damaged is sent again automatically.
+* If the other station is too far away, HFLink can pass the message **through other HFLink stations** (relay) to get it there.
+* If nobody can reach that station right now, the message is **held, not lost**. It's delivered later, when the station is heard again.
+
+It uses a narrow signal (500 Hz), so it's friendly to the band and other operators.
+
+## What you need
+
+* An HF radio with a data/USB-D mode and a sound card connection (built in, like the FT-991A's USB, or an interface like a SignaLink).
+* **flrig**, to control the radio (frequency and PTT).
+* A computer with Windows 10/11, macOS or Linux, and Python 3.11.
+* Optional: **JS8Call** (for JS8 features), **fldigi** and **FLMSG** (for forms).
+
+## Install and start
+
+1. Unzip the HFLink folder somewhere, for example `C:\HFLink`.
+2. Double-click **Install (Windows).bat** (once). On Mac or Linux, use the matching installer in the folder.
+3. Double-click the **HFLink** icon on your desktop (or **Start HFLink (Windows).bat**) to run it.
+4. Put in your callsign and license class, pick your sound card and flrig, and you're set.
+
+To update later: **Settings > Install update**, and pick the new zip. Your settings are kept.
+
+## The main buttons
+
+| Button | What it does |
+|---|---|
+| **Send / New Message** | Send a text, a file, or a form to a station. HFLink connects by itself. |
+| **Call Out** | Says "I'm here" to the net. Nobody needs to answer. |
+| **HFL? Roll Call** | Net control asks everyone to check in. Stations answer 7 at a time. |
+| **Find** | Looks for a station and the best path to it. |
+| **Get file** | Asks the net for a file. Up to 4 stations can send it at once. |
+| **Connect / Disconnect** | Manual connection, if you want one. |
+| **EMERGENCY** | Marks emergency traffic. It goes first. |
+| **Network ON / OFF** | ON: your station helps the net by itself (answers roll calls, relays, delivers). OFF: **nothing goes out unless you press something**; HFLink asks you with a small pop-up instead. |
+| **Forward (red number)** | Traffic other stations sent through you, waiting for you to click Forward (when Network is OFF). While file traffic is resting (cooldown), it counts down; click it to send now anyway. |
+| **Outbox** | Your messages: waiting, sending, or held. |
+| **Partial files** | Files you only got part of. **Get missing blocks** asks for the rest. |
+| **Forms** | FLMSG forms you received. **Open in FLMSG** opens them. |
+| **Ch 3-4** | Turns on two extra channels (see below). |
+| **Report a problem** | Write what happened; HFLink saves a zip with the log. Send it to K7VDA on Telegram. |
+
+## How it behaves on the air
+
+* **It listens before it talks.** It never transmits on top of another station.
+* **It's quick.** On a quiet channel it keys up right away when you press a button. If someone is talking, it waits for them, then a few seconds at most.
+* **It stays quiet.** It only transmits to move traffic someone asked for. A Call Out heard by ten stations doesn't make ten radios answer. If one of them holds traffic for you, it sends it within a few seconds.
+* **FLAMP rule:** when HFLink hears FLAMP (MFSK32 at 900 Hz), it **turns its transmitter off**, because a net is likely running. A red **TX OFF: FLAMP** button shows on the screen. Click it to turn transmit back on, or it turns back on by itself after 10 minutes with nothing heard at 900 Hz.
+
+## Network OFF: HFLink asks first
+
+With Network OFF, HFLink never transmits on its own. When it would have, a small window asks you:
+
+* **Check in?** when a roll call starts (it closes when your turn has passed).
+* **Send now?** when a station you hold traffic for asks for it or is heard on the air.
+* **Resume?** when a file was cut off part way.
+
+It still answers a station that calls **you**, so people can always reach you.
+
+## Limits (to protect your radio)
+
+Long data runs heat up a radio's final amplifier. **Settings > Limits** (also in the New Message window):
+
+| Limit | Default |
+|---|---|
+| Minimum signal for sending files | -5 dB |
+| Longest time sending one file | 7 minutes |
+| Biggest file | 10 KB |
+| Rest between file transfers | 10 minutes |
+| Most time transmitting in any 10 minutes | 50% |
+
+Texts, Call Outs, check-ins and EMERGENCY are never held back. Only files wait.
+
+* **Already there?** Before sending a file, HFLink asks the other station if it already has it. If it does, the file isn't sent, and a pop-up tells you how much air time that saved.
+* **Cut off?** A file stopped by the time limit (or a lost link) picks up where it stopped later, instead of starting over.
+
+## Channels
+
+HFLink uses up to four 500 Hz channels inside a normal radio's 2.4 kHz receive filter:
+
+| Channel | Audio | When |
+|---|---|---|
+| 1 | 600 Hz | always |
+| 2 (main) | 1200 Hz | always: calls, Call Outs and roll calls happen here |
+| 3 | 1800 Hz | only with **Ch 3-4** ON |
+| 4 | 2400 Hz | only with **Ch 3-4** ON |
+
+Two transfers can run at the same time on different channels. If your radio's filter can't hear a channel, HFLink notices and leaves that channel out.
+
+## Messages that can't be delivered yet
+
+* The message is **held** (24 hours by default) and your Call Outs let the net know.
+* If another station can reach the destination, it offers to carry it.
+* When the destination comes back on the air, it picks the message up.
+* Once delivered, every station holding a copy is told, so it's never sent twice.
+
+## Forms (FLMSG)
+
+* **To send a form:** make it in FLMSG, save it, then attach the saved file to a New Message. It arrives exact.
+* **Forms you receive** are listed under **Forms**, with **Open in FLMSG**.
+* HFLink can also listen to **fldigi** (read only) and save FLMSG forms it copies there. It checks each form, and can rebuild a damaged one from repeated copies.
+
+## Practice without a radio
+
+* **LAN test mode:** test between computers on your home network, without going on the air.
+* **Virtual Net:** a simulator with a map, many virtual stations and real band conditions. Good for learning the buttons.
+
+## Rules
+
+* HFLink checks your frequency and license class before every transmission and won't transmit outside the data segments. It works with **FCC** and **Canadian** rules.
+* It sends your callsign in every transmission.
+* It never encrypts anything. **What you send is your responsibility**: don't send encrypted files.
+
+## If something seems wrong
+
+* Read the log window. It usually says what HFLink is waiting for and why.
+* Check that flrig is running and the radio is in USB-D/DATA mode.
+* Make sure your sound card is set for both input and output in Settings.
+* Click **Report a problem**, write a few lines, save the zip, and send it to K7VDA on Telegram.
+* Or ask in the MAGNET group.

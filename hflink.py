@@ -10,7 +10,7 @@
 """
 HFLink - an open HF emcomm file-sharing network: messages and files relayed station to station over HF SSB.
 
-  * Occupies 1250-1750 Hz (1500 Hz center, 500 Hz bandwidth)
+  * Four 500 Hz channels inside 300-2700 Hz: 600, 1200 (main / calling), 1800, 2400 Hz centers
   * Eight speed levels (HF1..HF8) that adapt automatically to conditions
       HF1  16-MFSK  31.25 baud, rate 1/2   (most robust, works well below the noise)
       HF2   8-MFSK  62.5  baud, rate 1/2
@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.8-dev"
+VERSION = "1.9.9-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -193,10 +193,57 @@ FIND_DECIDE_S = 4.5         # after the last Find answer, this long with nothing
 JS8_DECIDE_S = 20.0         # the same through JS8Call (its answers come on 15 s periods)
 ROUTE_FRESH = 3600
 FWD_RETRIES = 3
+# 1.9.9 limits (Settings > Limits, also in the New Message window); the operator sets each one
+LIM_DEFAULTS = dict(lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=10.0, lim_cool_min=10.0, lim_duty=50.0)
+LIM_CHOICES = dict(lim_snr=[-10, -8, -6, -5, -4, -3, -2, 0], lim_time_min=[3, 5, 7, 10, 12, 15],
+                   lim_size_kb=[2, 5, 10, 20, 30, 50], lim_cool_min=[0, 2, 5, 10, 15, 30],
+                   lim_duty=[0, 30, 50, 75])
+FILE_MIN_BYTES = 300        # a delivery with an attachment, or bigger than this, counts as a file
+HAVE_WAIT_S = 60.0          # HAVE? not answered in this long (older version): send everything
+RESUME_AUTO_S = 15.0        # Network ON: a cut-off file resumes by itself if nobody answers the pop-up
+DUTY_WINDOW_S = 600.0       # TX duty limit: share of the last 10 minutes spent transmitting
+LINK_SEEN_S = 20.0          # a channel with another HFLink link decoded this recently is in use
 CC_HOLD_S = 1800            # an offer to carry ("CC") stays in our notes for 30 min
 PICKUP_GAP_S = 600          # ask the same holder for our traffic at most every 10 min
 # rough net speed (bps) of one ARQ hop at a given SNR, from ARQ simulation with HF fading (1.9.5)
 SPEED_TABLE = [(22, 620), (16, 450), (12, 300), (8, 220), (4, 95), (0, 52), (-4, 35), (-9, 22)]
+
+
+def _kb(n):
+    return "%.1f KB" % (n / 1024.0)
+
+
+def _mmss(s):
+    s = max(0, int(round(s)))
+    return "%d:%02d" % (s // 60, s % 60)
+
+
+def _ranges_of(cov, max_ranges=24):
+    """Byte ranges marked 1 in a coverage map: '0-4095,5000-6143' (end exclusive)."""
+    out, i, n = [], 0, len(cov)
+    while i < n and len(out) < max_ranges:
+        a = cov.find(1, i) if isinstance(cov, (bytes, bytearray)) else -1
+        if a < 0:
+            break
+        b = cov.find(0, a)
+        b = n if b < 0 else b
+        if b - a >= 16:
+            out.append("%d-%d" % (a, b))
+        i = b
+    return ",".join(out)
+
+
+def _parse_byte_ranges(s):
+    out = []
+    for p in str(s).split(","):
+        a, _, b = p.partition("-")
+        try:
+            a, b = int(a), int(b)
+        except ValueError:
+            continue
+        if 0 <= a < b:
+            out.append((a, b))
+    return out
 
 
 def est_bps(snr):
@@ -1838,6 +1885,19 @@ class Engine:
         self.rc_pending = None
         self.rc_round = 0             # NCS: 0 = main roll call, 1-2 = second-chance groups
         self.checkin_tries = 0
+        # 1.9.9
+        self.asks = {}                # key -> pending "Send now?" question for the operator
+        self.tx_log = deque(maxlen=400)   # (start, end) of our key-ups, for the TX duty limit
+        self._tx_start = None
+        self.last_file_tx = -1e9      # when our radio last sent a file (cooldown)
+        self.lim_override = False     # operator said "Send now anyway" (one file delivery)
+        self._limit_state = None
+        self.ch_link_seen = {c: -1e9 for c in CH_OFF}   # another HFLink link decoded on this channel
+        self.rx_qids = {}             # queue IDs of messages delivered to us -> wall time (HAVE?)
+        self.rx_partial = {}          # "QID|sha" -> cut-off incoming message we can resume
+        self.rx_next_key = None
+        self.have_wait = None         # HAVE? sent on this link, waiting for the answer
+        self.checkin_offer = None     # Network OFF: roll-call check-in waiting for the operator
         self._reset_session()
         self.state = "idle"
 
@@ -1847,6 +1907,10 @@ class Engine:
         return self.cfg.get("call", "N0CALL").upper()
 
     def _reset_session(self):
+        self._keep_rx_partials()
+        self.have_wait = None
+        self.rx_next_key = None
+        self.rx_expect = deque()
         self.sess_ch = 2
         self.peer = None
         self.sid = 0
@@ -1982,7 +2046,7 @@ class Engine:
         if 2 in allowed and (main_work or not self.fwdq):
             return 2
         # only our own delivery is waiting: listen on the channel it would use
-        return self._clear_channel(now, allowed) or (2 if 2 in allowed else allowed[0])
+        return self._call_channel(now, allowed) or (2 if 2 in allowed else allowed[0])
 
     CLEAR_S = 15.0                  # a channel is clear after one JS8 period with nothing on it
 
@@ -2032,26 +2096,35 @@ class Engine:
         Otherwise (idle, or about to call): only a clear preamble does."""
         return self.state in ("connected", "disconnecting") or (self.state == "connecting" and self.await_kind)
 
+    def _link_on(self, c, now):
+        """Another HFLink link (connect, data, ACKs) was decoded on channel c just now."""
+        return now - self.ch_link_seen.get(c, -1e9) < LINK_SEEN_S
+
+    def _call_channel(self, now, allowed=None):
+        """1.9.9: calls go out on the main channel (1200 Hz), where every station listens - even a
+        Slow PC station that hears only that one. Only another HFLink link actually running there
+        moves a call to the next channel. Noise and other modes don't (listen-before-talk still
+        waits for a clear moment)."""
+        allowed = [c for c in FILL_CH if c in (self.tx_channels(now) if allowed is None else allowed)]
+        if not allowed:
+            return None
+        for c in allowed:
+            if not self._link_on(c, now):
+                return c
+        return allowed[0]
+
     def _pick_session_channel(self, now):
-        """Calling: the main channel if it's clear, else the first clear channel we may use."""
+        """Calling: the main channel unless another HFLink link is running there."""
         allowed = [c for c in FILL_CH if c in self.tx_channels(now)]
         if not allowed:
             return
-        if self.sess_ch in allowed and not self.channel_busy(self.sess_ch) and self.retries:
+        if self.sess_ch in allowed and self.retries and not self._link_on(self.sess_ch, now):
             return
-        c = self._clear_channel(now, allowed)          # clear for a full JS8 period: nobody's session there
-        if c is not None:
-            if c != self.sess_ch:
-                self.emit("log", text="Calling %s on channel %s" % (self.peer, CH_NAMES[c]))
-            self.sess_ch = c
-            return
-        for c in allowed:
-            if not self.channel_busy(c):
-                if c != self.sess_ch:
-                    self.emit("log", text="Calling %s on channel %s" % (self.peer, CH_NAMES[c]))
-                self.sess_ch = c
-                return
-        self.sess_ch = allowed[0]
+        c = self._call_channel(now, allowed)
+        if c != self.sess_ch:
+            self.emit("log", text="Calling %s on channel %s%s" % (
+                self.peer, CH_NAMES[c], " (another HFLink link is on the main channel)" if c != 2 else ""))
+        self.sess_ch = c
 
     def _set_state(self, s):
         self.state = s
@@ -2094,6 +2167,10 @@ class Engine:
         self._queue_msg(b"T" + text.encode("utf-8"))
 
     def cmd_send_file(self, name, data):
+        if len(data) > self.lim_bytes():
+            self.emit("limit_refused", text="Not sent: %s is %s, over your %g KB file size limit (Settings > Limits)."
+                      % (os.path.basename(name), _kb(len(data)), self.lim("lim_size_kb")))
+            return
         nb = os.path.basename(name).encode("utf-8")[:200]
         self._queue_msg(b"F" + bytes([len(nb)]) + nb + data)
 
@@ -2121,7 +2198,9 @@ class Engine:
             sending.append(self.cur["item"])
         return dict(bands=bands, band=self.band, roster=list(self.roster),
                     fwdq=list(self.fwdq) + sending, failed=list(self.failed) + waiting,
-                    fwdbox=list(self.fwdbox), archive=list(self.archive), d2d=dict(self.d2d_out))
+                    fwdbox=list(self.fwdbox), archive=list(self.archive), d2d=dict(self.d2d_out),
+                    rx_qids=dict(self.rx_qids), rx_partial=dict(self.rx_partial), last_file_tx=self.last_file_tx,
+                    tx_log=list(self.tx_log))
 
     def import_net(self, d):
         if not d:
@@ -2133,6 +2212,10 @@ class Engine:
         self.fwdbox.extend(d.get("fwdbox", []))
         self.archive.extend(d.get("archive", []))
         self.d2d_out.update(d.get("d2d", {}))
+        self.rx_qids.update(d.get("rx_qids", {}))
+        self.rx_partial.update(d.get("rx_partial", {}))
+        self.last_file_tx = d.get("last_file_tx", self.last_file_tx)
+        self.tx_log.extend(d.get("tx_log", []))
         self._bands = {b: tuple(t) for b, t in d["bands"].items()}
         cur = self.band
         self.band = None
@@ -2308,6 +2391,11 @@ class Engine:
         if not dst:
             return
         inner = self.pack_message(subject, text, files)
+        fb = sum(len(d) for _, d in files)
+        if files and fb > self.lim_bytes():
+            self.emit("limit_refused", text="Not sent: the attachments are %s, over your %g KB file size limit "
+                                            "(Settings > Limits)." % (_kb(fb), self.lim("lim_size_kb")))
+            return
         what = subject or (text[:30] + ("..." if len(text) > 30 else "")) or "message"
         if files:
             what += " + %d attachment%s" % (len(files), "" if len(files) == 1 else "s")
@@ -2341,8 +2429,16 @@ class Engine:
 
     def outbox(self):
         rows = []
+        now = self.now_feed
+        block = self.limit_block(now)
         for i in self.fwdq:
-            rows.append(dict(oid=i["oid"], desc=i["desc"], status="queued (next hop %s)" % i.get("next")))
+            st = "queued (next hop %s)" % i.get("next")
+            if self._item_is_file(i) and block:
+                st = "%s, sends at %s" % ("cooling down" if block.startswith("cooling") else "TX duty limit",
+                                          time.strftime("%H:%M", time.localtime(time.time() + self.limit_wait_s(now))))
+            elif i.get("lim_why"):
+                st = "waiting for a better path (%s)" % i["lim_why"]
+            rows.append(dict(oid=i["oid"], desc=i["desc"], status=st))
         for i in self.auto_batch or []:
             if not i.get("done"):
                 rows.append(dict(oid=i["oid"], desc=i["desc"], status="sending to %s" % i.get("next")))
@@ -2354,6 +2450,11 @@ class Engine:
             left = ""
             if hold_h > 0:
                 left = ", kept %.0f h more" % max(0, hold_h - (self.wall() - i.get("t0", self.wall())) / 3600)
+            if i.get("resume") and not i.get("resume_declined"):
+                rows.append(dict(oid=i["oid"], desc=i["desc"], status="cut off at %d%%, resumes %s" % (
+                    round(100 * i.get("sent_frac", 0)), ("after the cooldown (%s)" % time.strftime(
+                        "%H:%M", time.localtime(time.time() + self.limit_wait_s(now)))) if block else "now")))
+                continue
             rows.append(dict(oid=i["oid"], desc=i["desc"],
                              status="HELD for %s: %s%s" % (i["hdr"].get("dst"), i.get("why", ""), left)))
         return rows
@@ -2413,7 +2514,10 @@ class Engine:
                 waiting=[self._ser_item(i, now) for its in self.waiting.values() for i in its],
                 failed=[self._ser_item(i, now) for i in self.failed],
                 fwdbox=[self._ser_item(i, now) for i in self.fwdbox],
-                archive=list(self.archive), d2d=self.d2d_out))
+                archive=list(self.archive), d2d=self.d2d_out, rx_qids=self.rx_qids,
+                rx_partial={k: dict(buf=base64.b64encode(v["buf"]).decode(), cov=_ranges_of(v["cov"], 400),
+                                    n=len(v["cov"]), total=v["total"], t=v["t"])
+                            for k, v in self.rx_partial.items()}))
         except (OSError, TypeError, ValueError) as e:
             self.emit("log", text="Could not save the Outbox: %s" % e)
 
@@ -2444,6 +2548,16 @@ class Engine:
             n += 1
         self.archive.extend(d.get("archive", [])[-300:])
         self.d2d_out.update(d.get("d2d", {}))
+        self.rx_qids.update(d.get("rx_qids", {}))
+        for k, v in d.get("rx_partial", {}).items():
+            try:
+                cov = bytearray(int(v["n"]))
+                for a, b in _parse_byte_ranges(v["cov"]):
+                    cov[a:b] = b"\x01" * (min(b, len(cov)) - a)
+                self.rx_partial[k] = dict(buf=base64.b64decode(v["buf"]), cov=bytes(cov), total=v.get("total"),
+                                          t=float(v.get("t", self.wall())))
+            except (KeyError, ValueError, TypeError):
+                pass
         if n:
             self.emit("log", text="Outbox restored: %d message(s) from the last session" % n)
             self._outbox_changed()
@@ -2518,6 +2632,11 @@ class Engine:
     def cmd_retry(self, oid, now):
         for item in list(self.failed):
             if item["oid"] == oid:
+                if item.get("resume") and item.get("next"):
+                    self.asks.pop("resume:" + oid, None)
+                    self.emit("ask_done", key="resume:" + oid)
+                    self._resume_go(item, now)          # same next hop: it continues from where it stopped
+                    continue
                 self.failed.remove(item)
                 item["tries"] = 0
                 item["not_before"] = now
@@ -2658,7 +2777,10 @@ class Engine:
         e_in = self._edge(sender, self.mycall, now)
         first = e_in if e_in is not None else f.snr
         if target == self.mycall:
-            p = ("%s|%s|%s|%s|%s|%s|%d" % (self.mycall, sender, orig, target, qid, path, round(first))).encode()
+            # report what we actually measured (no one-way allowance: the caller applies its own)
+            raw = self.links.get((sender, self.mycall))
+            meas = raw[0] if raw is not None and now - raw[1] <= HEARD_FRESH else f.snr
+            p = ("%s|%s|%s|%s|%s|%s|%d" % (self.mycall, sender, orig, target, qid, path, round(meas))).encode()
             self.timed.append([now + random.uniform(0.3, 1.5), (T_FOUND, 1, p), None, None])
             self.timed.append([now + TARGET_REPEAT_S + random.uniform(0, 2.0), (T_FOUND, 1, p), None,
                                ("repeat", qid)])
@@ -2736,7 +2858,7 @@ class Engine:
             fp["answers"].append((relays, snrs))
             fp["decide"] = now + FIND_DECIDE_S       # another (maybe better) answer may follow right away
             return
-        if self.mycall in relays:            # pass it back toward the originator
+        if self.mycall in relays and self.network_on:      # pass it back toward the originator
             i = relays.index(self.mycall)
             back = relays[i - 1] if i > 0 else orig
             p = "%s|%s|%s|%s|%s|%s|%d" % (self.mycall, back, orig, target, qid, route, round(tsnr))
@@ -2769,10 +2891,8 @@ class Engine:
                 for item in self.waiting.pop(target, []):
                     self._enqueue_fwd(item, list(relays))
             elif now > fp["until"]:
-                if fp["tries"] < 2:
-                    self.emit("log", text="No answer yet for %s; searching again" % target)
-                    self.cmd_find(target, now)
-                    continue
+                # 1.9.9: one search only (no repeat) - the message is held and the next Call Out
+                # tells the net we hold it
                 del self.find_pending[target]
                 p = self.suggest_path(target, now)
                 if p and not self._route_dead(p[0][1:-1], target, now):
@@ -2795,24 +2915,68 @@ class Engine:
         ready = [i for i in self.fwdq if i["not_before"] <= now]
         if not ready:
             return False
-        hop = ready[0]["next"]
-        batch = [i for i in ready if i["next"] == hop]
+        # 1.9.9 local check (no airtime): already reported delivered -> don't send
+        gone = {a.get("oid") for a in self.archive if str(a.get("status", "")).startswith("D2D")}
+        for i in [i for i in ready if i["oid"] in gone]:
+            self._archive(i, "not sent: already delivered (local check)")
+            ready.remove(i)
+            self.emit("log", text="%s was already delivered - not sending it" % i["oid"])
+        # 1.9.9 limits for files: cooldown, TX duty, minimum SNR
+        block = self.limit_block(now)
+        ok = []
+        for i in ready:
+            if self._item_is_file(i):
+                if block:
+                    continue
+                e = self._measured_snr(i["next"], now)
+                if e is not None and e < self.lim("lim_snr"):
+                    i.setdefault("snr_wait", now)
+                    i["lim_why"] = "path %+.0f dB, files need %+.0f dB" % (e, self.lim("lim_snr"))
+                    if now - i["snr_wait"] > 1800:
+                        self.fwdq.remove(i)
+                        i.pop("snr_wait", None)
+                        self._fail(i, "path to %s too weak for files for 30 min (%s)" % (i["next"], i["lim_why"]))
+                    continue
+                i.pop("snr_wait", None)
+                i.pop("lim_why", None)
+            ok.append(i)
+        if not ok:
+            return False
+        hop = ok[0]["next"]
+        batch = [i for i in ok if i["next"] == hop]
+        files = [i for i in batch if self._item_is_file(i)]
+        if len(files) > 1 and (self.lim("lim_cool_min") > 0 or self.lim("lim_duty") > 0):
+            batch = [i for i in batch if i not in files[1:]]   # one file per link: the cooldown sits between files
         for i in batch:
             self.fwdq.remove(i)
         self.cmd_connect(hop, now)
         if self.state != "connecting":
             self.fwdq.extend(batch)
             return False
+        if any(self._item_is_file(i) for i in batch):
+            self.lim_override = False             # 'Send now anyway' covers this one delivery
         self.auto_batch = batch
         self.emit("log", text="Delivering %d message(s) to %s" % (len(batch), hop))
         self._outbox_changed()
         return True
 
     def _auto_connected(self):
+        """Linked to the next hop. Short messages go straight away. Files first ask HAVE? (one short
+        exchange): only what the other station doesn't already have is sent, and a file it holds part
+        of resumes from where it stopped."""
+        big = []
         for item in self.auto_batch or []:
             item["done"] = False
             item["answered"] = True       # the hop answered: the path is real
-            self._queue_msg(self._routed_body(item), item)
+            if self._item_is_file(item):
+                big.append(item)
+            else:
+                self._queue_msg(self._routed_body(item), item)
+        if big:
+            q = " ".join("%s:%s" % (i["oid"], self._sha8(self._routed_body(i))) for i in big)
+            self._queue_msg(b"H" + ("HAVE? " + q).encode())
+            self.have_wait = dict(items=big, until=self.now_hint + HAVE_WAIT_S)
+            self.emit("log", text="Asking %s HAVE? %s" % (self.peer, " ".join(i["oid"] for i in big)))
 
     def _delivered_item(self, it, hop):
         """An item is off our hands: delivered to its destination (D2D) or handed to a relay."""
@@ -2843,6 +3007,15 @@ class Engine:
         for item in batch or []:
             if item.get("done"):
                 continue
+            if item.get("refused"):
+                why = item.pop("refused")
+                item.pop("sent_frac", None)
+                self._fail(item, why)
+                continue
+            if item.get("cut") or (item.get("sent_frac", 0) > 0.02 and self._item_is_file(item)):
+                self._hold_resume(item, now)        # 1.9.9: part of it got through - resume later
+                continue
+            item.pop("_have", None)
             item["tries"] += 1
             if ((item["tries"] >= FWD_RETRIES or not item.get("answered"))
                     and item["hdr"].get("src") == self.mycall and not item.get("searched")):
@@ -2880,6 +3053,8 @@ class Engine:
             return
         if hdr.get("dst") == self.mycall:
             path = hdr.get("hops", [])
+            if hdr.get("id"):
+                self.rx_qids[str(hdr["id"])] = self.wall()     # HAVE?: we have it
             self._deliver(inner, hdr.get("src", "?"), path)
             return
         if len(hdr.get("hops", [])) >= 6:
@@ -2893,6 +3068,12 @@ class Engine:
             q = self._new_oid()
         item = dict(hdr=hdr, inner=inner, tries=0, not_before=now + 3, next=nxt, oid=q, t0=self.wall(),
                     desc="relay %s>%s" % (hdr.get("src"), hdr.get("dst")))
+        if self._inner_is_file(inner) and len(inner) > self.lim_bytes():
+            item["why"] = "over your %g KB file limit - click Forward to send it on anyway" % self.lim("lim_size_kb")
+            self.fwdbox.append(item)
+            self.emit("log", text="Holding %s for %s: %s is over your file size limit" % (q, hdr["dst"], _kb(len(inner))))
+            self._outbox_changed()
+            return
         if not self.network_on:          # Network OFF: keep it in the Forward box; the operator decides
             item["why"] = "Network is OFF - click Forward to send it on"
             self.fwdbox.append(item)
@@ -2905,6 +3086,16 @@ class Engine:
 
     def _deliver(self, body, src, via=None):
         via = via or []
+        k = body[:1]
+        if k in (b"H", b"h", b"K") and not via:      # 1.9.9 link control: HAVE? / answer / next key
+            t = body[1:].decode("utf-8", "replace")
+            if k == b"H":
+                self._on_have_q(t, src)
+            elif k == b"h":
+                self._on_have_a(t, src)
+            else:
+                self.rx_next_key = t.strip()[:40]
+            return
         if body[:1] == b"M":
             try:
                 hj, rest = body[1:].split(b"\n", 1)
@@ -2961,7 +3152,7 @@ class Engine:
         # start on JS8 periods). Receivers just follow the frame: no clock needed.
         p += "|%sG00000" % ("S," if reports else "")
         self.rc_pending = (roster, nopen, reports)
-        self.rc_start_at = self.now_feed + self.period_wait()
+        self.rc_start_at = self.now_feed + self.period_wait(force=self.rc_timing())
         self.rc_heard = {}
         p = p.encode("utf-8")
         # roll calls go out at HF1 (most robust); big rosters use HF2 blocks to keep them short
@@ -3332,6 +3523,18 @@ class Engine:
                 return
             if not data or len(data) > 2000000:
                 return
+            if not self.network_on:            # 1.9.9: Network OFF answers nothing by itself
+                self.emit("log", text="%s asked for file %s - we have it, but Network is OFF (not offering)"
+                          % (req, name))
+                return
+            if len(data) > self.lim_bytes():
+                self.emit("log", text="%s asked for file %s - it's %s, over your %g KB limit (not offering)"
+                          % (req, name, _kb(len(data)), self.lim("lim_size_kb")))
+                return
+            why = self.limit_block(now)
+            if why:
+                self.emit("log", text="%s asked for file %s - not offering: %s" % (req, name, why))
+                return
             sha = self._sha8(data)
             self.serve[qid] = dict(req=req, data=data, sha=sha, name=name, last=now, active=False, offers=0)
             # offers in 3 slots (one frame each) so they don't collide; listen before talk too
@@ -3587,8 +3790,11 @@ class Engine:
             if d == self.mycall:
                 self.pickups[frm] = now
                 self.emit("log", text="%s is holding traffic for us" % frm)
-                if self.network_on or self.cfg.get("auto_pickup", False):
+                if self.network_on:
                     self.cmd_pickup(frm, now)
+                elif now - self._pickup_asked.get(frm, -1e9) >= PICKUP_GAP_S:
+                    self._ask_op("pickup:" + frm, "%s is holding traffic for you. Ask %s to send it now?"
+                                 % (frm, frm), lambda n, h=frm: self.cmd_pickup(h, n), title="Get your traffic?")
                 changed = True
             else:
                 self.holders.setdefault(d, {})[frm] = now
@@ -3596,21 +3802,34 @@ class Engine:
         # CC: someone can carry for d -> hand over what we hold for d
         for d in notes["cc"]:
             self._cancel_offer(d)
-            own = [i for i in self.failed if i["hdr"].get("dst") == d]
-            fb = [i for i in self.fwdbox if i["hdr"].get("dst") == d]
-            for it in own + (fb if self.network_on else []):
-                for lst in (self.failed, self.fwdbox):
-                    if it in lst:
-                        lst.remove(it)
-                it["tries"], it["not_before"] = 0, now + random.uniform(1, 4)
-                self._enqueue_fwd(it, [frm] if frm != d else [])
-                self.emit("log", text="%s can carry for %s: handing over %s" % (frm, d, it["oid"]))
-                changed = True
-            for it in ([] if self.network_on else fb):
-                it["why"] = "%s can carry it - click Forward" % frm
-                it["carrier"] = frm
+            own = [i for i in self.failed if i["hdr"].get("dst") == d and not i.get("resume")]
+            fb = [i for i in self.fwdbox if i["hdr"].get("dst") == d and not i.get("resume")]
+            if self.network_on:
+                self._handover(own + fb, frm, d, now)
+                changed = changed or bool(own or fb)
+            elif own or fb:
+                # 1.9.9 Network OFF: nothing goes out by itself - ask
+                for it in own + fb:
+                    it["why"] = "%s can carry it - click Forward" % frm
+                    it["carrier"] = frm
+                self._ask_op("cc:" + d, "%s can carry traffic for %s. Send the %d message(s) you hold for "
+                                        "%s to %s now?" % (frm, d, len(own + fb), d, frm),
+                             lambda n, its=own + fb, c=frm, dd=d: self._handover(
+                                 [i for i in its if i in self.failed or i in self.fwdbox], c, dd, n))
                 changed = True
         if changed:
+            self._outbox_changed()
+
+    def _handover(self, items, carrier, d, now):
+        """Send held traffic for d to carrier (or straight to d if carrier is d)."""
+        for it in items:
+            for lst in (self.failed, self.fwdbox):
+                if it in lst:
+                    lst.remove(it)
+            it["tries"], it["not_before"] = 0, now + random.uniform(0.5, 3.5)
+            self._enqueue_fwd(it, [carrier] if carrier != d else [])
+            self.emit("log", text="%s can carry for %s: handing over %s" % (carrier, d, it["oid"]))
+        if items:
             self._outbox_changed()
 
     def _maybe_offer(self, holder, d, snr, now):
@@ -3654,19 +3873,357 @@ class Engine:
         if not self.allowed(req):
             self.emit("log", text="%s asked for its traffic, but isn't on your white list" % req)
             return
-        own = [i for i in self.failed if i["hdr"].get("dst") == req]
-        fb = [i for i in self.fwdbox if i["hdr"].get("dst") == req]
-        for it in own + (fb if self.network_on else []):
-            for lst in (self.failed, self.fwdbox):
-                if it in lst:
-                    lst.remove(it)
-            it["tries"], it["not_before"] = 0, now + random.uniform(1, 3)
-            self._enqueue_fwd(it, [])
-        for it in ([] if self.network_on else fb):
-            it["why"] = "%s asked for it - click Forward" % req
-        if own or fb:
-            self.emit("log", text="%s asked for its traffic: %d message(s)" % (req, len(own) + len(fb)))
+        self._deliver_held(req, now, why="%s asked for its traffic" % req)
+
+    def _deliver_held(self, dst, now, why):
+        """Traffic we hold for dst goes to it directly, now (it just asked, or we just heard its Call
+        Out). Network ON: right away (within 4 s). Network OFF: the operator is asked first - nothing
+        goes out by itself."""
+        own = [i for i in self.failed if i["hdr"].get("dst") == dst]
+        fb = [i for i in self.fwdbox if i["hdr"].get("dst") == dst]
+        if not own and not fb:
+            return
+
+        def go(n, items=own + fb):
+            items = [i for i in items if i in self.failed or i in self.fwdbox]
+            for it in items:
+                for lst in (self.failed, self.fwdbox):
+                    if it in lst:
+                        lst.remove(it)
+                it["tries"], it["not_before"] = 0, n + random.uniform(0.3, 3.0)
+                it.pop("carrier", None)
+                self._enqueue_fwd(it, [])
+            if items:
+                self.emit("log", text="%s: sending %d held message(s) to it now" % (why, len(items)))
+                self._outbox_changed()
+        if self.network_on:
+            go(now)
+            return
+        for it in fb:
+            it["why"] = "%s - click Forward" % why
+        self._ask_op("held:" + dst, "%s. Send the %d message(s) you hold for %s now?%s" % (
+            why, len(own) + len(fb), dst, "" if not fb else " (%d of them relayed for others)" % len(fb)),
+            go, title="Send now?")
+        self._outbox_changed()
+
+    # ---------------------------------------------------------- 1.9.9: Call Out delivery
+    def _heard_callout(self, call, snr, now):
+        """We heard call's Call Out: traffic we hold for it goes now (within 4 s), straight to it."""
+        call = valid_call(call or "")
+        if not call or call == self.mycall:
+            return
+        held = [i for i in self.failed + self.fwdbox if i["hdr"].get("dst") == call]
+        if snr < REACH_SNR:
+            if held:
+                self.emit("log", text="%s Call Out at %+.0f dB - too weak for data; still holding its traffic"
+                          % (call, snr))
+            return
+        # our own queued messages for it: don't wait out a retry pause
+        for it in self.fwdq:
+            if (it["hdr"].get("dst") == call or it.get("next") == call) and it["not_before"] > now + 4:
+                it["not_before"] = now + random.uniform(0.3, 3.0)
+        items = self.waiting.pop(call, [])
+        if items:                              # we were searching for it: it's right here
+            self.find_pending.pop(call, None)
+            for it in items:
+                it["not_before"] = now + random.uniform(0.3, 3.0)
+                self._enqueue_fwd(it, [])
             self._outbox_changed()
+        if held:
+            self._deliver_held(call, now, why="%s is on the air (Call Out)" % call)
+
+    # ---------------------------------------------------------- 1.9.9: questions for the operator
+    def _ask_op(self, key, text, action, title="Send now?", auto_s=None, expires=None, on_no=None):
+        """A non-blocking Yes / No pop-up. Network OFF: nothing goes out unless the operator says
+        Yes. auto_s: Network ON only - Yes by itself after that many seconds. expires: the question
+        closes by itself at that time (e.g. our check-in moment has passed)."""
+        now = self.now_feed
+        if key in self.asks:
+            return
+        self.asks[key] = dict(text=text, action=action, on_no=on_no, t=now,
+                              auto_at=(now + auto_s) if auto_s else None, expires=expires)
+        self.emit("ask_send", key=key, title=title, text=text, auto_s=auto_s,
+                  expires_s=(expires - now) if expires else None)
+
+    def cmd_answer(self, key, yes, now=None):
+        now = self.now_feed if now is None else now
+        a = self.asks.pop(key, None)
+        if a is None:
+            return
+        self.emit("ask_done", key=key)
+        try:
+            if yes:
+                a["action"](now)
+            elif a.get("on_no"):
+                a["on_no"](now)
+        except Exception as e:
+            self.emit("log", text="Could not do that: %s" % e)
+
+    def _asks_tick(self, now):
+        for k, a in list(self.asks.items()):
+            if a.get("auto_at") is not None and now >= a["auto_at"]:
+                self.emit("log", text="No answer in %.0f s - going ahead (Network is ON)" % (now - a["t"]))
+                self.cmd_answer(k, True, now)
+            elif a.get("expires") is not None and now >= a["expires"]:
+                self.asks.pop(k, None)
+                self.emit("ask_done", key=k)
+
+    def _checkin_yes(self, now):
+        o, self.checkin_offer = self.checkin_offer, None
+        if not o or now > o["at"] - 0.3:
+            self.emit("log", text="Too late to check in to that roll call")
+            return
+        self.checkin_at, self.checkin_chan, self.checkin_afc = o["at"], o["chan"], o["afc"]
+        self.checkin_ncs = o["ncs"]
+        self.emit("log", text="Checking in to %s's roll call in %.0f s" % (o["ncs"], o["at"] - now))
+
+    # ---------------------------------------------------------- 1.9.9: limits
+    def lim(self, k):
+        return cfg_float(self.cfg, k, LIM_DEFAULTS[k])
+
+    def _measured_snr(self, hop, now):
+        """SNR of the hop for the minimum-SNR limit: the weaker of the fresh measurements we have
+        (how we hear it, how it hears us), with no allowance taken off. None = never measured."""
+        ms = [m[0] for m in (self.links.get((hop, self.mycall)), self.links.get((self.mycall, hop)))
+              if m is not None and now - m[1] <= HEARD_FRESH]
+        return min(ms) if ms else None
+
+    def lim_bytes(self):
+        kb = self.lim("lim_size_kb")
+        return int(kb * 1024) if kb > 0 else 10 ** 9
+
+    @staticmethod
+    def _inner_is_file(inner):
+        if inner[:1] == b"F":
+            return True
+        if inner[:1] == b"M":
+            try:
+                return bool(json.loads(inner[1:].split(b"\n", 1)[0]).get("files"))
+            except Exception:
+                return len(inner) > FILE_MIN_BYTES
+        return len(inner) > FILE_MIN_BYTES
+
+    def _item_is_file(self, it):
+        return self._inner_is_file(it.get("inner", b""))
+
+    def duty(self, now, at=None):
+        """Percent of the 10 minutes before 'at' (default now) spent transmitting."""
+        at = now if at is None else at
+        lo = at - DUTY_WINDOW_S
+        on = sum(max(0.0, min(e, at) - max(s, lo)) for s, e in self.tx_log if e > lo)
+        if self._tx_start is not None:
+            on += max(0.0, min(now, at) - max(self._tx_start, lo))
+        return 100.0 * on / DUTY_WINDOW_S
+
+    def duty_wait(self, now):
+        lim = self.lim("lim_duty")
+        if lim <= 0 or self.duty(now) < lim:
+            return 0.0
+        a, b = now, now + DUTY_WINDOW_S          # no more key-ups: the share only goes down
+        for _ in range(24):
+            m = (a + b) / 2
+            if self.duty(now, m) < lim:
+                b = m
+            else:
+                a = m
+        return b - now
+
+    def limit_wait_s(self, now):
+        cool = self.lim("lim_cool_min") * 60
+        w = max(0.0, cool - (now - self.last_file_tx)) if cool > 0 else 0.0
+        return max(w, self.duty_wait(now))
+
+    def limit_block(self, now):
+        """Why new file sending must wait right now ('' = it may go)."""
+        if self.lim_override:
+            return ""
+        cool = self.lim("lim_cool_min") * 60
+        if cool > 0 and now - self.last_file_tx < cool:
+            return "cooling down between file transfers (%s left)" % _mmss(cool - (now - self.last_file_tx))
+        dl = self.lim("lim_duty")
+        if dl > 0 and self.duty(now) >= dl:
+            return "TX duty limit: %.0f%% of the last 10 min on the air (limit %.0f%%, %s left)" % (
+                self.duty(now), dl, _mmss(self.duty_wait(now)))
+        return ""
+
+    def cmd_limit_override(self, now=None):
+        """'Send now anyway': the next file delivery skips the cooldown and duty limit (once)."""
+        now = self.now_feed if now is None else now
+        self.lim_override = True
+        for it in self.fwdq:
+            if self._item_is_file(it):
+                it["not_before"] = min(it["not_before"], now)
+        for it in [i for i in self.failed + self.fwdbox if i.get("resume") and not i.get("resume_declined")]:
+            self.asks.pop("resume:" + it["oid"], None)
+            self._resume_go(it, now)
+        self.emit("log", text="Sending now (cooldown / duty limit skipped once by the operator)")
+        self._outbox_changed()
+
+    def _file_waiting(self, now):
+        n = sum(1 for i in self.fwdq if self._item_is_file(i))
+        n += sum(1 for i in self.failed + self.fwdbox if i.get("resume") and not i.get("resume_declined"))
+        return n
+
+    def _limits_tick(self, now):
+        """Tell the window how long file traffic waits (countdown on the Forward button); ask about
+        cut-off files once the cooldown is over."""
+        n = self._file_waiting(now)
+        why = self.limit_block(now) if n else ""
+        secs = self.limit_wait_s(now) if why else 0.0
+        st = (n if why else 0, why.split(" (")[0])
+        if st != self._limit_state or (why and now - getattr(self, "_lim_emit", -1e9) > 30):
+            self._limit_state = st
+            self._lim_emit = now
+            self.emit("limit_wait", n=st[0], secs=secs, why=why)
+            self._outbox_changed()
+        self._resume_tick(now)
+
+    # ---------------------------------------------------------- 1.9.9: HAVE? before files go out
+    def _have_status(self, oid, sha):
+        if any(a.get("oid") == oid and str(a.get("status", "")).startswith("D2D") for a in self.archive):
+            return "DL"
+        if oid in self.rx_qids or any(i["oid"] == oid for i in self._all_items()):
+            return "HV"
+        pt = self.rx_partial.get("%s|%s" % (oid, sha))
+        if pt:
+            r = _ranges_of(pt["cov"])
+            if r:
+                return "P" + r
+        return "NE"
+
+    def _on_have_q(self, text, src):
+        toks = text.split()[1:]
+        out = []
+        self.rx_expect = deque()
+        for t in toks[:20]:
+            oid, _, sha = t.partition(":")
+            st = self._have_status(oid, sha)
+            out.append("%s %s" % (oid, st))
+            if st == "NE" or st.startswith("P"):
+                self.rx_expect.append("%s|%s" % (oid, sha))   # they come next, in this order
+        if out:
+            self._queue_msg(b"h" + " ".join(out).encode())
+            self.emit("log", text="%s asked HAVE?: answered %s" % (src, " ".join(out)[:120]))
+
+    def _queue_item(self, it, have=None):
+        """Queue a file after the HAVE? answer: the other station knows the order (no extra frame)."""
+        if have:
+            it["_have"] = have
+        self._queue_msg(self._routed_body(it), it)
+
+    def _on_have_a(self, text, src):
+        hw, self.have_wait = self.have_wait, None
+        if hw is None:
+            return
+        toks = text.split()
+        ans = {toks[i]: toks[i + 1] for i in range(0, len(toks) - 1, 2)}
+        skipped, saved = [], 0.0
+        for it in hw["items"]:
+            a = ans.get(it["oid"], "NE")
+            if a in ("HV", "DL"):
+                it["done"] = True
+                what = "already has it" if a == "HV" else "says it was already delivered"
+                self._archive(it, "not sent: %s %s" % (src, what))
+                secs = len(it.get("inner", b"")) * 8.0 / est_bps(self.link_snr if self.link_snr is not None else 0)
+                saved += secs
+                skipped.append(dict(oid=it["oid"], desc=it["desc"], size=len(it.get("inner", b"")),
+                                    why="%s %s" % (src, what)))
+            elif a.startswith("P"):
+                have = _parse_byte_ranges(a[1:])
+                self.emit("log", text="%s already has part of %s - sending only the rest" % (src, it["oid"]))
+                self._queue_item(it, have)
+            else:
+                self._queue_item(it)
+        if skipped:
+            self.emit("have_skip", items=skipped, saved_s=saved, peer=src)
+            self.emit("log", text="Not sent (already there): %s - saved about %.0f min"
+                      % (", ".join(s["oid"] for s in skipped), saved / 60))
+            self._outbox_changed()
+
+    def _have_tick(self, now):
+        hw = self.have_wait
+        if hw is not None and now > hw["until"] and self.state == "connected":
+            self.have_wait = None
+            self.emit("log", text="No answer to HAVE? (older HFLink?) - sending everything")
+            for it in hw["items"]:
+                self._queue_item(it)
+
+    # ---------------------------------------------------------- 1.9.9: resume cut-off files
+    def _keep_rx_partials(self):
+        """An incoming message cut off part way: keep what arrived, so the sender can resume."""
+        for mid, m in list(getattr(self, "rx_msgs", {}).items()):
+            k = m.get("key")
+            if k and m["cov"].count(1):
+                self.rx_partial[k] = dict(buf=bytes(m["buf"]), cov=bytes(m["cov"]), total=m["total"],
+                                          t=self.wall())
+                self.emit("log", text="Kept %d bytes of a cut-off message (%s) to resume later"
+                          % (m["cov"].count(1), k.split("|")[0]))
+
+    def _hold_resume(self, item, now):
+        pct = int(round(100 * item.get("sent_frac", 0)))
+        item.pop("cut", None)
+        item["resume"] = True
+        item["resume_declined"] = False
+        item["why"] = "cut off at %d%% - resumes after the cooldown" % pct
+        lst = self.failed if item["hdr"].get("src") in (None, self.mycall) else self.fwdbox
+        if item not in lst:
+            lst.append(item)
+        self.emit("log", text="%s cut off at %d%%: it resumes from there (after the cooldown)" % (item["oid"], pct))
+
+    def _resume_go(self, it, now):
+        if it not in self.failed and it not in self.fwdbox:
+            return
+        for lst in (self.failed, self.fwdbox):
+            if it in lst:
+                lst.remove(it)
+        for k in ("resume", "resume_declined", "why", "carrier"):
+            it.pop(k, None)
+        it["tries"], it["not_before"] = 0, now
+        if not it.get("next"):
+            it["next"] = it["hdr"]["dst"]
+        self.fwdq.append(it)
+        self.emit("log", text="Resuming %s to %s" % (it["oid"], it["next"]))
+        self._outbox_changed()
+
+    def _resume_tick(self, now):
+        if self.limit_block(now):
+            return
+        for it in list(self.failed + self.fwdbox):
+            if not it.get("resume") or it.get("resume_declined") or ("resume:" + it["oid"]) in self.asks:
+                continue
+            pct = int(round(100 * it.get("sent_frac", 0)))
+            to = it.get("next") or it["hdr"].get("dst")
+
+            def no(n, i=it):
+                i["resume_declined"] = True
+                i["why"] = "cut off at %d%% - Retry (Outbox) or Forward to resume" % int(round(100 * i.get("sent_frac", 0)))
+                self._outbox_changed()
+            self._ask_op("resume:" + it["oid"], "Resume sending %s to %s? %d%% already sent.%s" % (
+                it["oid"], to, pct, " (It continues by itself in %.0f s if you don't answer.)" % RESUME_AUTO_S
+                if self.network_on else ""), lambda n, i=it: self._resume_go(i, n), title="Resume?",
+                auto_s=RESUME_AUTO_S if self.network_on else None, on_no=no)
+
+    def _cut_off(self, now):
+        """The current file has been on the air longer than the max time per file: stop, keep what
+        got through, disconnect. It resumes later (after the cooldown) from where it stopped."""
+        c = self.cur
+        it = c.get("item")
+        frac = c["done"].count(1) / max(1, len(c["data"]))
+        lim = self.lim("lim_time_min")
+        if it is not None:
+            it["cut"] = True
+            it["sent_frac"] = frac
+            self.emit("log", text="%s: %.0f min limit per file reached at %d%% - stopping; it resumes later"
+                      % (it["oid"], lim, round(frac * 100)))
+        else:
+            self.emit("log", text="File stopped at %d%%: over the %.0f min limit per file (Settings > Limits)"
+                      % (round(frac * 100), lim))
+        self.last_file_tx = now
+        self.cur = None
+        self.unacked = False
+        self.outstanding = {}
+        self.msgq = deque(m for m in self.msgq if m[1] is None or not self._item_is_file(m[1]))
+        self.want_disc = True
 
     def cmd_forward(self, oids, now=None):
         """Operator clicked Forward (Forward box): send these on now."""
@@ -3721,6 +4278,10 @@ class Engine:
         return True
 
     def _on_frame(self, f, now):
+        if f.type in SESSION_TYPES or f.type in (T_FILL, T_FDATA):
+            ch = getattr(f, "ch", 2)
+            if self.state == "idle" or f.sid != self.sid or ch != self.sess_ch:
+                self.ch_link_seen[ch] = now           # someone else's link is on this channel
         if getattr(f, "skipped", False):
             self.emit("heard", type=TNAMES[f.type], lvl=f.lvl, snr=f.snr, foff=f.foff, ok=True, sid=f.sid)
             return
@@ -3879,7 +4440,9 @@ class Engine:
                 sent = self.cur["done"].count(1)
                 self.emit("tx_progress", sent=sent, total=len(self.cur["data"]))
                 if sent >= len(self.cur["data"]):
-                    self.emit("sent", msg=self._describe(self.cur["data"]))
+                    d = self._describe(self.cur["data"])
+                    if d is not None:
+                        self.emit("sent", msg=d)
                     if self.cur.get("item") is not None:
                         it = self.cur["item"]
                         it["done"] = True
@@ -3890,6 +4453,10 @@ class Engine:
         elif t == T_NAK:
             self.tx_level = max(1, self.tx_level - 1)
         elif t == T_DISC:
+            if ok and b"|BIG:" in f.payload and self.cur is not None and self.cur.get("item") is not None:
+                kb = f.payload.split(b"|BIG:", 1)[1][:8].decode("ascii", "replace")
+                self.cur["item"]["refused"] = "%s refused it: over its %s KB file size limit" % (self.peer, kb)
+                self.emit("log", text="%s refused %s: over its %s KB limit" % (self.peer, self.cur["item"]["oid"], kb))
             self.pending_ctrl = [(T_DISCACK, ("%s>%s" % (self.mycall, self.peer)).encode())]
             self.want_disc = False
             self.state = "closing"     # send DISCACK, then idle
@@ -3919,7 +4486,7 @@ class Engine:
         logged = self.mycall in calls
         if ncs == self.mycall:
             return
-        late = (not mine and not logged and rnd and self.cfg.get("auto_checkin", True)
+        late = (not mine and not logged and rnd and self.cfg.get("auto_checkin", True) and self.network_on
                 and getattr(self, "late_rc", {}).get(ncs, -1e9) < now - 300)
         if not mine and not late:
             self.emit("log", text="%s logged check-ins: %s" % (ncs, ", ".join(calls) or "none"))
@@ -3996,12 +4563,25 @@ class Engine:
         # stations checking in at the same time as us: we can't hear them during this roll call,
         # but that doesn't mean the caller can't (don't rank them as 'far' in our report)
         self.rc_mygroup = set(roster[g * NB_CHANNELS:(g + 1) * NB_CHANNELS])
-        self.checkin_at = t0 + g * NB_GROUP + 0.2
-        self.report_at = (t0 + (groups + g) * NB_GROUP + 0.2) if reports else None
+        at = t0 + g * NB_GROUP + 0.2
         self.checkin_chan = k
         self.checkin_afc = float(f.foff)     # pre-correct so we land on the NCS's grid
-        self.checkin_ncs = ncs
         self.checkin_tries = 0
+        if not self.network_on:
+            # 1.9.9 Network OFF: nothing goes out without the operator. Ask; the question closes
+            # when our check-in moment has passed. No HFL? answer (heard list) in this mode.
+            self.checkin_at = self.report_at = None
+            self.checkin_ncs = None
+            self.checkin_offer = dict(at=at, ncs=ncs, chan=k, afc=float(f.foff))
+            self._ask_op("checkin", "Roll call from %s. Check in now? (Network is OFF, so HFLink only "
+                                    "checks in when you say so.)" % ncs,
+                         self._checkin_yes, title="Check in?", expires=at - 0.3)
+            self.emit("log", text="Roll call from %s: Network is OFF - waiting for you to click Check in "
+                                  "(%.0f s left)" % (ncs, at - now))
+            return
+        self.checkin_at = at
+        self.report_at = (t0 + (groups + g) * NB_GROUP + 0.2) if reports else None
+        self.checkin_ncs = ncs
         self.emit("log", text="Roll call from %s: checking in as %s, group %d channel %d (%.0f Hz), in %.0f s"
                   % (ncs, how, g + 1, k + 1, CENTER + (k - 3) * NB_CH_SPACING, self.checkin_at - now))
 
@@ -4131,7 +4711,7 @@ class Engine:
             if self.js8_ok():
                 self.js8_send(item[1], now)
         if (self.js8_hidden is not None and now - self.js8_last_hfl > 45 and now - self.last_callout > 300
-                and self.cfg.get("callout_after_missed", True)):
+                and self.cfg.get("callout_after_missed", True) and self.network_on):
             self.js8_hidden = None
             self.cmd_callout(now, why="heard HFL? answers without hearing the HFL? itself")
 
@@ -4176,7 +4756,9 @@ class Engine:
             self.js8_queries[frm] = now
             self.js8_last_hfl = now
             self.emit("log", text="%s asked HFL? (JS8, %+.0f dB)" % (frm, snr))
-            if self.cfg.get("auto_hfl", True):
+            if not self.network_on:
+                self.emit("log", text="Not answering HFL? - Network is OFF")
+            elif self.cfg.get("auto_hfl", True):
                 txt = "%s HFL %s" % (frm, js8_entries(self.last_heard(now, exclude=(frm,))))
                 self.js8_out.append((now + random.randint(0, 3) * P + random.uniform(0, 2), txt.strip(), None))
         elif cmd == "HL51":
@@ -4197,6 +4779,7 @@ class Engine:
                                                 or "(nobody yet)"))
             if cmd == "HL20":
                 self.emit("callout", call=frm, snr=snr)
+                self._heard_callout(frm, snr, now)
             else:
                 self.js8_last_hfl = now
                 q = valid_call(to)
@@ -4293,10 +4876,14 @@ class Engine:
             return
         self.cmd_rollcall(text="HFL?", reports=True)
 
-    def period_wait(self):
-        """Seconds until the next JS8 transmit period (15 s on the PC clock), if the operator
-        wants HFLink's announcements on JS8 timing. Receiving never depends on it."""
-        if not self.cfg.get("js8_timing", False):
+    def rc_timing(self):
+        """1.9.9: roll calls (and their check-in groups) always run on JS8 periods."""
+        return True
+
+    def period_wait(self, force=False):
+        """Seconds until the next JS8 transmit period (15 s on the PC clock): always for roll calls,
+        otherwise only if the operator wants announcements on JS8 timing. Receiving never depends on it."""
+        if not force and not self.cfg.get("js8_timing", False):
             return 0.0
         w = (-self.wall()) % JS8_PERIOD
         return 0.0 if w < 0.2 or w > JS8_PERIOD - 0.05 else w
@@ -4401,6 +4988,7 @@ class Engine:
             self.learn(call)
             self.emit("callout", call=call, snr=r["snr"])
             self.emit("log", text="Call Out from %s (%+.0f dB)" % (call, r["snr"]))
+            self._heard_callout(call, r["snr"], now)
             return
         self.rc_seen.add(call)
         if via_monitor and not in_rc:
@@ -4417,6 +5005,8 @@ class Engine:
             body = zlib.decompress(msg[1:]) if msg[0] == 1 else msg[1:]
         except Exception:
             return "?"
+        if body[:1] in (b"H", b"h", b"K"):
+            return None                          # link control (HAVE? etc.)
         if body[:1] == b"R":
             try:
                 return "message for " + json.loads(body[1:].split(b"\n", 1)[0])["dst"]
@@ -4448,7 +5038,27 @@ class Engine:
         m = self.rx_msgs.get(mid)
         if m is None:
             m = self.rx_msgs[mid] = dict(buf=bytearray(), cov=bytearray(), total=None)
+            key, self.rx_next_key = self.rx_next_key, None
+            ex = getattr(self, "rx_expect", None)
+            if not key and ex:
+                key = ex.popleft()               # the next file we said we need (HAVE? answer)
+            if key:                              # 1.9.9: a file we may hold part of already
+                m["key"] = key
+                pt = self.rx_partial.get(key)
+                if pt:
+                    m["buf"], m["cov"], m["total"] = bytearray(pt["buf"]), bytearray(pt["cov"]), pt["total"]
+                    self.emit("log", text="Resuming %s: %d bytes were already here" % (key.split("|")[0],
+                                                                                     m["cov"].count(1)))
         end = off + n
+        if end > self.lim_bytes() + 1024 and not m.get("refused"):
+            m["refused"] = True                  # 1.9.9: bigger than our file size limit
+            self.emit("log", text="Refusing a message over your %g KB limit from %s - disconnecting"
+                      % (self.lim("lim_size_kb"), self.peer))
+            self.want_disc = True
+            self.refuse_note = "BIG:%g" % self.lim("lim_size_kb")
+            m.pop("key", None)
+        if m.get("refused"):
+            return True
         if len(m["buf"]) < end:
             m["buf"].extend(b"\0" * (end - len(m["buf"])))
             m["cov"].extend(b"\0" * (end - len(m["cov"])))
@@ -4461,6 +5071,8 @@ class Engine:
             raw = bytes(m["buf"][:m["total"]])
             del self.rx_msgs[mid]
             self.delivered.append(mid)
+            if m.get("key"):
+                self.rx_partial.pop(m["key"], None)
             try:
                 body = zlib.decompress(raw[1:]) if raw[0] == 1 else raw[1:]
             except Exception:
@@ -4475,6 +5087,10 @@ class Engine:
     # ---------------------------------------------------------- transmit side
     def _link_down(self, why):
         peer = self.peer
+        c = self.cur
+        if c is not None and c.get("item") is not None and c.get("file"):
+            c["item"]["sent_frac"] = c["done"].count(1) / max(1, len(c["data"]))
+            self.last_file_tx = self.now_hint
         self._reset_session()
         self.msgq.clear()
         self.state = "idle"
@@ -4489,7 +5105,18 @@ class Engine:
             if not self.msgq:
                 return None
             msg, item = self.msgq.popleft()
-            self.cur = dict(id=self._next_msg_id(), data=msg, done=bytearray(len(msg)), item=item)
+            isfile = self._item_is_file(item) if item is not None else len(msg) > FILE_MIN_BYTES
+            self.cur = dict(id=self._next_msg_id(), data=msg, done=bytearray(len(msg)), item=item,
+                            t0=self.now_hint, file=isfile)
+            have = item.pop("_have", None) if item is not None else None
+            for a, b in have or []:                # resume: the other station already has these bytes
+                a, b = max(0, a), min(len(msg), b)
+                if a < b:
+                    self.cur["done"][a:b] = b"\x01" * (b - a)
+            if self.cur["done"].find(0) == -1:     # nothing left?! send it all rather than nothing
+                self.cur["done"] = bytearray(len(msg))
+        if self.cur.get("file"):
+            self.last_file_tx = self.now_hint      # cooldown counts from the last file data we sent
         if not self.unacked:
             self.outstanding = {}
         self.unacked = True
@@ -4535,13 +5162,24 @@ class Engine:
             fr.append((T_ACK, min(rec, self.max_level()), 0, seq, bitmap, b""))
             self.need_ack = None
         if self.want_disc and not self.unacked:
-            fr.append((T_DISC, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode()))
+            note = getattr(self, "refuse_note", None)
+            self.refuse_note = None
+            fr.append((T_DISC, 1, 0, 0, 0, ("%s>%s%s" % (self.mycall, self.peer, ("|" + note) if note else "")).encode()))
             self.state = "disconnecting"
             self.retries = 0
             self.await_kind = "disc"
             return fr
         if after_peer and self.unacked:
             self.tx_level = max(1, self.tx_level - 1)   # peer's turn had no ACK for us
+        lim = self.lim("lim_time_min") * 60
+        if (self.cur is not None and self.cur.get("file") and lim > 0 and not self.want_disc
+                and now - self.cur.get("t0", now) > lim):
+            self._cut_off(now)                      # 1.9.9: max time per file
+            fr.append((T_DISC, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode()))
+            self.state = "disconnecting"
+            self.retries = 0
+            self.await_kind = "disc"
+            return fr
         d = self._data_frame() if self.state == "connected" else None
         if d:
             fr.append(d)
@@ -4570,12 +5208,31 @@ class Engine:
                     changed = True
         for k in [k for k, w in self.d2d_out.items() if wall - w > 6 * 3600]:
             del self.d2d_out[k]
+        keep_h = cfg_float(self.cfg, "partial_hours", 48.0) or 48.0
+        for k in [k for k, v in self.rx_partial.items() if wall - v["t"] > keep_h * 3600]:
+            del self.rx_partial[k]
+        for k in [k for k, w in self.rx_qids.items() if wall - w > 7 * 86400]:
+            del self.rx_qids[k]
+        hold = keep_h * 3600
+        for it in [i for i in self.failed + self.fwdbox if i.get("resume") and wall - i.get("t0", wall) > hold]:
+            it["resume_declined"] = True          # too old to resume: it waits like other held traffic
         if changed:
             self._outbox_changed()
 
     def poll_tx(self, now):
         """Audio to transmit now (real frequencies), or None."""
+        a = self._poll_tx_outer(now)
+        if a is not None and self._tx_start is None:
+            self._tx_start = now                 # for the TX duty limit
+        return a
+
+    def _poll_tx_outer(self, now):
         self._fldigi_tick(now)
+        self._asks_tick(now)
+        self._have_tick(now)
+        if now - getattr(self, "_lt_t", -1e9) >= 1.0:
+            self._lt_t = now
+            self._limits_tick(now)
         if now - getattr(self, "_pt_hk", -1e9) > 60:
             self._pt_hk = now
             self._partials_housekeeping(now)
@@ -4664,6 +5321,7 @@ class Engine:
             due, fr, ch, sid = self.fill_tx
             self.fill_tx = None
             self._frame_sid = sid
+            self.last_file_tx = now               # sending file blocks counts for the cooldown
             a = self._render(fr)
             self._tx_off = CH_OFF.get(ch, 0.0)
             return a
@@ -4748,7 +5406,7 @@ class Engine:
         self._prompted.discard("rc")
         # heard answers to a roll call we missed the start of: when it's over, Call Out so we're heard
         if (self.hidden_rc is not None and now - self.hidden_rc > 2 * NB_GROUP and self.state == "idle"
-                and self.cfg.get("callout_after_missed", True)):
+                and self.cfg.get("callout_after_missed", True) and self.network_on):
             self.hidden_rc = None
             if now - self.last_callout > 300:
                 self.cmd_callout(now, why="heard a roll call we missed the start of")
@@ -4768,7 +5426,7 @@ class Engine:
         self._net_tick(now)
         # automatic delivery link: everything sent -> disconnect
         if (self.auto_batch is not None and self.state == "connected" and not self.msgq and self.cur is None
-                and not self.unacked and not self.want_disc):
+                and not self.unacked and not self.want_disc and self.have_wait is None):
             self.want_disc = True
         busy_block = self._busy_wait(now)
         # 1) our reply turn after the peer finished
@@ -4862,7 +5520,7 @@ class Engine:
             t, lvl, fl, sq, ax, p = frames[0]
             L = len(build_frame(t, lvl, fl, 0, sq, ax, p)) / FS + 0.04 + float(self.cfg.get("txdelay", 0.15))
             end_wall = self.wall() + L
-            if self.cfg.get("js8_timing", False):
+            if self.rc_timing() or self.cfg.get("js8_timing", False):
                 t0_wall = math.ceil((end_wall + ROLLCALL_GAP) / JS8_PERIOD) * JS8_PERIOD
             else:
                 t0_wall = end_wall + ROLLCALL_GAP
@@ -4873,7 +5531,7 @@ class Engine:
             L = len(build_frame(t, lvl, fl, 0, sq, ax, p)) / FS + 0.04 + float(self.cfg.get("txdelay", 0.15))
             end_wall = self.wall() + L
             t0_wall = (math.ceil((end_wall + ROLLCALL_GAP) / JS8_PERIOD) * JS8_PERIOD
-                       if self.cfg.get("js8_timing", False) else end_wall + ROLLCALL_GAP)
+                       if (self.rc_timing() or self.cfg.get("js8_timing", False)) else end_wall + ROLLCALL_GAP)
             self.rack_gap = t0_wall - end_wall
             frames[0] = (t, lvl, fl, sq, ax, p.replace(b"G00000", b"G%05d" % int(self.rack_gap * 1000)))
         # station ID (FCC 97.119) while connected - interval chosen by the operator (0 = off)
@@ -4911,6 +5569,9 @@ class Engine:
     def tx_done(self, now):
         self.tx_busy = False
         self.tx_span = None
+        if self._tx_start is not None:
+            self.tx_log.append((self._tx_start, now))
+            self._tx_start = None
         fl = self.fill
         if fl is not None and fl.get("tx_wait"):
             fl["tx_wait"] = False
@@ -6252,7 +6913,8 @@ def rollcall_order(stations):
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")
 DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
                 js8_channels=False, slow_pc=False, flamp_detect=True, flamp_hz=900, flamp_mode="MFSK32",
-                flamp_override=False, retries=3, partial_hours=48, fldigi_on=False, fldigi_host="127.0.0.1",
+                flamp_override=False, retries=3, partial_hours=48, wf_smooth="Medium",
+                lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=10.0, lim_cool_min=10.0, lim_duty=50.0, fldigi_on=False, fldigi_host="127.0.0.1",
                 fldigi_port=7362, flmsg_path="", flmsg_copy=False,
                 low_power=False, auto_setup_done=False,
                 flrig_host="127.0.0.1", flrig_port=12345, port="COM3",
@@ -6297,6 +6959,30 @@ def save_cfg(cfg):
 
 
 # ------------------------------------------------------------------ GUI
+def lim_label(k, v):
+    v = float(v)
+    if k == "lim_snr":
+        return "%+.0f dB" % v
+    if k == "lim_time_min":
+        return "%g min" % v
+    if k == "lim_size_kb":
+        return "%g KB" % v
+    if k == "lim_cool_min":
+        return "Off" if v <= 0 else "%g min" % v
+    if k == "lim_duty":
+        return "Off" if v <= 0 else "%g%%" % v
+    return str(v)
+
+
+def lim_parse(s):
+    s = str(s).strip()
+    if s.lower().startswith("off"):
+        return 0.0
+    import re as _re
+    m = _re.search(r"[-+]?\d+(\.\d+)?", s)
+    return float(m.group(0)) if m else 0.0
+
+
 def _size(n):
     return "%d bytes" % n if n < 2000 else ("%.1f kB" % (n / 1000) if n < 2e6 else "%.1f MB" % (n / 1e6))
 
@@ -6322,10 +7008,18 @@ class App:
             self.cfg.update(sim_lock=True, audio_mode="lan", js8_enabled=False, auto_setup_done=True)
         self._last_user = time.monotonic()
         self.ui_q, self.cmd_q = queue.Queue(), queue.Queue()
+        if sys.platform.startswith("win"):
+            try:                                   # own taskbar entry and icon (not Python's)
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MAGNET.HFLink")
+            except Exception:
+                pass
         self.root = tk.Tk()
+        self._set_icon(self.root)
         self.root.title("%s %s  -  %s%s" % (APP, VERSION, self.cfg["call"], "   [SIMULATION - NOT ON THE AIR]" if sim_locked(self.cfg) else ""))
         self.root.configure(bg=BG)
-        self.root.geometry("1220x760")
+        sw = self.root.winfo_screenwidth()
+        self.root.geometry("%dx760" % (1340 if sw >= 1400 else 1290 if sw >= 1340 else 1220))
         self._style()
         self._build()
         self.wf = np.zeros((110, int(round((WF_HI - WF_LO) / (FS / 1024)))))
@@ -6342,6 +7036,7 @@ class App:
             self.cfg["auto_setup_done"] = True
             save_cfg(self.cfg)
         self._start()
+        self.root.after(2500, self._make_shortcut)
         if self.cfg.get("low_power"):
             self.wf_c.create_text(10, 50, anchor="w", fill=DIM, font=("Segoe UI", 10),
                                   text="Waterfall off (Low power mode)")
@@ -6371,6 +7066,49 @@ class App:
             self.root.after(500, self.ptt_wizard)
         elif self._first_run:
             self.root.after(300, self.settings)
+
+    def _make_shortcut(self):
+        """1.9.9 (Windows): once, put an HFLink icon on the desktop if there isn't one."""
+        if not sys.platform.startswith("win") or self.cfg.get("shortcut_done") or sim_locked(self.cfg):
+            return
+        self.cfg["shortcut_done"] = True
+        save_cfg(self.cfg)
+        here = os.path.dirname(os.path.abspath(__file__))
+        bat = os.path.join(here, "Start HFLink (Windows).bat")
+        if not os.path.exists(bat):
+            return
+        ps = ("$d=[Environment]::GetFolderPath('Desktop'); $p=Join-Path $d 'HFLink.lnk'; if (-not (Test-Path $p)) {"
+              "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); $s.TargetPath='%s'; "
+              "$s.WorkingDirectory='%s'; $s.IconLocation='%s'; $s.WindowStyle=7; $s.Description='HFLink'; "
+              "$s.Save(); 'made'}" % (bat.replace("'", "''"), here.replace("'", "''"),
+                                      os.path.join(here, "hflink.ico").replace("'", "''")))
+        def run():                                 # in the background: never holds up the window
+            try:
+                import subprocess
+                r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                                   capture_output=True, text=True, timeout=30,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if "made" in (r.stdout or ""):
+                    self.ui_q.put(("log", dict(text="Added an HFLink icon to your desktop")))
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    @staticmethod
+    def _set_icon(win):
+        """1.9.9: the HFLink icon (globe) on the window and the taskbar."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        try:
+            png = os.path.join(here, "hflink_icon.png")
+            if os.path.exists(png):
+                import tkinter as tk
+                win._hfl_icon = tk.PhotoImage(file=png)
+                win.iconphoto(True, win._hfl_icon)
+            ico = os.path.join(here, "hflink.ico")
+            if sys.platform.startswith("win") and os.path.exists(ico):
+                win.iconbitmap(default=ico)
+        except Exception:
+            pass
 
     def _style(self):
         s = self.ttk.Style()
@@ -6492,6 +7230,8 @@ class App:
 
         mid = ttk.Frame(self.root)
         mid.pack(fill="both", expand=True, padx=6)
+        right = ttk.Frame(mid, width=300)                  # packed first: it keeps its width (1.9.9)
+        right.pack(side="right", fill="y", padx=(6, 0))
         left = ttk.Frame(mid)
         left.pack(side="left", fill="both", expand=True)
         self.chat = tk.Text(left, bg=PANEL, fg=FG, insertbackground=FG, wrap="word", relief="flat",
@@ -6499,9 +7239,9 @@ class App:
         self.chat.pack(fill="both", expand=True)
         for tag, col in (("me", ACC), ("peer", BLUE), ("sys", DIM), ("err", RED), ("ok", GREEN)):
             self.chat.tag_configure(tag, foreground=col)
-        bot = ttk.Frame(left)
-        bot.pack(fill="x", pady=4)
-        self.msg_e = ttk.Entry(bot)
+        bot = ttk.Frame(self.root, padding=(6, 0))         # full width, under both panels (1.9.9)
+        bot.pack(side="bottom", fill="x", pady=4, before=mid)
+        self.msg_e = ttk.Entry(bot, width=14)
         self.msg_e.pack(side="left", fill="x", expand=True)
         self.msg_e.bind("<Return>", lambda e: self.send())
         ttk.Button(bot, text="Send", command=self.send).pack(side="left", padx=2)
@@ -6514,7 +7254,7 @@ class App:
         ttk.Button(bot, text="Get file...", command=self.get_file).pack(side="left", padx=2)
         self.outbox_b = ttk.Button(bot, text="Outbox (0)", command=self.outbox_window)
         self.outbox_b.pack(side="left", padx=2)
-        self.fwd_b = tk.Button(bot, text="Forward 0", command=self.forward_window, relief="flat", bd=0, padx=8,
+        self.fwd_b = tk.Button(bot, text="Forward 0", command=self._fwd_click, relief="flat", bd=0, padx=8,
                                font=("Segoe UI", 9, "bold"), bg=PANEL, fg=DIM,
                                activebackground="#2c3038", activeforeground=FG)
         self.fwd_b.pack(side="left", padx=2)
@@ -6524,8 +7264,6 @@ class App:
             if isinstance(w, ttk.Button):
                 w.configure(style="Tool.TButton", width=0)
 
-        right = ttk.Frame(mid, width=300)
-        right.pack(side="left", fill="y", padx=(6, 0))
         lf = ttk.Frame(right)
         lf.pack(fill="x")
         ttk.Label(lf, text="Roll call list:", style="Dim.TLabel").pack(side="left")
@@ -6544,7 +7282,10 @@ class App:
         ttk.Button(rb, text="Forget selected", command=self._forget).pack(side="left")
         ttk.Button(rb, text="Move up", command=lambda: self._move(-1)).pack(side="left", padx=2)
         ttk.Button(rb, text="Move down", command=lambda: self._move(1)).pack(side="left")
-        ttk.Label(right, text="Log", style="Dim.TLabel").pack(anchor="w", pady=(6, 0))
+        lh = ttk.Frame(right)
+        lh.pack(fill="x", pady=(6, 0))
+        ttk.Label(lh, text="Log", style="Dim.TLabel").pack(side="left")
+        ttk.Button(lh, text="Report a problem", style="Tool.TButton", command=self.report_problem).pack(side="right")
         self.log_t = tk.Text(right, bg=PANEL, fg=DIM, relief="flat", width=48, font=("Consolas", 9), state="disabled")
         self.log_t.pack(fill="both", expand=True)
         self.heard_calls = {}
@@ -6743,14 +7484,115 @@ class App:
         self._arch_tree = t2
         self._fill_forward(getattr(self, "_fwd_kw", dict(rows=[], archive=[], pickups=[])))
 
+    # ---------------------------------------------------------- 1.9.9: limits countdown, pop-ups
+    def _limit_look(self):
+        """Countdown on the Forward button while file traffic waits for the cooldown / TX duty limit."""
+        lw = getattr(self, "_lim_wait", None)
+        kw = getattr(self, "_fwd_kw", None) or dict(rows=[])
+        n = len(kw["rows"])
+        if lw and lw["n"] and lw["why"]:
+            left = lw["until"] - time.monotonic()
+            if left > 0:
+                self.fwd_b.configure(text="Forward %d  %s" % (n, _mmss(left)), bg="#7a4a12", fg="white")
+                return
+        self.fwd_b.configure(text="Forward %d" % n, bg="#e0342c" if n else PANEL, fg="white" if n else DIM)
+
+    def _fwd_click(self):
+        lw = getattr(self, "_lim_wait", None)
+        if lw and lw["n"] and lw["why"] and lw["until"] > time.monotonic():
+            self._ask("limwait", "Send now anyway?",
+                      "%d file transfer(s) are waiting: %s.\n\nThe cooldown and TX duty limit protect your "
+                      "radio's final amplifier from long data runs. Send now anyway?" % (lw["n"], lw["why"]),
+                      [("Yes, send now", lambda: (self.cmd("limit_override", time.monotonic()),
+                                                  self.__dict__.__setitem__("_lim_wait", None))),
+                       ("No, keep waiting", None), ("Open Forward box", self.forward_window)])
+            return
+        self.forward_window()
+
+    def _popup(self, key, title, text, buttons, auto_close=None, countdown=None):
+        """Dark, non-blocking pop-up (doesn't stop anything). auto_close: closes by itself after that
+        many seconds. countdown: (seconds, label) shown and counted down."""
+        tk, ttk = self.tk, self.ttk
+        reg = self._send_asks = getattr(self, "_send_asks", {})
+        w = reg.get(key)
+        if w is not None and w.winfo_exists():
+            return w
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.attributes("-topmost", True)
+        reg[key] = win
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        tk.Label(f, text=title, bg=BG, fg=ACC, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(f, text=text, wraplength=480, justify="left").pack(anchor="w", pady=(6, 8))
+        cd = ttk.Label(f, text="", style="Dim.TLabel")
+        cd.pack(anchor="w")
+        bf = ttk.Frame(f)
+        bf.pack(anchor="e", pady=(8, 0))
+
+        def mk(cmd):
+            def run():
+                reg.pop(key, None)
+                win.destroy()
+                if cmd:
+                    cmd()
+            return run
+        for label, cmd in buttons:
+            ttk.Button(bf, text=label, command=mk(cmd)).pack(side="left", padx=3)
+        end = time.monotonic() + (countdown[0] if countdown else (auto_close or 0))
+
+        def tick():
+            if not win.winfo_exists():
+                return
+            left = end - time.monotonic()
+            if countdown:
+                cd.configure(text=countdown[1] % max(0, left))
+            if (auto_close or countdown) and left <= 0:
+                if auto_close:
+                    reg.pop(key, None)
+                    win.destroy()
+                return
+            win.after(500, tick)
+        if auto_close or countdown:
+            tick()
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+        return win
+
+    def _ask_send(self, kw):
+        key = kw["key"]
+        yes = lambda: self.cmd("answer", key, True, time.monotonic())
+        no = lambda: self.cmd("answer", key, False, time.monotonic())
+        cd = None
+        if kw.get("auto_s"):
+            cd = (kw["auto_s"], "Goes ahead by itself in %.0f s (Network is ON).")
+        elif kw.get("expires_s"):
+            cd = (kw["expires_s"], "This question closes in %.0f s.")
+        label = "Check in" if key == "checkin" else ("Resume" if key.startswith("resume:") else "Yes, send")
+        w = self._popup(key, kw.get("title") or "Send now?", kw["text"], [(label, yes), ("No", no)], countdown=cd)
+        self.log("Question: %s" % kw["text"])
+        w.protocol("WM_DELETE_WINDOW", lambda: (self._send_asks.pop(key, None), w.destroy(), no()))
+
+    def _have_skip(self, kw):
+        lines = ["Not sent: %s - %s (%s)" % (it["oid"], it["why"], _size(it["size"])) for it in kw["items"]]
+        mins = kw.get("saved_s", 0) / 60.0
+        text = "\n".join(lines) + "\n\nSaved about %s on the air." % (
+            ("%.0f minutes" % mins) if mins >= 1.5 else "a minute")
+        for ln in lines:
+            self.write(ln, "sys")
+        self._popup("have:%s" % time.monotonic(), "Already there - not sent", text, [("OK", None)], auto_close=30)
+
     def _get_pickups(self):
         for h in (getattr(self, "_fwd_kw", {}) or {}).get("pickups", []):
             self.cmd("pickup", h, time.monotonic())
 
     def _fill_forward(self, kw):
         self._fwd_kw = kw
-        n = len(kw["rows"])
-        self.fwd_b.configure(text="Forward %d" % n, bg="#e0342c" if n else PANEL, fg="white" if n else DIM)
+        self._limit_look()
         t1 = getattr(self, "_fwd_tree", None)
         if t1 is None or not t1.winfo_exists():
             return
@@ -7251,7 +8093,7 @@ class App:
         win.title("New message")
         win.configure(bg=BG)
         win.transient(self.root)
-        win.geometry("620x520")
+        win.geometry("660x600")
         files = []
         f = ttk.Frame(win, padding=8)
         f.pack(fill="both", expand=True)
@@ -7275,13 +8117,38 @@ class App:
         f.columnconfigure(1, weight=1)
         f.rowconfigure(2, weight=1)
 
+        def lim_kb():
+            return cfg_float(self.cfg, "lim_size_kb", LIM_DEFAULTS["lim_size_kb"])
+
         def refresh():
             att.delete(0, "end")
             for n, d in files:
                 att.insert("end", "%s   (%s)" % (os.path.basename(n), _size(len(d))))
             total = sum(len(d) for _, d in files) + len(body.get("1.0", "end").strip().encode())
-            info.configure(text="Total %s  ~%s at 1000 bps, ~%s at 200 bps" % (
-                _size(total), _dur(total * 8 / 1000), _dur(total * 8 / 200)))
+            fb = sum(len(d) for _, d in files)
+            over = files and lim_kb() > 0 and fb > lim_kb() * 1024
+            info.configure(text=("Attachments %s - OVER the %g KB limit (change it below)" % (_kb(fb), lim_kb()))
+                           if over else "Total %s  ~%s at 1000 bps, ~%s at 200 bps" % (
+                               _size(total), _dur(total * 8 / 1000), _dur(total * 8 / 200)))
+
+        # 1.9.9: the Limits, right here too (same settings as Settings > Limits)
+        lf = ttk.Frame(f)
+        lf.grid(row=7, column=0, columnspan=2, sticky="we", pady=(10, 0))
+        ttk.Label(lf, text="Limits:", style="Dim.TLabel").grid(row=0, column=0, sticky="w")
+        lims = (("lim_snr", "min SNR"), ("lim_time_min", "max time"), ("lim_size_kb", "max size"),
+                ("lim_cool_min", "cooldown"), ("lim_duty", "TX duty"))
+        for j, (k, lab) in enumerate(lims):
+            ttk.Label(lf, text=lab, style="Dim.TLabel").grid(row=0, column=1 + j, sticky="w", padx=4)
+            lv = tk.StringVar(value=lim_label(k, cfg_float(self.cfg, k, LIM_DEFAULTS[k])))
+            cb = ttk.Combobox(lf, textvariable=lv, values=[lim_label(k, v) for v in LIM_CHOICES[k]], width=8,
+                              state="readonly")
+            cb.grid(row=1, column=1 + j, sticky="w", padx=4)
+
+            def changed(e=None, k=k, lv=lv):
+                self.cfg[k] = lim_parse(lv.get())
+                save_cfg(self.cfg)
+                refresh()
+            cb.bind("<<ComboboxSelected>>", changed)
 
         def add():
             for p in filedialog.askopenfilenames(parent=win, title="Attach files"):
@@ -7308,8 +8175,9 @@ class App:
                 info.configure(text="Write a message or attach a file.")
                 return
             total = sum(len(d) for _, d in files)
-            if total > 500_000:
-                info.configure(text="Attachments too large for HF (limit 500 kB total).")
+            if files and lim_kb() > 0 and total > lim_kb() * 1024:
+                info.configure(text="Attachments are %s, over your %g KB file size limit. Raise the limit below "
+                                    "or send a smaller file." % (_kb(total), lim_kb()))
                 return
             self.cmd("send_msg", dst, subj_v.get().strip(), text,
                      [(os.path.basename(n), d) for n, d in files], time.monotonic())
@@ -7644,9 +8512,10 @@ class App:
             self._last_callout_ui = now
         auto = float(self.cfg.get("callout_auto_min", 0) or 0)
         rem = float(self.cfg.get("callout_remind_min", 0) or 0)
-        if auto > 0 and now - last > auto * 60:
+        if auto > 0 and now - last > auto * 60 and self.cfg.get("network"):
             self.callout()
-        elif rem > 0 and now - last > rem * 60:
+        elif (rem > 0 and now - last > rem * 60) or (auto > 0 and now - last > auto * 60):
+            # (Network OFF: the automatic Call Out becomes a reminder - nothing goes out by itself)
             self._last_callout_ui = now
             try:
                 self.root.bell()
@@ -7681,9 +8550,9 @@ class App:
             while True:
                 ev, kw = self.ui_q.get_nowait()
                 if ev == "wf":
-                    row = kw["row"]
+                    row = self._wf_smooth_row(np.asarray(kw["row"][:self.wf.shape[1]], float))
                     self.wf = np.roll(self.wf, 1, 0)
-                    self.wf[0] = row[:self.wf.shape[1]]
+                    self.wf[0] = row
                     wf_dirty = True
                 elif ev == "log":
                     self.log(kw["text"])
@@ -7824,12 +8693,27 @@ class App:
                     self._meet_request(kw["call"], kw["freq"], kw.get("via", ""))
                 elif ev == "meet_ok":
                     self.write("%s is going to the HFLink frequency (HL41)." % kw["call"], "ok")
+                elif ev == "ask_send":
+                    self._ask_send(kw)
+                elif ev == "ask_done":
+                    w = getattr(self, "_send_asks", {}).pop(kw["key"], None)
+                    if w is not None and w.winfo_exists():
+                        w.destroy()
+                elif ev == "have_skip":
+                    self._have_skip(kw)
+                elif ev == "limit_wait":
+                    self._lim_wait = dict(n=kw["n"], until=time.monotonic() + kw["secs"], why=kw["why"])
+                    if kw["n"] and kw["why"]:
+                        self.log("File traffic waiting: %s" % kw["why"])
+                elif ev == "limit_refused":
+                    self.write(kw["text"], "err")
         except queue.Empty:
             pass
         if int(time.monotonic()) != getattr(self, "_op_tick", 0):
             self._op_tick = int(time.monotonic())
             self._emg_look()
             self._callout_timers()
+            self._limit_look()
             j = getattr(self, "js8", None)
             self.js8_l.configure(text=("JS8Call: connected %s" % self.engine.js8_group()).strip() if j and j.connected
                                  else ("JS8Call: not running" if j else ""))
@@ -7885,16 +8769,60 @@ class App:
         if kw.get("flmsg") or is_flmsg(kw["name"], kw["data"]):
             self._flmsg_received(p, kw["name"], kw["data"])
 
+    WF_SMOOTH = {"Off": 0, "Low": 1, "Medium": 2, "High": 3}
+
+    def _wf_level(self):
+        return self.WF_SMOOTH.get(str(self.cfg.get("wf_smooth", "Medium")).title(), 2)
+
+    def _wf_smooth_row(self, row):
+        """1.9.9 waterfall smoothing: average a few FFT bins and the last few rows, so the picture
+        doesn't shimmer. Off = raw, as before."""
+        lvl = self._wf_level()
+        if not lvl:
+            self._wf_prev = None
+            return row
+        k = (1, 3, 3, 5)[lvl]
+        a = (0.0, 0.35, 0.55, 0.75)[lvl]
+        if k > 1:
+            row = np.convolve(row, np.ones(k) / k, mode="same")
+        prev = getattr(self, "_wf_prev", None)
+        if prev is not None and len(prev) == len(row):
+            row = a * prev + (1 - a) * row
+        self._wf_prev = row
+        return row
+
     def _draw_wf(self):
         w = max(256, self.wf_c.winfo_width())
+        img = self._wf_image(w)
+        h, ww = img.shape[:2]
+        ppm = b"P6 %d %d 255\n" % (ww, h) + img.tobytes()
+        self.wf_img = self.tk.PhotoImage(data=ppm, format="PPM")
+        self.wf_c.delete("all")
+        self.wf_c.create_image(0, 0, anchor="nw", image=self.wf_img)
+
+    def _wf_image(self, w):
         a = self.wf
+        lvl = self._wf_level()
         lo = np.percentile(a[a != 0], 20) if np.any(a) else 0
+        if lvl:                                   # slow-moving colour scale: no flicker of the whole picture
+            old = getattr(self, "_wf_lo", None)
+            k = (1.0, 0.3, 0.12, 0.06)[lvl]
+            lo = lo if old is None else old + k * (lo - old)
+            self._wf_lo = lo
         v = np.clip((a - lo) / 30.0, 0, 1)
+        nb = v.shape[1]
+        if lvl:                                   # smooth scaling to the window width
+            x = np.linspace(0, nb - 1, w)
+            i0 = np.floor(x).astype(int)
+            i1 = np.minimum(i0 + 1, nb - 1)
+            fr = (x - i0)[None, :]
+            v = v[:, i0] * (1 - fr) + v[:, i1] * fr
+        else:
+            v = v[:, (np.arange(w) * nb) // w]
         r = (np.clip(v * 2 - 0.6, 0, 1) * 230).astype(np.uint8)
         g = (np.clip(v * 1.6 - 0.3, 0, 1) * 180).astype(np.uint8)
         b = (np.clip(v * 1.5, 0, 0.6) * 160).astype(np.uint8)
         img = np.stack([r, g, b], -1)
-        nb = img.shape[1]
         # channel edges: orange = main channel 2, blue = channel 1, green = channels 3-4 (when on),
         # grey = channels FLAMP has paused
         e = self.engine
@@ -7908,13 +8836,8 @@ class App:
                 col = (90, 90, 90)
             for f in (main + off - BW / 2, main + off + BW / 2):
                 if WF_LO <= f < WF_HI:
-                    img[:, min(nb - 1, int((f - WF_LO) / (WF_HI - WF_LO) * nb))] = col
-        img = img[:, (np.arange(w) * nb) // w]
-        h, ww = img.shape[:2]
-        ppm = b"P6 %d %d 255\n" % (ww, h) + img.tobytes()
-        self.wf_img = self.tk.PhotoImage(data=ppm, format="PPM")
-        self.wf_c.delete("all")
-        self.wf_c.create_image(0, 0, anchor="nw", image=self.wf_img)
+                    img[:, min(w - 1, int((f - WF_LO) / (WF_HI - WF_LO) * w))] = col
+        return img
 
     # ---------------------------------------------------------- settings dialog
     def _stop_driver(self):
@@ -7979,7 +8902,7 @@ class App:
             "js8_enabled": ("Use JS8Call when it's running", "combo", yesno),
             "js8_group": ("JS8 group for HFLink commands (blank = none)", "entry", None),
             "js8_port": ("JS8Call TCP API port", "entry", None),
-            "auto_hfl": ("Answer HFL? automatically", "combo", yesno),
+            "auto_hfl": ("Answer HFL? automatically (Network ON only)", "combo", yesno),
             "js8_timing": ("Start announcements on JS8 periods (15 s)", "combo", yesno),
             "callout_remind_min": ("Remind me to Call Out every (min, 0=off)", "entry", None),
             "callout_auto_min": ("Call Out automatically every (min, 0=off)", "entry", None),
@@ -7995,7 +8918,7 @@ class App:
             "start_level": ("Starting speed level", "combo", [str(i) for i in range(1, NLEVELS + 1)]),
             "resp_timeout": ("Response timeout (s)", "entry", None),
             "idle_disc_min": ("Idle disconnect (min, 0=off)", "entry", None),
-            "auto_checkin": ("Answer roll calls automatically", "combo", yesno),
+            "auto_checkin": ("Answer roll calls automatically (Network ON; with Network OFF HFLink asks)", "combo", yesno),
             "rc_reports": ("My roll calls ask HFL? (heard lists)", "combo", yesno),
             "checkin_text": ("My check-in status (max 8)", "entry", None),
             "rollcall_text": ("My roll call message", "entry", None),
@@ -8006,14 +8929,23 @@ class App:
                         ["auto", "everyone", "roster"]),
             "wl_extra": ("Also allow these callsigns (white list)", "entry", None),
             "hold_hours": ("Keep held traffic for (hours, 0 = until delivered)", "entry", None),
-            "auto_pickup": ("Network OFF: pick up traffic held for me automatically", "combo", yesno),
+            "lim_snr": ("Minimum SNR for sending files", "combo", [lim_label("lim_snr", v) for v in LIM_CHOICES["lim_snr"]]),
+            "lim_time_min": ("Max time per file (per connection)", "combo",
+                             [lim_label("lim_time_min", v) for v in LIM_CHOICES["lim_time_min"]]),
+            "lim_size_kb": ("Max file size (sending, relaying, receiving, Get file)", "combo",
+                            [lim_label("lim_size_kb", v) for v in LIM_CHOICES["lim_size_kb"]]),
+            "lim_cool_min": ("Cooldown between file transfers", "combo",
+                             [lim_label("lim_cool_min", v) for v in LIM_CHOICES["lim_cool_min"]]),
+            "lim_duty": ("TX duty limit (time on the air in any 10 min)", "combo",
+                         [lim_label("lim_duty", v) for v in LIM_CHOICES["lim_duty"]]),
+            "wf_smooth": ("Waterfall smoothing", "combo", ["Off", "Low", "Medium", "High"]),
             "rx_dir": ("Save received files to", "entry", None),
             "net_snr": ("LAN test: noise (SNR dB, blank = none)", "entry", None),
             "net_peers": ("LAN test: send to IPs (blank = all PCs)", "entry", None),
             "net_port": ("LAN test: UDP port", "entry", None),
         }
         tabs = [
-            ("Station", ["call", "country", "license_class", "rx_dir", "low_power"]),
+            ("Station", ["call", "country", "license_class", "rx_dir", "low_power", "wf_smooth"]),
             ("Radio & Audio", ["audio_mode", "in_dev", "out_dev", "rate", "ptt", "flrig_host", "flrig_port",
                                "port", "txdelay", "freq_unknown"]),
             ("Frequencies", ["freqs"]),
@@ -8024,11 +8956,15 @@ class App:
             ("Station ID", ["id_interval_min", "id_at_end"]),
             ("Speed & Links", ["max_level", "start_level", "resp_timeout", "idle_disc_min", "max_hops", "retries"]),
             ("Channels", ["js8_channels", "slow_pc", "flamp_detect", "flamp_hz", "flamp_mode"]),
-            ("Network", ["wl_mode", "wl_extra", "share_files", "hold_hours", "auto_pickup", "partial_hours"]),
+            ("Network", ["wl_mode", "wl_extra", "share_files", "hold_hours", "partial_hours"]),
+            ("Limits", ["lim_snr", "lim_time_min", "lim_size_kb", "lim_cool_min", "lim_duty"]),
             ("fldigi & FLMSG", ["fldigi_on", "fldigi_host", "fldigi_port", "flmsg_path", "flmsg_copy"]),
             ("LAN test", ["net_snr", "net_peers", "net_port"]),
         ]
         sim = bool(self.cfg.get("sim_lock"))
+        lim_note = ("Limits protect your radio from long data runs. Short texts, ACKs, Call Outs, check-ins and "
+                    "EMERGENCY are never held back. Relays use their own limits. While file traffic waits, the "
+                    "Forward button counts down; click it to send now anyway.")
         if sim:            # opened from the Virtual Net: nothing here can reach a radio
             tabs = [(t, [k for k in ks if k not in SIM_LOCKED_KEYS]) for t, ks in tabs]
             tabs = [(t, ks) for t, ks in tabs if ks]
@@ -8040,6 +8976,9 @@ class App:
             nb.add(fr, text=title)
             for i, k in enumerate(keys):
                 rows.append((fr, i, k) + rowdef[k])
+            if title == "Limits":
+                ttk.Label(fr, text=lim_note, style="Dim.TLabel", wraplength=560, justify="left").grid(
+                    row=len(keys), column=0, columnspan=2, sticky="w", pady=(10, 0))
         if sim:
             fr = ttk.Frame(nb, padding=10)
             nb.add(fr, text="Radio (locked)")
@@ -8093,6 +9032,8 @@ class App:
                     val = str(val).replace("Canada: ", "")
                     if val not in opts:
                         val = COUNTRIES[country(self.cfg)]["default"]
+                if key in LIM_DEFAULTS:
+                    val = lim_label(key, cfg_float(self.cfg, key, LIM_DEFAULTS[key]))
                 v.set(("yes" if val else "no") if key in YESNO_KEYS else str(val))
                 w = ttk.Combobox(win_, textvariable=v, values=opts, width=40, state="readonly")
             w.grid(row=gr, column=1, sticky="w", padx=4, pady=3)
@@ -8136,6 +9077,8 @@ class App:
                             new[k] = float(s_ or 0)
                         elif k in YESNO_KEYS:
                             new[k] = s_ == "yes"
+                        elif k in LIM_DEFAULTS:
+                            new[k] = lim_parse(s_)
                         elif k == "checkin_text":
                             new[k] = s_[:CHECKIN_TEXT_MAX]
                         elif k == "ptt":
@@ -8206,6 +9149,128 @@ class App:
         ttk.Button(bf, text="Save", command=lambda: close(True)).pack(side="right")
         ttk.Button(bf, text="Cancel", command=lambda: close(False)).pack(side="right", padx=4)
         win.protocol("WM_DELETE_WINDOW", lambda: close(False))
+
+    # ---------------------------------------------------------- 1.9.9: Report a problem
+    REPORT_DROP_KEYS = ("roster", "group", "wl_extra", "heard_seed", "rc_list")
+    REPORT_MSG_KEEP = ("***", "check-in", "ROLL CALL", "Roll call", "Call Out", "Path to", "Could not", "HELD",
+                       "Delivered", "Handed", "Not sent", "Transmit", "Channel", "Switched", "fldigi", "Suggested",
+                       "No known path", "Gave up", "Problem report", "Settings")
+
+    def report_problem(self):
+        """A short description + today's log in one zip the tester saves where they like and sends
+        to W7QQQ on Telegram. Leaves out the roster, message contents, passwords and keys."""
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        win.title("Report a problem")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.geometry("620x440")
+        f = ttk.Frame(win, padding=12)
+        f.pack(fill="both", expand=True)
+        tk.Label(f, text="Report a problem", bg=BG, fg=ACC, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(f, text="What happened? What did you expect? (a few lines is plenty)", wraplength=580).pack(
+            anchor="w", pady=(6, 4))
+        txt = tk.Text(f, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", wrap="word", height=9,
+                      font=("Segoe UI", 10))
+        txt.pack(fill="both", expand=True)
+        ttk.Label(f, text="The zip holds your description, HFLink's log for today and yesterday, your version and "
+                          "settings. It leaves out your roster, message contents, passwords and keys.",
+                  style="Dim.TLabel", wraplength=580, justify="left").pack(anchor="w", pady=(8, 0))
+        st = ttk.Label(f, text="", wraplength=580, justify="left")
+        st.pack(anchor="w", pady=(6, 0))
+        bf = ttk.Frame(f)
+        bf.pack(fill="x", pady=(8, 0))
+
+        def save():
+            from tkinter import filedialog
+            desc = txt.get("1.0", "end").strip()
+            if not desc:
+                st.configure(text="Please write a short description first.")
+                return
+            name = "HFLink-report-%s-%s.zip" % (re.sub(r"[^A-Za-z0-9]", "", self.cfg.get("call", "N0CALL")),
+                                                time.strftime("%Y%m%d-%H%M"))
+            desk = os.path.join(os.path.expanduser("~"), "Desktop")
+            od = os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop")
+            start = od if os.path.isdir(od) else (desk if os.path.isdir(desk) else os.path.expanduser("~"))
+            p = filedialog.asksaveasfilename(parent=win, title="Save the problem report", initialdir=start,
+                                             initialfile=name, defaultextension=".zip",
+                                             filetypes=[("Zip file", "*.zip")])
+            if not p:
+                return
+            try:
+                self._write_report(p, desc)
+            except OSError as e:
+                st.configure(text="Could not save it: %s" % e)
+                return
+            st.configure(text="Saved: %s\n\nPlease send this zip to W7QQQ on Telegram. Thank you!" % p)
+            self.write("Problem report saved to %s - send it to W7QQQ on Telegram." % p, "ok")
+            self._show_file(p)
+            for w_ in bf.winfo_children():
+                w_.destroy()
+            ttk.Button(bf, text="Close", command=win.destroy).pack(side="right")
+        ttk.Button(bf, text="Save report...", command=save).pack(side="right")
+        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right", padx=4)
+        txt.focus_set()
+
+    def _scrub_log(self, lines):
+        out = []
+        for ln in lines:
+            parts = ln.split(" ", 2)
+            if len(parts) < 3:
+                continue
+            kind, text = parts[1], parts[2]
+            if kind == "MSG":
+                if not text.startswith(self.REPORT_MSG_KEEP):        # message contents stay out
+                    continue
+            elif kind == "LOG":
+                for tag in ("JS8Call TX:", "Sent through JS8Call:", "DELIVERED through JS8Call", "Question:"):
+                    if tag in text:
+                        text = text.split(tag)[0] + tag + " (text left out)"
+            out.append("%s %s %s" % (parts[0], kind, text.rstrip("\n")))
+        return out
+
+    def _write_report(self, path, desc):
+        import zipfile
+        import platform
+        logs = os.path.join(app_home(self.cfg), "logs")
+        z = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
+        head = ["HFLink %s problem report" % VERSION, "Callsign: %s" % self.cfg.get("call"),
+                "Made: %s (local), %s UTC" % (time.strftime("%Y-%m-%d %H:%M"),
+                                              time.strftime("%Y-%m-%d %H:%M", time.gmtime())),
+                "Computer: %s %s, Python %s" % (platform.system(), platform.release(), platform.python_version()),
+                "", "Description:", desc, ""]
+        z.writestr("description.txt", "\n".join(head))
+        for day in (time.time(), time.time() - 86400):
+            fn = os.path.join(logs, time.strftime("%Y-%m-%d", time.localtime(day)) + ".txt")
+            if os.path.exists(fn):
+                with open(fn, encoding="utf-8", errors="replace") as fh:
+                    z.writestr("logs/" + os.path.basename(fn), "\n".join(self._scrub_log(fh.readlines())) + "\n")
+        safe = {k: v for k, v in self.cfg.items()
+                if k not in self.REPORT_DROP_KEYS and not any(w in k.lower() for w in ("pass", "key", "token", "secret"))}
+        z.writestr("settings.json", json.dumps(safe, indent=1, default=str))
+        e = self.engine
+        if e is not None:
+            now = e.now_feed
+            z.writestr("state.json", json.dumps(dict(
+                state=e.state, band=e.band, network=e.network_on,
+                heard=sorted([c, round(snr, 1), int(now - t)] for c, (t, snr) in e.heard.items()),
+                outbox=len(e.fwdq) + len(e.failed), forward_box=len(e.fwdbox), partial_files=len(e.partials),
+                limits={k: e.lim(k) for k in LIM_DEFAULTS}, duty_pct=round(e.duty(now), 1),
+                channels_rx=e.rx_channels(), pb_off=sorted(e.pb_off), flamp_latched=e.flamp_latched),
+                indent=1))
+        z.close()
+
+    def _show_file(self, p):
+        import subprocess
+        try:
+            if sys.platform.startswith("win"):
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(p)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", p])
+            else:
+                subprocess.Popen(["xdg-open", os.path.dirname(p)])
+        except OSError:
+            pass
 
     # ---------------------------------------------------------- updates
     def install_update(self):

@@ -779,6 +779,19 @@ class Band(threading.Thread):
         return "ok", ""
 
     def _on_event(self, st, ev, kw):
+        if ev == "ask_send":
+            # 1.9.9: a Network OFF station asks its operator before sending. The virtual operator
+            # answers after a few seconds: Check in only if its 'Roll calls' box is ticked; Yes to
+            # everything else (it's at the radio)
+            if kw["key"] == "checkin" and not st.auto_checkin:
+                return
+            self._answers = getattr(self, "_answers", [])
+            self._answers.append((self.simt + random.uniform(2.0, 6.0), st.call, kw["key"]))
+            self.log(st.call, "operator asked: %s" % kw["text"][:70])
+            return
+        if ev == "have_skip":
+            self.log(st.call, "not sent (already there): %s" % ", ".join(i["oid"] for i in kw["items"]))
+            return
         if ev == "message":
             st.inbox += 1
             n = len(kw.get("files", []))
@@ -983,6 +996,12 @@ class Band(threading.Thread):
         self.sock.close()
 
     def _commands(self, now):
+        for a in [a for a in getattr(self, "_answers", []) if a[0] <= now]:
+            self._answers.remove(a)
+            st = self.stations.get(a[1])
+            if st and st.engine and a[2] in st.engine.asks:
+                st.engine.cmd_answer(a[2], True, now)
+                self.log(st.call, "operator clicked Yes (%s)" % a[2].split(":")[0])
         while True:
             try:
                 c = self.cmd_q.get_nowait()

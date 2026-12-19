@@ -4,7 +4,7 @@ Version: HFLink 1.9.5 (development). This document, together with the source cod
 
 ## 1. Signal
 
-* Upper sideband. Audio 1250–1750 Hz (centre 1500 Hz). Occupied bandwidth 500 Hz, well within the 2.8 kHz HF data limit, and also within the 500 Hz limit of 97.221(c) for automatically controlled stations.
+* Upper sideband. Each signal is 500 Hz wide, on one of four channels (centres 600, 1200, 1800, 2400 Hz; 1200 = main, see 8c). The frequencies below are in the engine's internal frame, main channel at 1500 Hz (1250–1750 Hz); the audio is shifted to the real channel on the way in and out. Occupied bandwidth 500 Hz, well within the 2.8 kHz HF data limit, and also within the 500 Hz limit of 97.221(c) for automatically controlled stations.
 * **Second channel** (file fill only, §8a): the same signal moved down to 600–1100 Hz (centre 850 Hz). Each station still sends one 500 Hz signal at a time.
 * Internal sample rate: 8000 Hz.
 * A frame is a preamble, then one coded block (and, for OFDM levels, the OFDM data). Several frames can be sent in one transmission, separated by 40 ms of silence.
@@ -164,6 +164,17 @@ When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8
 * A destination heard directly within 2 h, with a hop SNR of +3 dB or better, is connected to directly without a FIND.
 * Paths known without a search (heard stations, HFL? answers, Call Outs, earlier answers) are used directly only if every hop is +3 dB or better. Otherwise a FIND is sent first, and the known path competes with the answers. It is used as the fallback if no answer comes.
 * **Store-and-forward:** routed messages (`R`) are delivered over normal ARQ links, one hop at a time. Each relay stores the message, then connects to the next hop.
+
+## 8d. HAVE?, resume and limits (1.9.9)
+These ride inside a normal ARQ link as small application messages (the first byte of the message body says which):
+
+* **H** `HAVE? QID:sha8 QID:sha8 ...` - sent by the delivering station right after the link is up, for every message that is a file (has an attachment, or is over 300 bytes). `sha8` = first 8 hex digits of the SHA-1 of the routed message body.
+* **h** `QID ST QID ST ...` - the answer. ST = `HV` (has it), `DL` (delivered to its destination: a D2D in the archive), `NE` (needs it) or `P<ranges>` (holds part of it: byte ranges of the coded message, e.g. `P0-4096,5000-6143`, end exclusive). Only NE and P items are sent; P items start with those bytes marked as already acknowledged. No answer within 60 s (an older station): everything is sent.
+* After the answer, the files it needs (NE or P) follow in the order they were asked about, so the receiver knows which file each incoming message is (no extra frame). If the link drops it keeps the part that arrived (48 h) and answers `P...` next time. (A `K` message `QID|sha8` naming the next file is also understood.)
+* **Size refusal:** a receiver that gets more than its file size limit (+1 KB) sends DISC with `|BIG:<KB>` after the callsigns. The sender holds the message with that reason and doesn't retry.
+* **Limits (sender side):** a file message waits while the cooldown or the TX duty limit is active, or while the first hop's SNR is under the minimum (held in the Outbox after 30 min). One file per link. A file still sending after the max time per file is stopped (DISC) and resumes later.
+* **Calling channel:** CONREQ goes on channel 2 unless session frames of another link were decoded there in the last 20 s; then the next channel in the order 1, 3, 4.
+* **Network OFF:** no frame is sent without an operator action, except replies to a station that calls this station by name (CONREQ to it, FIND for its call) and the link itself once it is up.
 
 ## 8c. Channels, FLAMP, partial files, FLMSG (1.9.7)
 

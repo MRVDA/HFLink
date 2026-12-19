@@ -72,7 +72,7 @@ def fill(n_holders, js8ch, snr=6, size=4000, seed=3):
     cfgs = {}
     for c in calls:
         d = tempfile.mkdtemp(prefix="hfl_%s_" % c)
-        cfgs[c] = dict(rx_dir=d, js8_channels=js8ch)
+        cfgs[c] = dict(rx_dir=d, js8_channels=js8ch, network=True)   # 1.9.9: holders need Network ON
         if c in holders:
             with open(os.path.join(d, "Bulletin.b2s"), "wb") as f:
                 f.write(blob)
