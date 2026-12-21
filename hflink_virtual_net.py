@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# HFLink - Copyright (C) 2026 MRVDA (github.com/MRVDA/HFLink)
+# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,

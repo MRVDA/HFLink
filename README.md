@@ -380,4 +380,4 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * Map outlines in the simulator: Natural Earth (public domain).
 
 ## License
-Copyright (C) 2026 MRVDA. HFLink is free software under the **GNU General Public License v3.0** (see `LICENSE`). You may use, copy, share and change it. If you share a changed version, you must keep this copyright notice, publish your source code, and release it under the same license. HFLink comes with no warranty.
+Copyright (C) 2026 MRVDA and contributors. HFLink is free software under the **GNU General Public License v3.0** (see `LICENSE`). You may use, copy, share and change it. If you share a changed version, you must keep this copyright notice, publish your source code, and release it under the same license. HFLink comes with no warranty.
