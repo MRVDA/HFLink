@@ -100,6 +100,12 @@ def fake_fldigi():
 
 
 def fldigi_tests():
+    # 1.9.12: Listen to fldigi is off in the program (it could freeze fldigi); test it switched off,
+    # then switch it on here only to keep the code itself tested for when it comes back.
+    e0 = H.Engine(dict(call="W7QQQ", fldigi_on=True, fldigi_port=1), lambda a, **k: None)
+    e0._fldigi_tick(0.0)
+    check("Listen to fldigi is off (never contacts fldigi, even with the old setting on)", e0.fldigi is None)
+    H.FLDIGI_LINK_ENABLED = True
     st, port = fake_fldigi()
     ev = []
     e = H.Engine(dict(call="W7QQQ", fldigi_on=True, fldigi_port=port), lambda a, **k: ev.append((a, k)))

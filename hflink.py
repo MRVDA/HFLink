@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.11-dev"
+VERSION = "1.9.13-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -185,7 +185,6 @@ ONE_WAY_MARGIN = 3.0        # dB taken off a hop measured in one direction only
 REACH_SNR = -8.0            # a hop at least this good counts as a usable path (data works to ~-9 dB);
                             # weak paths answer last and stay quiet if a better one was heard
 TARGET_WINDOW_S = 0.5       # after a FIND, the target answers first (relays from 0.5 s on, best path first)
-FLAMP_AUTO_ON_S = 600.0     # transmit comes back on by itself after 10 min with no FLAMP heard
 MAX_WAIT_S = 4.0            # 1.9.8: no wait before transmitting is longer than this
 TARGET_REPEAT_S = 4.0       # the target repeats its answer once (listen-before-talk keeps it apart)
 FIND_WAIT_S = 45.0          # how long a search waits for answers
@@ -1072,6 +1071,19 @@ def tx_check(cfg, dial_hz, mode, attended=True, span=None):
     return "ok", ""
 
 
+def plain_where(why):
+    """' Your signal would be at 8.1153-8.1177 MHz.' from a tx_check reason (no rule numbers), or ''."""
+    m = re.search(r"at (\d+\.\d+)-(\d+\.\d+) MHz", str(why or ""))
+    return " Your signal would be at %s-%s MHz." % m.groups() if m else ""
+
+
+def tx_block_is_band(why):
+    """True when tx_check blocked for band/segment/licence privileges (not for the radio's mode
+    or an unknown frequency): then the operator is asked whether to go into EMERGENCY."""
+    w = str(why or "")
+    return bool(w) and "mode; HFLink needs" not in w and "can't read the dial frequency" not in w
+
+
 # Emergency provisions (shown in the EMERGENCY warning; nothing is chosen, recorded or saved).
 EMERGENCY_BASES = {
     "97.403": ("FCC 47 CFR 97.403 - essential communication for the immediate safety of human life and "
@@ -1446,66 +1458,6 @@ class Shifter:
         return (i * np.cos(w) - q * np.sin(w)).astype(np.float32)
 
 
-class FlampDetector:
-    """Recognises FLAMP/fldigi MFSK32 (16 tones, 31.25 Hz apart, 31.25 baud) on its spot.
-    Receive only. Every 32 ms: is there one strong tone inside the MFSK32 range, and which of
-    the 16 tone spots? Over 8 s: FLAMP when most windows have a tone, they spread over >= 12
-    spots, none sit outside the grid, no single steady tone (CW), centred on the spot.
-    Tested against HFLink, JS8Call, PSK31, CW and Olivia (no false alarms) - test_flamp_detect.py."""
-    WIN = 256
-    LOOK_S = 8.0
-    HOLD_S = 6.0                 # + the 8 s look: about 10 s after the last FLAMP signal
-
-    def __init__(self, center):
-        self.hist = []
-        self.buf = np.zeros(0, np.float32)
-        self.noise = None
-        self.last_seen = -1e9
-        self.set_center(center)
-
-    def set_center(self, c):
-        self.center = float(c)
-        self.tones = self.center + (np.arange(16) - 7.5) * 31.25
-        self.lo, self.hi = self.center - 340, self.center + 340
-
-    def active(self, now):
-        return now - self.last_seen < self.HOLD_S
-
-    def feed(self, x, now):
-        self.buf = np.concatenate([self.buf, np.asarray(x, np.float32)])
-        w = np.hanning(self.WIN)
-        f = np.fft.rfftfreq(self.WIN, 1 / FS)
-        band = (f >= self.lo) & (f <= self.hi)
-        wide = (f > 250) & (f < 3000)
-        while len(self.buf) >= self.WIN:
-            seg, self.buf = self.buf[:self.WIN], self.buf[self.WIN:]
-            p = np.abs(np.fft.rfft(seg * w)) ** 2
-            pb = p[band]
-            med = np.median(p[wide])
-            self.noise = med if self.noise is None else 0.98 * self.noise + 0.02 * med
-            k = int(np.argmax(pb))
-            pk = pb[max(0, k - 1):k + 2].sum()
-            if not (pk > 6.5 * self.noise and pk > 0.4 * pb.sum()):
-                self.hist.append(-1)
-            else:
-                d = np.abs(self.tones - f[band][k])
-                self.hist.append(int(np.argmin(d)) if d.min() <= 16 else -2)
-        n = int(self.LOOK_S * FS / self.WIN)
-        self.hist = self.hist[-n:]
-        if len(self.hist) == n and self._is_flamp():
-            self.last_seen = now
-
-    def _is_flamp(self):
-        h = np.array(self.hist)
-        tone = h[h >= 0]
-        if len(tone) < 0.5 * len(h) or np.sum(h == -2) > 0.1 * len(h):
-            return False
-        cnt = np.bincount(tone, minlength=16)
-        if np.sum(cnt >= 2) < 12 or cnt.max() > 0.25 * len(tone):
-            return False
-        return abs(np.mean(tone) - 7.5) < 2.5
-
-
 class Receiver:
     """Streaming receiver: finds preambles (the pattern names the frame format), then decodes
     the coded block. Several candidates can be pending at once, so a false sync never blinds
@@ -1801,8 +1753,6 @@ class Engine:
         self.serve = {}
         self.fill = None
         self.state = "idle"
-        self.flamp = None
-        self.flamp_latched = False    # FLAMP was heard: no transmitting until the operator says so
         self._session_only = False
         self._setup_channels()
         self.ctrlq = deque()          # unconnected frames waiting (CQ, beacon, unproto)
@@ -1893,7 +1843,6 @@ class Engine:
         self.lim_override = False     # operator said "Send now anyway" (one file delivery)
         self._limit_state = None
         self.ch_link_seen = {c: -1e9 for c in CH_OFF}   # another HFLink link decoded on this channel
-        self.ch_hfl_seen = {c: -1e9 for c in CH_OFF}    # any HFLink frame decoded on this channel
         self.rx_qids = {}             # queue IDs of messages delivered to us -> wall time (HAVE?)
         self.rx_partial = {}          # "QID|sha" -> cut-off incoming message we can resume
         self.rx_next_key = None
@@ -1968,15 +1917,6 @@ class Engine:
 
     def _setup_channels(self):
         from scipy.signal import butter
-        # FLAMP detector, on FLAMP's spot (engine frequencies: real + (1500 - main))
-        if self.cfg.get("flamp_detect", True):
-            fc = cfg_float(self.cfg, "flamp_hz", 900.0) + (CENTER - self.main_hz())
-            if self.flamp is None:
-                self.flamp = FlampDetector(fc)
-            elif abs(self.flamp.center - fc) > 0.5:
-                self.flamp.set_center(fc)
-        else:
-            self.flamp = None
         main = self.main_hz()
         if main != self._main_hz:
             self._main_hz = main
@@ -1999,35 +1939,8 @@ class Engine:
         return [c for c in chs if c == 2 or c not in self.pb_off]
 
     def tx_channels(self, now):
-        """Channels we may transmit on right now: none after FLAMP was heard, until the operator
-        turns transmit back on."""
-        if self.flamp_heard(now):
-            return []
+        """Channels we may transmit on right now."""
         return self.rx_channels()
-
-    def flamp_heard(self, now):
-        return bool(getattr(self, "flamp_latched", False))
-
-    def cmd_flamp_release(self, now=0.0):
-        """The operator turns transmit back on after FLAMP. The same FLAMP transfer won't switch it
-        off again; FLAMP heard again later (after it has stopped) does."""
-        if self.flamp_latched:
-            self.flamp_latched = False
-            self.emit("flamp", on=False)
-            self.emit("log", text="Transmit back ON (turned on by the operator)")
-
-    def flamp_chs(self):
-        """Channels that overlap FLAMP's spot (MFSK32 is about 630 Hz wide)."""
-        fc = cfg_float(self.cfg, "flamp_hz", 900.0)
-        lo, hi = fc - 320, fc + 320
-        return {c for c in CH_OFF if self.ch_hz(c) - 250 < hi and self.ch_hz(c) + 250 > lo}
-
-    def _hflink_near(self, now):
-        """HFLink frames were decoded just now on a channel that overlaps FLAMP's spot (or on the main
-        channel next to it)."""
-        chs = set(self.flamp_chs()) | {2}
-        return any(now - self.ch_hfl_seen.get(c, -1e9) < 20.0 for c in chs) or any(
-            self.rxs[c].busy_strong for c in chs if c in self.rxs and c in self._fed)
 
     def channel_busy(self, ch=2):
         r = self.rxs.get(ch)
@@ -2044,7 +1957,7 @@ class Engine:
 
     def _lbt_ch(self, now):
         """The channel to listen to before talking: our session's, or the main channel - or,
-        when FLAMP blocks the main channel, the first channel we may still use."""
+        when the main channel isn't listened to, the first channel we may use."""
         if self.state != "idle":
             return self.sess_ch
         allowed = self.tx_channels(now)
@@ -3211,30 +3124,6 @@ class Engine:
                 ee = S[(f > lo) & (f < hi)].mean()
                 m0 = self.edge_noise[c]
                 self.edge_noise[c] = ee if m0 is None else (0.9 * m0 + 0.1 * ee if ee < m0 else 0.998 * m0 + 0.002 * ee)
-            if self.flamp is not None:
-                was = self.flamp.active(now)
-                self.flamp.feed(x, now)
-                if self.flamp_latched and now - self.flamp.last_seen >= FLAMP_AUTO_ON_S:
-                    self.flamp_latched = False
-                    self.emit("flamp", on=False)
-                    self.emit("log", text="Nothing heard at %d Hz for 10 minutes - transmit back ON"
-                              % cfg_float(self.cfg, "flamp_hz", 900.0))
-                if self.flamp.active(now) and not was and not self.flamp_latched and self._hflink_near(now):
-                    # 1.9.11: HFLink signals on channels 1 and 2 at once (two links, or two Get file
-                    # senders) have the same 31.25 Hz tone spacing and together fill MFSK32's tone grid.
-                    # That's us, not FLAMP: don't turn transmit off for it.
-                    self.flamp.last_seen = -1e9
-                    if now - getattr(self, "_flamp_skip_log", -1e9) > 60:
-                        self._flamp_skip_log = now
-                        self.emit("log", text="Sound at %d Hz looks like FLAMP, but it's HFLink traffic on channels "
-                                              "1-2 - transmit stays on" % cfg_float(self.cfg, "flamp_hz", 900.0))
-                if self.flamp.active(now) and not was and not self.flamp_latched:
-                    # FLAMP heard: transmit OFF until the operator turns it back on
-                    self.flamp_latched = True
-                    self.emit("flamp", on=True)
-                    self.emit("log", text="FLAMP (MFSK32) heard at %d Hz - TRANSMIT OFF until you click "
-                                          "the red 'TX OFF: FLAMP' button, or 10 minutes with nothing heard there."
-                              % cfg_float(self.cfg, "flamp_hz", 900.0))
             self._passband_check(now)
         for c in CH_OFF:
             if self.channel_busy(c):
@@ -3434,7 +3323,9 @@ class Engine:
 
     # ---------------------------------------------------------- fldigi / FLMSG (1.9.7)
     def _fldigi_tick(self, now):
-        if not self.cfg.get("fldigi_on"):
+        # 1.9.12: "Listen to fldigi" is turned off: polling fldigi's XML-RPC port while other software also
+        # uses it could freeze fldigi. It stays off until there's a better way (see CHANGELOG).
+        if not FLDIGI_LINK_ENABLED or not self.cfg.get("fldigi_on"):
             if self.fldigi is not None:
                 self.fldigi.stop = True
                 self.fldigi = None
@@ -4385,7 +4276,6 @@ class Engine:
         return True
 
     def _on_frame(self, f, now):
-        self.ch_hfl_seen[getattr(f, "ch", 2)] = now
         if f.type in SESSION_TYPES or f.type in (T_FILL, T_FDATA):
             ch = getattr(f, "ch", 2)
             if self.state == "idle" or f.sid != self.sid or ch != self.sess_ch:
@@ -4782,8 +4672,9 @@ class Engine:
             self.emit("log", text="JS8Call isn't connected - can't relay through it")
             return
         msg = (">".join(relays + [dst]) + ">" + text) if relays else "%s %s" % (dst, text)
+        if not self.js8_send(msg, now):
+            return
         self.js8_relays[dst] = dict(t=now, path=relays, text=text)
-        self.js8_send(msg, now)
         self.emit("log", text="Sent through JS8Call: %s (waiting for %s's ACK)" % (
             " > ".join([self.mycall] + relays + [dst]), dst))
 
@@ -4798,12 +4689,38 @@ class Engine:
                 self.emit("log", text="DELIVERED through JS8Call: %s acknowledged \"%s\"" % (d, r["text"][:40]))
                 self.emit("chat", frm=d, text="(ACK) %s" % r["text"][:60])
 
+    # 1.9.12: JS8Call transmits wherever the dial is, so the same rules check HFLink uses for
+    # its own signals runs before anything goes to JS8Call. JS8 signals can sit anywhere in the
+    # passband, so the whole 300-2700 Hz span is checked.
+    JS8_SPAN = (300.0, 2700.0)
+
     def js8_send(self, text, now=None):
         j = getattr(self, "js8", None)
-        if j is not None and j.connected:
-            j.send(text)
-            self.emit("tx_frame", type="JS8", lvl=0, plen=len(text))
-            self.emit("log", text="JS8Call TX: %s" % text)
+        if j is None or not j.connected:
+            return False
+        if self.policy:
+            try:
+                pol, why = self.policy(now if now is not None else self.now_hint, span=self.JS8_SPAN)
+            except TypeError:                      # an older policy without the span argument
+                pol, why = self.policy(now if now is not None else self.now_hint)
+            if pol == "block":
+                self.emit("log", text="Can't transmit through JS8Call: " + why)
+                self._js8_refused = (text, now if now is not None else self.now_hint)
+                self._prompt_once("block:" + why, "tx_blocked", why=why, js8=True)
+                return False
+        self._js8_refused = None
+        j.send(text)
+        self.emit("tx_frame", type="JS8", lvl=0, plen=len(text))
+        self.emit("log", text="JS8Call TX: %s" % text)
+        return True
+
+    def cmd_js8_resend(self, now):
+        """The operator just answered Yes to EMERGENCY: send the JS8Call command that was refused
+        (only if it was refused in the last 2 minutes)."""
+        r = getattr(self, "_js8_refused", None)
+        self._js8_refused = None
+        if r and now - r[1] <= 120:
+            self.js8_send(r[0], now)
 
     def _js8_tick(self, now):
         j = self.js8
@@ -5343,7 +5260,7 @@ class Engine:
             self._housekeeping(now)
             return None
         if self._session_only:
-            # main channel blocked (FLAMP) but other channels allowed: only our own deliveries
+            # main channel not available but other channels allowed: only our own deliveries
             # may start, on a channel we may use - nothing else goes on the main channel
             saved = (self.ctrlq, self.timed, self.id_pending, self.checkin_at)
             self.ctrlq, self.timed, self.id_pending, self.checkin_at = deque(), [], False, None
@@ -5368,11 +5285,9 @@ class Engine:
         return a
 
     def _may_transmit(self, now):
-        """FLAMP / channel rules: is the channel we'd use free for us?"""
+        """Channel rules: is the channel we'd use one we listen to?"""
         allowed = self.tx_channels(now)
         if not allowed:
-            if self.flamp_heard(now):
-                self._why_quiet("FLAMP was heard - transmit is OFF until you turn it back on")
             return False
         if self.fill_tx is not None and self.state == "idle":
             return self.fill_tx[2] in allowed
@@ -5386,7 +5301,7 @@ class Engine:
                 return True
         need = self.sess_ch if self.state != "idle" else 2
         if need not in allowed:
-            self._why_quiet("Channel %s is in use by FLAMP - waiting" % CH_NAMES[need])
+            self._why_quiet("Channel %s isn't being listened to - waiting" % CH_NAMES[need])
             return False
         self._why_quiet("")
         return True
@@ -5735,7 +5650,7 @@ HFL_CMDS = ("HFL?", "HFL", "HL20", "HL30", "HL31", "HL40", "HL41")
 
 YESNO_KEYS = ("auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
               "ask_callout_qsy", "callout_after_missed", "share_files", "auto_pickup",
-              "js8_channels", "slow_pc", "flamp_detect", "flamp_override", "fldigi_on", "flmsg_copy")
+              "js8_channels", "slow_pc", "fldigi_on", "flmsg_copy")
 
 
 # A window opened from the Virtual Net is simulation only: it can never reach a radio.
@@ -5851,9 +5766,12 @@ def combine(name, chk, bodies, max_tries=4096):
     return None
 
 
+FLDIGI_LINK_ENABLED = False     # 1.9.12: off - it could freeze fldigi (the port is shared)
+
+
 class FldigiLink:
     """fldigi, receive only: reads what fldigi has copied through its XML-RPC port (7362) and
-    never changes fldigi's settings, so FLAMP and FLMSG can keep running beside it. Reading is
+    never changes fldigi's settings. Reading is
     done in a background thread; the engine picks up new text with take()."""
 
     def __init__(self, host="127.0.0.1", port=7362):
@@ -7043,8 +6961,8 @@ def rollcall_order(stations):
 # ------------------------------------------------------------------ settings
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")
 DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
-                js8_channels=False, slow_pc=False, flamp_detect=True, flamp_hz=900, flamp_mode="MFSK32",
-                flamp_override=False, retries=3, partial_hours=48, wf_smooth="Medium",
+                js8_channels=False, slow_pc=False, theme="Olive drab",
+                retries=3, partial_hours=48, wf_smooth="Medium",
                 lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=10.0, lim_cool_min=10.0, lim_duty=50.0, fldigi_on=False, fldigi_host="127.0.0.1",
                 fldigi_port=7362, flmsg_path="", flmsg_copy=False,
                 low_power=False, auto_setup_done=False,
@@ -7123,8 +7041,353 @@ def _dur(sec):
     return "%.0f s" % sec if sec < 90 else ("%.0f min" % (sec / 60) if sec < 5400 else "%.1f h" % (sec / 3600))
 
 
-BG, PANEL, FG, DIM, ACC, ENTRY = "#16181c", "#1f2228", "#c8ccd2", "#7c838d", "#d08a2e", "#262a31"
+# ------------------------------------------------------------------ themes (1.9.13)
+# Dark, low-glare themes, all in one list. STOP / EMERGENCY stay red and the transmit light looks the same
+# in every theme. name: (background, panel, accent, accent2, text)
+THEMES = {
+    "Olive drab":    ("#121410", "#1B1E17", "#7E8B5A", "#B39B72", "#D9DBCF"),
+    "Desert":        ("#17150F", "#221F17", "#C2A878", "#8C7B5A", "#E6DFCF"),
+    "Maritime":      ("#0F151B", "#172029", "#5F7F99", "#9AA8B5", "#D7DEE5"),
+    "Brass":         ("#161B24", "#1F2633", "#C9A45C", "#7D93B0", "#E0E3E8"),
+    "Hunter green":  ("#141A16", "#1C241F", "#6F9A7A", "#C9A45C", "#DFE6E0"),
+    "Mahogany":      ("#1E1614", "#2A1E1B", "#B5714E", "#C9B38A", "#EAE0D8"),
+    "Rose":          ("#211A22", "#2C222D", "#C98BA6", "#A89BC9", "#E8DCE4"),
+    "Lavender dusk": ("#1C1A26", "#26233A", "#B4A3E0", "#8FB3C9", "#E2DEF0"),
+    "Teal garden":   ("#16201F", "#1F2B2A", "#7FBFB2", "#D9A7A0", "#DDE8E5"),
+    "Night (red)":   ("#0A0000", "#160404", "#9E1F1F", "#7A1818", "#C83A3A"),
+}
+DEFAULT_THEME = "Olive drab"
+
+
+def _mix(a, b, t):
+    a = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def theme_palette(name):
+    bg, panel, acc, acc2, text = THEMES.get(name, THEMES[DEFAULT_THEME])
+    if str(name).startswith("Night"):
+        acc = "#4A0C0C"
+    return dict(BG=bg, PANEL=panel, FG=text, DIM=_mix(text, bg, 0.45), ACC=acc, ENTRY=_mix(bg, panel, 0.5),
+                HOVER=_mix(panel, text, 0.08), SEL=_mix(panel, acc, 0.45), SLIDER=_mix(text, bg, 0.45),
+                ACC2=acc2, ON_ACC="#E04848" if str(name).startswith("Night") else bg)
+
+
+# The colors the screens were built with (the old blue-gray look): mapped to the new ones when the theme changes.
+_BASE_COLORS = dict(BG="#16181c", PANEL="#1f2228", FG="#c8ccd2", DIM="#7c838d", ACC="#d08a2e", ENTRY="#262a31",
+                    HOVER="#2c3038", SEL="#33373f", SLIDER="#8a919c", ACC2="#d08a2f", ON_ACC="#000001")
+_cur_pal = dict(_BASE_COLORS)
+BG, PANEL, FG, DIM, ACC, ENTRY = (_cur_pal[k] for k in ("BG", "PANEL", "FG", "DIM", "ACC", "ENTRY"))
 GREEN, RED, BLUE = "#5fae6a", "#c0504a", "#5a8fc8"
+
+
+def set_theme(name):
+    """Set the module colors for theme `name`; returns {old color: new color} for recoloring open widgets."""
+    global BG, PANEL, FG, DIM, ACC, ENTRY, _cur_pal
+    new = theme_palette(name)
+    remap = {}
+    for k, old in _cur_pal.items():
+        remap[old.lower()] = new[k]
+    remap["#2c4a6e"] = new["SEL"]                  # selected list row
+    _cur_pal = new
+    BG, PANEL, FG, DIM, ACC, ENTRY = (new[k] for k in ("BG", "PANEL", "FG", "DIM", "ACC", "ENTRY"))
+    return remap
+
+
+
+# ------------------------------------------------------------------ UVLink look (CustomTkinter kit)
+try:
+    import customtkinter as _ctk
+    import themes as _kit_themes
+    from ui_kit import Kit as _Kit
+except Exception:                      # not installed: HFLink still starts, with the plain/rounded look
+    _ctk = _kit_themes = _Kit = None
+
+_CFG_MAP = {"bg": "fg_color", "background": "fg_color", "fg": "text_color", "foreground": "text_color"}
+_CFG_DROP = {"activebackground", "activeforeground", "relief", "bd", "padx", "pady", "font", "style", "width",
+             "highlightthickness", "borderwidth"}
+
+
+def kit_compat(w, kit):
+    """Lets old code call .configure(bg=, fg=, foreground=) on a kit widget: the colors are translated to the kit's."""
+    orig = w.configure
+
+    def conf(**kw):
+        P = kit.P
+        cmap = {PANEL.lower(): P["panel2"], DIM.lower(): P["muted"], FG.lower(): P["text"], ACC.lower(): P["accent"],
+                "#5a1f1c": P["panel2"], "#f0d0cc": P["emerg"], GREEN.lower(): P["accent"], BLUE.lower(): P["accent2"],
+                "#2f6b3a": P["accent"], RED.lower(): P["emerg"], BG.lower(): P["on_accent"]}
+        out = {}
+        for k, v in kw.items():
+            if k in _CFG_DROP:
+                continue
+            if k in _CFG_MAP:
+                k, v = _CFG_MAP[k], cmap.get(str(v).lower(), v)
+            out[k] = v
+        return orig(**out) if out else None
+    w.configure = conf
+    return w
+
+
+class KitProgress:
+    """prog["value"] / prog["maximum"] on top of the kit's progress bar."""
+    def __init__(self, bar):
+        self.bar, self.v, self.m = bar, 0.0, 1.0
+
+    def __setitem__(self, k, val):
+        if k == "value":
+            self.v = float(val)
+        elif k == "maximum":
+            self.m = max(1.0, float(val))
+        try:
+            self.bar.set(min(1.0, self.v / self.m))
+        except Exception:
+            pass
+
+    def pack(self, **kw):
+        self.bar.pack(**kw)
+
+
+class KitList:
+    """The 'Stations heard' list as rounded rows (at most 100): same calls as a tk.Listbox."""
+    MAX = 100
+
+    def __init__(self, kit, master):
+        self.kit, self.items, self.sel, self.rows, self._cb = kit, [], None, [], None
+        self.box = kit.scroll(master)
+
+    def pack(self, **kw):
+        self.box.pack(**kw)
+
+    def bind(self, seq, fn):
+        if "Double" in seq:
+            self._cb = fn
+
+    def delete(self, a, b=None):
+        self.items = []
+        self.sel = None
+
+    def insert(self, where, text):
+        self.items.append(text)
+
+    def selection_set(self, i):
+        self.sel = i
+
+    def curselection(self):
+        return (self.sel,) if self.sel is not None and self.sel < len(self.items) else ()
+
+    def get(self, i):
+        return self.items[i]
+
+    def refresh(self):
+        k = self.kit
+        for r in self.rows:
+            r.destroy()
+        self.rows = []
+        for i, t in enumerate(self.items[:self.MAX]):
+            r = k.row(self.box, k.P["rx"] if i == self.sel else None)
+            lab = k.label(r, t, 12, anchor="w")
+            lab.pack(fill="x", padx=8, pady=3)
+            for w in (r, lab):
+                w.bind("<Button-1>", lambda e, i=i: self._pick(i))
+                w.bind("<Double-Button-1>", lambda e, i=i: (self._pick(i), self._cb and self._cb(e)))
+            self.rows.append(r)
+
+    def _pick(self, i):
+        self.sel = i
+        for j, r in enumerate(self.rows):
+            r.configure(fg_color=self.kit.P["rx"] if j == i else self.kit.P["panel2"])
+
+
+# ------------------------------------------------------------------ rounded look (1.9.13)
+_UI = {}
+
+
+def _rr_points(x1, y1, x2, y2, r):
+    return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+
+def ui_classes(tk):
+    """RoundButton and RoundPanel, drawn on a Canvas (no extra package needed). Built once, when tkinter is loaded."""
+    if _UI:
+        return _UI["RB"], _UI["RP"]
+    from tkinter import font as tkfont
+
+    def hexc(w, c):
+        try:
+            r, g, b = (v // 257 for v in w.winfo_rgb(c))
+            return "#%02x%02x%02x" % (r, g, b)
+        except Exception:
+            return "#000000"
+
+    def parent_bg(master):
+        try:
+            return master.cget("bg")
+        except Exception:
+            return _cur_pal["BG"]
+
+    class RoundButton(tk.Canvas):
+        """A rounded button that takes the same options as tk.Button / ttk.Button."""
+        _OWN = ("text", "command", "width", "font", "bg", "background", "fg", "foreground", "activebackground",
+                "activeforeground", "style", "padx", "pady", "state")
+
+        def __init__(self, master=None, text="", command=None, width=None, font=None, bg=None, fg=None,
+                     activebackground=None, activeforeground=None, style=None, padx=None, pady=None,
+                     state="normal", **ignored):
+            tk.Canvas.__init__(self, master, highlightthickness=0, bd=0, takefocus=0, cursor="hand2",
+                               background=parent_bg(master))
+            self._t, self._cmd, self._wch = str(text), command, width
+            self._font = font or ("Segoe UI", 10)
+            self._bg, self._fg, self._ab, self._af = bg, fg, activebackground, activeforeground
+            tool = style == "Tool.TButton"
+            self._padx = padx if padx is not None else (8 if tool else 12)
+            self._pady = pady if pady is not None else (3 if tool else 5)
+            self._state, self._hover, self._down = state, False, False
+            self.bind("<Enter>", lambda e: self._set(hover=True))
+            self.bind("<Leave>", lambda e: self._set(hover=False, down=False))
+            self.bind("<ButtonPress-1>", lambda e: self._set(down=True))
+            self.bind("<ButtonRelease-1>", self._release)
+            self._layout()
+
+        def _set(self, **kw):
+            for k, v in kw.items():
+                setattr(self, "_" + k, v)
+            self._draw()
+
+        def _release(self, e):
+            was = self._down
+            self._set(down=False)
+            if was and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
+                self.invoke()
+
+        def invoke(self):
+            if self._state != "disabled" and self._cmd:
+                return self._cmd()
+
+        def _layout(self):
+            f = tkfont.Font(root=self, font=self._font)
+            w = f.measure(self._t)
+            if self._wch:
+                w = max(w, f.measure("0") * int(self._wch))
+            tk.Canvas.configure(self, width=w + 2 * self._padx, height=f.metrics("linespace") + 2 * self._pady)
+            self._draw()
+
+        def _draw(self):
+            P = _cur_pal
+            tk.Canvas.configure(self, background=parent_bg(self.master))
+            self.delete("all")
+            w, h = int(self.cget("width")), int(self.cget("height"))
+            face = self._bg if self._bg and self._bg.lower() != P["PANEL"].lower() else P["HOVER"]
+            fg = self._fg or P["FG"]
+            if self._state == "disabled":
+                fg, face = P["DIM"], _mix(hexc(self, parent_bg(self.master)), hexc(self, face), 0.5)
+            elif self._down:
+                face, fg = P["ACC2"], P["ON_ACC"]
+            elif self._hover:
+                face = self._ab or _mix(hexc(self, face), hexc(self, P["FG"]), 0.14)
+                fg = self._af or fg
+            r = min(12, h // 2)
+            self.create_polygon(_rr_points(1, 1, w - 1, h - 1, r), smooth=True, fill=face, outline=face)
+            self.create_text(w // 2, h // 2, text=self._t, fill=fg, font=self._font)
+
+        def configure(self, cnf=None, **kw):
+            kw = dict(cnf or {}, **kw)
+            relayout = False
+            for k in list(kw):
+                if k not in self._OWN:
+                    if k in ("relief", "bd", "borderwidth", "takefocus", "cursor", "anchor", "justify",
+                             "wraplength", "image", "compound", "default", "highlightthickness", "padding",
+                             "underline", "textvariable", "height"):
+                        kw.pop(k)
+                    continue
+                v = kw.pop(k)
+                k = {"background": "bg", "foreground": "fg"}.get(k, k)
+                attr = {"text": "_t", "command": "_cmd", "width": "_wch", "font": "_font", "bg": "_bg", "fg": "_fg",
+                        "activebackground": "_ab", "activeforeground": "_af", "padx": "_padx", "pady": "_pady",
+                        "state": "_state", "style": None}[k]
+                if attr:
+                    setattr(self, attr, str(v) if k == "text" else v)
+                    relayout = relayout or k in ("text", "width", "font", "padx", "pady")
+                if k == "style" and v == "Tool.TButton":
+                    self._padx, self._pady, relayout = 8, 3, True
+            if kw:
+                tk.Canvas.configure(self, **kw)
+            if relayout:
+                self._layout()
+            else:
+                self._draw()
+
+        config = configure
+
+        def cget(self, key):
+            m = {"text": self._t, "command": self._cmd, "state": self._state, "bg": self._bg, "fg": self._fg,
+                 "background": self._bg, "foreground": self._fg, "font": self._font}
+            return m[key] if key in m else tk.Canvas.cget(self, key)
+
+        def state(self, spec=None):
+            if spec is None:
+                return ("disabled",) if self._state == "disabled" else ()
+            for sp in spec:
+                if sp == "disabled":
+                    self._state = "disabled"
+                elif sp == "!disabled":
+                    self._state = "normal"
+            self._draw()
+
+        def instate(self, spec, callback=None):
+            return ("disabled" in spec) == (self._state == "disabled")
+
+        def _retheme(self, remap):
+            for a in ("_bg", "_fg", "_ab", "_af"):
+                v = getattr(self, a)
+                if isinstance(v, str) and v.lower() in remap:
+                    setattr(self, a, remap[v.lower()])
+            self._draw()
+
+        __setitem__ = lambda self, k, v: self.configure(**{k: v})
+        __getitem__ = cget
+
+    class RoundPanel(tk.Canvas):
+        """A rounded panel. Put widgets in `.inner`, then pack/grid the panel itself."""
+
+        def __init__(self, master, fill="PANEL", radius=14, pad=6):
+            self._fillkey, self._r, self._pad = fill, radius, pad
+            tk.Canvas.__init__(self, master, highlightthickness=0, bd=0, background=parent_bg(master))
+            self.inner = tk.Frame(self, bg=self._fill())
+            self._win = self.create_window(pad, pad, window=self.inner, anchor="nw")
+            self.bind("<Configure>", self._resize)
+            self.inner.bind("<Configure>", self._want)
+
+        def _fill(self):
+            return _cur_pal.get(self._fillkey, self._fillkey)
+
+        def _want(self, e=None):
+            w, h = self.inner.winfo_reqwidth() + 2 * self._pad, self.inner.winfo_reqheight() + 2 * self._pad
+            if int(self.cget("width")) != w or int(self.cget("height")) != h:
+                tk.Canvas.configure(self, width=w, height=h)
+
+        def _resize(self, e=None):
+            w, h = self.winfo_width(), self.winfo_height()
+            self.itemconfigure(self._win, width=max(1, w - 2 * self._pad), height=max(1, h - 2 * self._pad))
+            self._paint(w, h)
+
+        def _paint(self, w=None, h=None):
+            w, h = w or self.winfo_width(), h or self.winfo_height()
+            self.delete("bg")
+            f = self._fill()
+            self.create_polygon(_rr_points(1, 1, max(w - 1, 4), max(h - 1, 4), self._r), smooth=True, fill=f,
+                                outline=f, tags="bg")
+            self.tag_lower("bg")
+
+        def _retheme(self, remap=None):
+            tk.Canvas.configure(self, background=parent_bg(self.master))
+            self.inner.configure(bg=self._fill())
+            self._paint()
+
+    _UI["RB"], _UI["RP"] = RoundButton, RoundPanel
+    return RoundButton, RoundPanel
 
 
 class App:
@@ -7133,6 +7396,12 @@ class App:
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
         self.cfg = load_cfg()
+        set_theme(self.cfg.get("theme"))
+        self.RB, self.RP = ui_classes(tk)
+        # 1.9.13: rounded look. Low power mode keeps the plain look (lighter on slow PCs).
+        self._rounded = not self.cfg.get("low_power")
+        if self._rounded:
+            tk.Button = ttk.Button = self.RB
         if self.cfg.get("js8_group") == "@HFLINK" and not self.cfg.get("js8_bare"):
             self.cfg["js8_group"] = ""     # 1.9.4: bare commands (JS8Call already sends our callsign)
         self.cfg["js8_bare"] = True
@@ -7146,14 +7415,30 @@ class App:
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MRVDA.HFLink")
             except Exception:
                 pass
-        self.root = tk.Tk()
+        self.kit = None
+        if _ctk is not None and not os.environ.get("HFLINK_PLAIN"):
+            try:
+                _ctk.set_appearance_mode("dark")
+                self.root = _ctk.CTk()
+                self.kit = _Kit(self.root, self.cfg.get("theme") if self.cfg.get("theme") in _kit_themes.THEMES
+                                else _kit_themes.DEFAULT)
+            except Exception:
+                self.kit = None
+        if self.kit is None:
+            self.root = tk.Tk()
         self._set_icon(self.root)
+        if self.kit is not None:                     # CustomTkinter puts its own icon on after 200 ms
+            self.root.after(300, lambda: self._set_icon(self.root))
         self.root.title("%s %s  -  %s%s" % (APP, VERSION, self.cfg["call"], "   [SIMULATION - NOT ON THE AIR]" if sim_locked(self.cfg) else ""))
-        self.root.configure(bg=BG)
+        if self.kit is None:
+            self.root.configure(bg=BG)
         sw = self.root.winfo_screenwidth()
         self.root.geometry("%dx760" % (1340 if sw >= 1400 else 1290 if sw >= 1340 else 1220))
         self._style()
-        self._build()
+        self.root.minsize(900, 620)
+        (self._build_ctk if self.kit is not None else self._build)()
+        if self.kit is None and _ctk is None:
+            self.log("The UVLink look needs CustomTkinter: run  pip install customtkinter==5.2.2  (or the Install file) and restart.")
         self.wf = np.zeros((110, int(round((WF_HI - WF_LO) / (FS / 1024)))))
         self.engine = None
         self.driver = None
@@ -7247,23 +7532,188 @@ class App:
         s.theme_use("clam")
         s.configure(".", background=BG, foreground=FG, fieldbackground=ENTRY, bordercolor=PANEL,
                     lightcolor=PANEL, darkcolor=PANEL, troughcolor=PANEL, font=("Segoe UI", 10))
-        s.configure("TButton", background=PANEL, foreground=FG, padding=5)
-        s.map("TButton", background=[("active", "#2c3038")])
+        P = _cur_pal
+        s.configure("TButton", background=PANEL, foreground=FG, padding=5, bordercolor=PANEL, focuscolor=PANEL)
+        s.map("TButton", background=[("pressed", P["ACC2"]), ("active", P["HOVER"])],
+              foreground=[("pressed", P["ON_ACC"])], bordercolor=[("focus", ACC)])
         s.configure("TEntry", fieldbackground=ENTRY, foreground=FG, insertcolor=FG)
         s.configure("TCombobox", fieldbackground=ENTRY, foreground=FG, background=PANEL, arrowcolor=FG)
         s.map("TCombobox", fieldbackground=[("readonly", ENTRY)], foreground=[("readonly", FG)])
         s.configure("Horizontal.TProgressbar", background=ACC, troughcolor=PANEL)
         s.configure("TNotebook", background=BG, bordercolor=PANEL, tabmargins=(2, 4, 2, 0))
-        s.configure("TNotebook.Tab", background=PANEL, foreground=DIM, padding=(10, 4))
-        s.map("TNotebook.Tab", background=[("selected", "#2c3038")], foreground=[("selected", FG)])
-        s.configure("Horizontal.TScale", background="#8a919c", troughcolor=ENTRY, sliderlength=14)
+        s.configure("TNotebook.Tab", background=PANEL, foreground=DIM, padding=(10, 4), bordercolor=PANEL,
+                    lightcolor=PANEL, darkcolor=PANEL, focuscolor=PANEL)
+        s.map("TNotebook.Tab", background=[("selected", ACC), ("active", P["HOVER"])],
+              foreground=[("selected", P["ON_ACC"]), ("active", FG)],
+              bordercolor=[("selected", ACC)], lightcolor=[("selected", ACC)], darkcolor=[("selected", ACC)])
+        s.configure("Horizontal.TScale", background=_cur_pal["SLIDER"], troughcolor=ENTRY, sliderlength=14)
         s.configure("TLabel", background=BG, foreground=FG)
         s.configure("Dim.TLabel", foreground=DIM)
         s.configure("Treeview", background=ENTRY, fieldbackground=ENTRY, foreground=FG, rowheight=22)
-        s.configure("Treeview.Heading", background=PANEL, foreground=FG)
-        s.map("Treeview", background=[("selected", "#2c4a6e")], foreground=[("selected", "white")])
+        s.configure("Treeview.Heading", background=PANEL, foreground=FG, bordercolor=PANEL, lightcolor=PANEL,
+                    darkcolor=PANEL)
+        s.map("Treeview", background=[("selected", _cur_pal["SEL"])], foreground=[("selected", "white")])
         self.root.option_add("*TCombobox*Listbox.background", ENTRY)
         self.root.option_add("*TCombobox*Listbox.foreground", FG)
+
+    def _ptt_set(self, on):
+        if self.kit is not None:
+            P = self.kit.P
+            self.ptt_l.configure(text=" TX " if on else " RX ", text_color=P["tx"] if on else P["text"])
+        else:
+            self.ptt_l.configure(text=" TX " if on else " RX ", bg=RED if on else GREEN)
+
+    def _build_ctk(self):
+        """Main window with the UVLink kit (1.9.13): same layout and button positions as before."""
+        k, tk = self.kit, self.tk
+        P = k.P
+        for w in self.root.winfo_children():
+            if not isinstance(w, (tk.Toplevel, _ctk.CTkToplevel)):
+                w.destroy()
+        self.root.configure(fg_color=P["bg"])
+        cp = lambda w: kit_compat(w, k)
+
+        def btn(master, text, cmd, kind="plain", wide=None):
+            b = cp(k.button(master, text, cmd, kind=kind, width=wide or max(56, int(len(text) * 7.7 + 20)), height=32))
+            return b
+
+        def lab(master, text="", small=True, **kw):
+            return cp(k.label(master, text, 13 if small else 14, **kw))
+
+        top = k.clear(self.root)
+        top.pack(fill="x", padx=14, pady=(12, 4))
+        lab(top, "Call:", False).pack(side="left", padx=(2, 4))
+        self.call_e = k.entry(top, "", 120)
+        self.call_e.pack(side="left", padx=(0, 8))
+        btn(top, "Connect", self.connect, "accent").pack(side="left", padx=(0, 6))
+        btn(top, "Disconnect", lambda: self.cmd("disconnect", time.monotonic())).pack(side="left", padx=(0, 6))
+        btn(top, "Abort", lambda: self.cmd("abort", time.monotonic())).pack(side="left", padx=(0, 6))
+        btn(top, "HFL? Roll Call", self.rollcall).pack(side="left", padx=(14, 6))
+        btn(top, "Call Out", self.callout).pack(side="left", padx=(0, 6))
+        btn(top, "Find", self.find).pack(side="left", padx=(0, 6))
+        self.emg_b = btn(top, "EMERGENCY", self.emergency)
+        self.emg_b.pack(side="left", padx=(14, 6))
+        btn(top, "Forms", self.forms_window).pack(side="left", padx=(6, 6))
+        btn(top, "Settings", self.settings).pack(side="right")
+        self.net_b = btn(top, "Network: OFF", self.toggle_net, wide=120)
+        self.net_b.pack(side="right", padx=8)
+
+        bn = k.clear(self.root)                       # warning banners (empty = no height)
+        bn.configure(height=0)
+        bn.pack(fill="x", padx=14)
+        self.emg_l = cp(k.label(bn, "", 14, True, color="white", fg_color=P["emerg"], corner_radius=12))
+        self.lan_l = cp(k.label(bn, "", 14, True, fg_color=P["warn_bg"], corner_radius=12))
+        st = k.clear(self.root)
+        st.pack(fill="x", padx=14, pady=(2, 2))
+        self.ptt_l = k.pill(st, " RX ", color=P["text"])
+        self.ptt_l.pack(side="left")
+        self.status_l = lab(st, "idle", color=P["text"])
+        self.status_l.pack(side="left", padx=10)
+        self.lp_b = btn(st, "Low power: OFF", self.toggle_lp, wide=120)
+        self.lp_b.pack(side="right", padx=2)
+        self.ch34_b = btn(st, "Ch 3-4 OFF", self.toggle_ch34, wide=100)
+        self.ch34_b.pack(side="right", padx=2)
+        self._ch34_look()
+        self._net_look()
+        self.freq_l = lab(st, "", color=P["muted"])
+        self.freq_l.pack(side="right", padx=6)
+        self.freq_v = tk.StringVar(value="")
+        self.freq_cb = k.option(st, ["-"], lambda v: self._pick_freq(), width=130, variable=self.freq_v)
+        self.freq_cb.pack(side="right", padx=(2, 0))
+        lab(st, "Freq (MHz):", color=P["muted"]).pack(side="right")
+        self._freq_values()
+        self.js8_l = lab(st, "", color=P["muted"])
+        self.js8_l.pack(side="right", padx=8)
+        self.cpu_l = lab(st, "", color=P["muted"])
+        self.cpu_l.pack(side="right", padx=6)
+        self.root.after(3000, self._cpu_tick)
+        self.prog = KitProgress(k.progress(st, 160))
+        self.prog.pack(side="right", padx=10)
+
+        dr = k.clear(self.root)                         # TX drive: live, remembered per band
+        if not sim_locked(self.cfg):
+            dr.pack(fill="x", padx=14, pady=(2, 2))
+        lab(dr, "TX drive:", color=P["muted"]).pack(side="left")
+        self.drive_v = tk.DoubleVar(value=round(drive_level(self.cfg) * 100))
+        self.drive_s = k.slider(dr, 0, 100, 100, 240, lambda v: self._drive_moved())
+        self.drive_s.configure(variable=self.drive_v)
+        self.drive_s.pack(side="left", padx=8)
+        self.drive_l = lab(dr, "", color=P["text"], width=48)
+        self.drive_l.pack(side="left")
+        self.tune_b = btn(dr, "Tune", self.tune)
+        self.tune_b.pack(side="left", padx=(8, 6))
+        lab(dr, "Tune sends a steady 1500 Hz tone: set the drive so ALC barely moves.", color=P["muted"]).pack(side="left", padx=6)
+        self._drive_label()
+
+        wf = k.frame(self.root)
+        wf.pack(fill="x", padx=14, pady=6)
+        k.heading(wf, "Waterfall")
+        self.wf_c = k.canvas(wf, height=110)
+        self.wf_c.pack(fill="x", padx=14, pady=(0, 14))
+        self.wf_img = None
+
+        bot = k.clear(self.root)                        # full width, under both panels
+        bot.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
+        mid = k.clear(self.root)
+        mid.pack(fill="both", expand=True, padx=14)
+        right = k.frame(mid)                              # packed first: it keeps its width
+        right.pack(side="right", fill="y", padx=(6, 0))
+        right.configure(width=350)
+        right.pack_propagate(False)
+        left = k.frame(mid)
+        left.pack(side="left", fill="both", expand=True)
+        k.heading(left, "Messages")
+        self.chat = k.textbox(left, 120)
+        self.chat.configure(state="disabled")
+        self.chat.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        for tag, col in (("me", P["accent"]), ("peer", P["accent2"]), ("sys", P["muted"]), ("err", P["emerg"]), ("ok", P["text"])):
+            self.chat.tag_config(tag, foreground=col)
+
+        self.msg_e = k.entry(bot, "", 110)
+        self.msg_e.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.msg_e.bind("<Return>", lambda e: self.send())
+        btn(bot, "Send", self.send, "accent").pack(side="left", padx=(0, 4))
+        btn(bot, "New Message / Attach", self.compose).pack(side="left", padx=(0, 4))
+        btn(bot, "Broadcast", self.broadcast).pack(side="left", padx=(0, 4))
+        btn(bot, "JS8 relay...", lambda: self.js8_relay_dialog(
+            valid_call(self.call_e.get()) or "", self.msg_e.get().strip())).pack(side="left", padx=(0, 4))
+        btn(bot, "Meet me on...", self.meet).pack(side="left", padx=(0, 4))
+        btn(bot, "Received files", self.open_rx_dir).pack(side="left", padx=(8, 4))
+        btn(bot, "Get file...", self.get_file).pack(side="left", padx=(0, 4))
+        self.outbox_b = btn(bot, "Outbox (0)", self.outbox_window)
+        self.outbox_b.pack(side="left", padx=(0, 4))
+        self.fwd_b = btn(bot, "Forward 0", self._fwd_click)
+        self.fwd_b.pack(side="left", padx=(0, 4))
+        self.fwd_b.configure(fg=DIM)
+        self.part_b = btn(bot, "Partial files", self.partials_window)
+        self.part_b.pack(side="left")
+
+        lf = k.clear(right)
+        lf.pack(fill="x", padx=14, pady=(12, 4))
+        lab(lf, "Roll call list:", color=P["muted"]).pack(side="left")
+        self.list_v = tk.StringVar(value=self.cfg.get("rc_list", "Heard stations"))
+        self.list_cb = k.option(lf, ["Heard stations"], lambda v: self._list_changed(), width=130, variable=self.list_v)
+        self.list_cb.pack(side="left", padx=6)
+        btn(lf, "Import CSV", self.import_csv).pack(side="right")
+        self._list_values()
+        self.heard = KitList(k, right)
+        self.heard.box.configure(height=200)
+        self.heard.pack(fill="x", padx=14, pady=(0, 6))
+        self.heard.bind("<Double-Button-1>", self._pick_heard)
+        rb = k.clear(right)
+        rb.pack(fill="x", padx=14)
+        btn(rb, "Forget selected", self._forget).pack(side="left", padx=(0, 6))
+        btn(rb, "Move up", lambda: self._move(-1)).pack(side="left", padx=(0, 6))
+        btn(rb, "Move down", lambda: self._move(1)).pack(side="left")
+        lh = k.clear(right)
+        lh.pack(fill="x", padx=14, pady=(10, 4))
+        lab(lh, "Log", False, bold=True).pack(side="left")
+        btn(lh, "Report a problem", self.report_problem).pack(side="right")
+        self.log_t = k.textbox(right, 120)
+        self.log_t.configure(state="disabled", text_color=P["muted"])
+        self.log_t.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        self.heard_calls = getattr(self, "heard_calls", {})
+        self._draw_roster()
 
     def _build(self):
         tk, ttk = self.tk, self.ttk
@@ -7279,8 +7729,10 @@ class App:
                 _B.__init__(s2, master, **kw)
         ttk = type("T", (), {"Button": _TB, "Entry": ttk.Entry, "Label": ttk.Label, "Frame": ttk.Frame})
         ttk.Label(top, text="Call:").pack(side="left")
-        self.call_e = ttk.Entry(top, width=12)
-        self.call_e.pack(side="left", padx=4)
+        _po, _pi = self._panel(top, "ENTRY", 10, 3)
+        self.call_e = ttk.Entry(_pi, width=12)
+        self.call_e.pack()
+        _po.pack(side="left", padx=4)
         ttk.Button(top, text="Connect", command=self.connect).pack(side="left", padx=2)
         ttk.Button(top, text="Disconnect", command=lambda: self.cmd("disconnect", time.monotonic())).pack(side="left", padx=2)
         ttk.Button(top, text="Abort", command=lambda: self.cmd("abort", time.monotonic())).pack(side="left", padx=2)
@@ -7313,15 +7765,17 @@ class App:
                               padx=8, activebackground=PANEL, bd=0)
         self.lp_b.pack(side="right", padx=2)
         self.ch34_b = tk.Button(st, command=self.toggle_ch34, relief="flat", bd=0, padx=8,
-                                font=("Segoe UI", 9, "bold"), activebackground="#2c3038")
+                                font=("Segoe UI", 9, "bold"), activebackground=_cur_pal["HOVER"])
         self.ch34_b.pack(side="right", padx=2)
         self._ch34_look()
         self._net_look()
         self.freq_l = ttk.Label(st, text="", style="Dim.TLabel")
         self.freq_l.pack(side="right", padx=6)
         self.freq_v = tk.StringVar(value="")
-        self.freq_cb = ttk.Combobox(st, textvariable=self.freq_v, width=11, state="readonly")
-        self.freq_cb.pack(side="right", padx=(2, 0))
+        _po, _pi = self._panel(st, "ENTRY", 10, 3)
+        self.freq_cb = ttk.Combobox(_pi, textvariable=self.freq_v, width=11, state="readonly")
+        self.freq_cb.pack()
+        _po.pack(side="right", padx=(2, 0))
         self.freq_cb.bind("<<ComboboxSelected>>", lambda e: self._pick_freq())
         ttk.Label(st, text="Freq (MHz):", style="Dim.TLabel").pack(side="right")
         self._freq_values()
@@ -7329,9 +7783,6 @@ class App:
         self.js8_l.pack(side="right", padx=8)
         self.cpu_l = ttk.Label(st, text="", style="Dim.TLabel")
         self.cpu_l.pack(side="right", padx=6)
-        self.flamp_l = tk.Button(st, text="", bg=BG, fg="white", font=("Segoe UI", 9, "bold"), relief="flat",
-                                 bd=0, padx=8, activebackground="#c03028", command=self._flamp_release)
-        self.flamp_l.pack(side="left", padx=4)
         self.root.after(3000, self._cpu_tick)
         self.prog = ttk.Progressbar(st, length=180, mode="determinate")
         self.prog.pack(side="right", padx=10)
@@ -7343,21 +7794,23 @@ class App:
         self.drive_v = tk.DoubleVar(value=round(drive_level(self.cfg) * 100))
         self.drive_s = tk.Scale(dr, from_=0, to=100, orient="horizontal", length=240, variable=self.drive_v,
                                 showvalue=0, resolution=1, sliderlength=16, width=12, bd=0,
-                                highlightthickness=0, sliderrelief="flat", bg="#8a919c", troughcolor=ENTRY,
+                                highlightthickness=0, sliderrelief="flat", bg=_cur_pal["SLIDER"], troughcolor=ENTRY,
                                 activebackground=ACC, command=lambda v: self._drive_moved())
         self.drive_s.pack(side="left", padx=4)
         self.drive_l = ttk.Label(dr, text="", width=5)
         self.drive_l.pack(side="left")
         self.tune_b = tk.Button(dr, text="Tune", command=self.tune, relief="flat", bd=0, padx=10,
                                 font=("Segoe UI", 9, "bold"), bg=PANEL, fg=FG,
-                                activebackground="#2c3038", activeforeground=FG)
+                                activebackground=_cur_pal["HOVER"], activeforeground=FG)
         self.tune_b.pack(side="left", padx=(8, 2))
         ttk.Label(dr, text="Tune sends a steady 1500 Hz tone: set the drive so ALC barely moves.",
                   style="Dim.TLabel").pack(side="left", padx=6)
         self._drive_label()
 
-        self.wf_c = tk.Canvas(self.root, height=110, bg="black", highlightthickness=0)
-        self.wf_c.pack(fill="x", padx=6, pady=4)
+        _po, _pi = self._panel(self.root, "PANEL", 14, 5)
+        self.wf_c = tk.Canvas(_pi, height=110, bg="black", highlightthickness=0)
+        self.wf_c.pack(fill="x")
+        _po.pack(fill="x", padx=6, pady=4)
         self.wf_img = None
 
         mid = ttk.Frame(self.root)
@@ -7366,15 +7819,19 @@ class App:
         right.pack(side="right", fill="y", padx=(6, 0))
         left = ttk.Frame(mid)
         left.pack(side="left", fill="both", expand=True)
-        self.chat = tk.Text(left, bg=PANEL, fg=FG, insertbackground=FG, wrap="word", relief="flat",
+        _po, _pi = self._panel(left, "PANEL", 14, 8)
+        self.chat = tk.Text(_pi, bg=PANEL, fg=FG, insertbackground=FG, wrap="word", relief="flat", highlightthickness=0,
                             font=("Consolas", 11), state="disabled")
         self.chat.pack(fill="both", expand=True)
+        _po.pack(fill="both", expand=True)
         for tag, col in (("me", ACC), ("peer", BLUE), ("sys", DIM), ("err", RED), ("ok", GREEN)):
-            self.chat.tag_configure(tag, foreground=col)
+            self.chat.tag_config(tag, foreground=col)
         bot = ttk.Frame(self.root, padding=(6, 0))         # full width, under both panels (1.9.9)
         bot.pack(side="bottom", fill="x", pady=4, before=mid)
-        self.msg_e = ttk.Entry(bot, width=14)
-        self.msg_e.pack(side="left", fill="x", expand=True)
+        _po, _pi = self._panel(bot, "ENTRY", 10, 3)
+        self.msg_e = ttk.Entry(_pi, width=14)
+        self.msg_e.pack(fill="x", expand=True)
+        _po.pack(side="left", fill="x", expand=True)
         self.msg_e.bind("<Return>", lambda e: self.send())
         ttk.Button(bot, text="Send", command=self.send).pack(side="left", padx=2)
         ttk.Button(bot, text="New Message / Attach", command=self.compose).pack(side="left", padx=2)
@@ -7388,7 +7845,7 @@ class App:
         self.outbox_b.pack(side="left", padx=2)
         self.fwd_b = tk.Button(bot, text="Forward 0", command=self._fwd_click, relief="flat", bd=0, padx=8,
                                font=("Segoe UI", 9, "bold"), bg=PANEL, fg=DIM,
-                               activebackground="#2c3038", activeforeground=FG)
+                               activebackground=_cur_pal["HOVER"], activeforeground=FG)
         self.fwd_b.pack(side="left", padx=2)
         self.part_b = ttk.Button(bot, text="Partial files", command=self.partials_window)
         self.part_b.pack(side="left", padx=2)
@@ -7400,14 +7857,18 @@ class App:
         lf.pack(fill="x")
         ttk.Label(lf, text="Roll call list:", style="Dim.TLabel").pack(side="left")
         self.list_v = tk.StringVar(value=self.cfg.get("rc_list", "Heard stations"))
-        self.list_cb = ttk.Combobox(lf, textvariable=self.list_v, state="readonly", width=16)
-        self.list_cb.pack(side="left", padx=4)
+        _po, _pi = self._panel(lf, "ENTRY", 10, 3)
+        self.list_cb = ttk.Combobox(_pi, textvariable=self.list_v, state="readonly", width=16)
+        self.list_cb.pack()
+        _po.pack(side="left", padx=4)
         self.list_cb.bind("<<ComboboxSelected>>", lambda e: self._list_changed())
         ttk.Button(lf, text="Import CSV", command=self.import_csv).pack(side="right")
         self._list_values()
-        self.heard = tk.Listbox(right, bg=PANEL, fg=FG, selectbackground="#33373f", relief="flat",
-                                width=48, height=13, font=("Consolas", 10))
+        _po, _pi = self._panel(right, "PANEL", 14, 8)
+        self.heard = tk.Listbox(_pi, bg=PANEL, fg=FG, selectbackground=_cur_pal["SEL"], relief="flat",
+                                width=48, height=13, font=("Consolas", 10), highlightthickness=0)
         self.heard.pack(fill="x")
+        _po.pack(fill="x")
         self.heard.bind("<Double-Button-1>", self._pick_heard)
         rb = ttk.Frame(right)
         rb.pack(fill="x", pady=(2, 0))
@@ -7418,8 +7879,10 @@ class App:
         lh.pack(fill="x", pady=(6, 0))
         ttk.Label(lh, text="Log", style="Dim.TLabel").pack(side="left")
         ttk.Button(lh, text="Report a problem", style="Tool.TButton", command=self.report_problem).pack(side="right")
-        self.log_t = tk.Text(right, bg=PANEL, fg=DIM, relief="flat", width=48, font=("Consolas", 9), state="disabled")
+        _po, _pi = self._panel(right, "PANEL", 14, 8)
+        self.log_t = tk.Text(_pi, bg=PANEL, fg=DIM, relief="flat", highlightthickness=0, width=48, font=("Consolas", 9), state="disabled")
         self.log_t.pack(fill="both", expand=True)
+        _po.pack(fill="both", expand=True)
         self.heard_calls = {}
         self._draw_roster()
 
@@ -7476,9 +7939,9 @@ class App:
         self.cfg["state_dir"] = os.path.join(app_home(self.cfg), "state")
         self.engine = Engine(self.cfg, emit)
         self.engine.now_feed = time.monotonic()
-        self.engine.policy = lambda now: tx_check(self.cfg, getattr(self.driver, "dial", None),
-                                                  getattr(self.driver, "mode", None), self.attended(),
-                                                  span=self.engine.policy_span())
+        self.engine.policy = lambda now, span=None: tx_check(self.cfg, getattr(self.driver, "dial", None),
+                                                             getattr(self.driver, "mode", None), self.attended(),
+                                                             span=span or self.engine.policy_span())
         if sim_locked(self.cfg):
             self.cfg.update(audio_mode="lan", js8_enabled=False)
         cls = NetAudioDriver if self.cfg.get("audio_mode") == "lan" else AudioDriver
@@ -7529,7 +7992,11 @@ class App:
                     cmd()
             return run
         for label, cmd in buttons:
-            ttk.Button(bf, text=label, command=mk(cmd)).pack(side="left", padx=3)
+            if self.kit is not None:
+                self.kit.button(bf, label, mk(cmd), kind="accent" if label is buttons[0][0] else "plain",
+                                width=max(90, len(label) * 9 + 24), height=32).pack(side="left", padx=3)
+            else:
+                ttk.Button(bf, text=label, command=mk(cmd)).pack(side="left", padx=3)
         try:
             self.root.bell()
         except Exception:
@@ -7677,7 +8144,11 @@ class App:
                     cmd()
             return run
         for label, cmd in buttons:
-            ttk.Button(bf, text=label, command=mk(cmd)).pack(side="left", padx=3)
+            if self.kit is not None:
+                self.kit.button(bf, label, mk(cmd), kind="accent" if label is buttons[0][0] else "plain",
+                                width=max(90, len(label) * 9 + 24), height=32).pack(side="left", padx=3)
+            else:
+                ttk.Button(bf, text=label, command=mk(cmd)).pack(side="left", padx=3)
         end = time.monotonic() + (countdown[0] if countdown else (auto_close or 0))
 
         def tick():
@@ -7752,10 +8223,6 @@ class App:
                                          a.get("oid"), a.get("desc"), a.get("status")))
 
     # ---------------------------------------------------------- 1.9.7: channels, partial files, forms
-    def _flamp_release(self):
-        if self.engine is not None and self.engine.flamp_latched:
-            self.cmd("flamp_release", time.monotonic())
-
     def _ch34_look(self):
         on = bool(self.cfg.get("js8_channels"))
         self.ch34_b.configure(text="Ch 3-4 ON" if on else "Ch 3-4 OFF", bg="#2f6b3a" if on else PANEL,
@@ -7846,7 +8313,7 @@ class App:
         import subprocess
         exe = self._flmsg_exe()
         if not exe:
-            self.write("FLMSG not found - set its location in Settings > fldigi & FLMSG.", "err")
+            self.write("FLMSG not found - set its location in Settings > FLMSG.", "err")
             return
         try:
             subprocess.Popen([exe, path])
@@ -7898,7 +8365,7 @@ class App:
         ttk.Button(bf, text="Open in FLMSG", command=lambda: [self.open_in_flmsg(os.path.join(d, i))
                                                              for i in t.selection()[:1]]).pack(side="left")
         ttk.Label(bf, text="Send a form: New Message > attach the form file FLMSG saved." if rows else
-                  "No forms yet. Forms arrive over HFLink or from fldigi (Settings > fldigi & FLMSG).",
+                  "No forms yet. Forms arrive over HFLink.",
                   style="Dim.TLabel").pack(side="left", padx=10)
 
     def _fill_outbox(self, rows):
@@ -7946,6 +8413,14 @@ class App:
             tk.Label(f, text=rule, bg=BG, fg=FG, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(4, 0))
             ttk.Label(f, text=what, wraplength=640, justify="left").pack(anchor="w", padx=(12, 0))
         ttk.Button(f, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
+
+    def _emergency_go(self, js8=False):
+        """Yes to 'go into EMERGENCY mode?': on at once, until the operator ends it. In memory only.
+        HFLink's own waiting traffic goes by itself; a refused JS8Call command is sent now."""
+        self.cfg["emergency_until"] = -1
+        self._emg_look()
+        if js8:
+            self.cmd("js8_resend", time.monotonic())
 
     def emergency(self):
         """EMERGENCY override (1.9.10): a warning, then go. Kept in memory only - nothing is written to
@@ -8008,6 +8483,86 @@ class App:
             self.freq_l.configure(text="", foreground=DIM)
             if self.lan_l.winfo_ismapped():
                 self.lan_l.pack_forget()
+
+    def _panel(self, master, fill="PANEL", radius=14, pad=6):
+        """A rounded panel (or a plain frame in Low power mode): returns (outer, inner)."""
+        if not self._rounded:
+            f = self.tk.Frame(master, bg=_cur_pal.get(fill, fill))
+            return f, f
+        p = self.RP(master, fill=fill, radius=radius, pad=pad)
+        return p, p.inner
+
+    def _rebuild_ctk(self):
+        """Theme change with the kit: new colors, then the whole main window is built again (what's shown is kept)."""
+        keep = {}
+        for n in ("chat", "log_t"):
+            try:
+                keep[n] = self.__dict__[n].get("1.0", "end-1c")
+            except Exception:
+                pass
+        txt = {}
+        for n in ("status_l", "freq_l", "js8_l", "cpu_l", "outbox_b", "fwd_b", "ptt_l", "emg_l", "lan_l"):
+            try:
+                txt[n] = self.__dict__[n].cget("text")
+            except Exception:
+                pass
+        name = self.cfg.get("theme")
+        self.kit.set_theme(name if name in _kit_themes.THEMES else _kit_themes.DEFAULT)
+        call, msg = self.call_e.get(), self.msg_e.get()
+        self._build_ctk()
+        self.call_e.insert(0, call)
+        self.msg_e.insert(0, msg)
+        for n, t in keep.items():
+            w = self.__dict__[n]
+            w.configure(state="normal")
+            w.insert("end", t)
+            w.see("end")
+            w.configure(state="disabled")
+        for n, t in txt.items():
+            if t:
+                self.__dict__[n].configure(text=t)
+        self._emg_look()
+        self._lan_look()
+        self._draw_roster()
+
+    def apply_theme(self):
+        """Change the colors of everything that's open, right now (1.9.13)."""
+        remap = set_theme(self.cfg.get("theme"))
+        self._style()
+        if self.kit is not None:
+            self._rebuild_ctk()
+        else:
+            self.root.configure(bg=BG)
+        opts = ("background", "foreground", "activebackground", "activeforeground", "selectbackground",
+                "selectforeground", "troughcolor", "highlightbackground", "highlightcolor", "insertbackground",
+                "disabledforeground")
+
+        def walk(w):
+            if not w.winfo_class().startswith("T") or w.winfo_class() in ("Toplevel", "Text"):
+                for o in opts:
+                    try:
+                        v = str(w.cget(o)).lower()
+                    except Exception:
+                        continue
+                    if v in remap:
+                        try:
+                            w.configure(**{o: remap[v]})
+                        except Exception:
+                            pass
+            for c in w.winfo_children():
+                walk(c)
+            if hasattr(w, "_retheme"):
+                w._retheme(remap)
+        try:
+            if self.kit is None:
+                walk(self.root)
+            else:                      # the main window was rebuilt; recolor the open Settings / other windows
+                for w in self.root.winfo_children():
+                    if w.winfo_class() == "Toplevel":
+                        w.configure(bg=BG)
+                        walk(w)
+        except Exception:
+            pass
 
     def _restart(self):
         self._stop_driver()
@@ -8209,7 +8764,7 @@ class App:
         body.grid(row=2, column=1, sticky="nsew", pady=3)
         ttk.Label(f, text="Attachments:").grid(row=3, column=0, sticky="nw")
         att = tk.Listbox(f, bg=PANEL, fg=FG, relief="flat", height=5, font=("Consolas", 10),
-                         selectbackground="#33373f")
+                         selectbackground=_cur_pal["SEL"])
         att.grid(row=3, column=1, sticky="nsew", pady=3)
         info = ttk.Label(f, text="", style="Dim.TLabel")
         info.grid(row=5, column=1, sticky="w")
@@ -8398,6 +8953,8 @@ class App:
             self.heard.insert("end", "%2d %-8s %-7s %s %s %s" % (i + 1, c, nm, t, snr, m))
             if c == sel:
                 self.heard.selection_set(i)
+        if hasattr(self.heard, "refresh"):
+            self.heard.refresh()
 
     def import_csv(self):
         from tkinter import filedialog
@@ -8719,9 +9276,6 @@ class App:
                     self._fill_forward(kw)
                 elif ev == "partials":
                     self._fill_partials(kw["rows"])
-                elif ev == "flamp":
-                    self.flamp_l.configure(text=" TX OFF: FLAMP " if kw["on"] else "",
-                                           bg=RED if kw["on"] else BG)
                 elif ev == "fldigi":
                     self.write("fldigi %s" % ("connected (receive only)" if kw["connected"] else
                                               "not reachable - is it running with XML-RPC on?"), "sys")
@@ -8729,9 +9283,20 @@ class App:
                     self.write("Part of %s is still missing. Partial files > Get missing blocks when you're "
                                "ready (Network is OFF, so HFLink won't ask by itself)." % kw["name"], "sys")
                 elif ev == "tx_blocked":
-                    self._ask("blocked", "Can't transmit",
-                              "HFLink has traffic to send but is not allowed to transmit:\n\n%s" % kw["why"],
-                              [("Open Settings", self.settings), ("EMERGENCY...", self.emergency), ("OK", None)])
+                    why = kw["why"]
+                    if tx_block_is_band(why):
+                        # 1.9.12: out of band privileges: one question. Yes = EMERGENCY on right away
+                        # (until the operator ends it) and the traffic goes, with no second click.
+                        self._ask("blocked", "Outside your band privileges",
+                                  "You are about to transmit outside your band privileges.%s\n\n"
+                                  "Do you wish to go into EMERGENCY mode?\n\n"
+                                  "(EMERGENCY stays on until you press END EMERGENCY.)" % plain_where(why),
+                                  [("Yes", lambda j=bool(kw.get("js8")): self._emergency_go(j)), ("No", None)])
+                    else:
+                        self._ask("blocked", "Can't transmit",
+                                  "HFLink has traffic to send but is not allowed to transmit:\n\n%s" % why,
+                                  [("Open Settings", self.settings), ("EMERGENCY...", self.emergency),
+                                   ("OK", None)])
                 elif ev == "busy_wait":
                     self._ask("busy", "Channel busy",
                               "The frequency has been busy for %d seconds and your traffic is waiting.\n\n"
@@ -8765,9 +9330,9 @@ class App:
                     on = kw["on"]
                     self.tune_b.configure(text="STOP TUNE" if on else "Tune", bg=RED if on else PANEL,
                                           fg="white" if on else FG)
-                    self.ptt_l.configure(text=" TX " if on else " RX ", bg=RED if on else GREEN)
+                    self._ptt_set(on)
                 elif ev == "ptt":
-                    self.ptt_l.configure(text=" TX " if kw["on"] else " RX ", bg=RED if kw["on"] else GREEN)
+                    self._ptt_set(kw["on"])
                 elif ev == "status":
                     s = "%s" % kw["state"]
                     if kw["peer"]:
@@ -8922,17 +9487,13 @@ class App:
         g = (np.clip(v * 1.6 - 0.3, 0, 1) * 180).astype(np.uint8)
         b = (np.clip(v * 1.5, 0, 0.6) * 160).astype(np.uint8)
         img = np.stack([r, g, b], -1)
-        # channel edges: orange = main channel 2, blue = channel 1, green = channels 3-4 (when on),
-        # grey = channels FLAMP has paused
+        # channel edges: orange = main channel 2, blue = channel 1, green = channels 3-4 (when on)
         e = self.engine
         main = e.main_hz() if e is not None else MAIN_HZ
-        paused = set(CH_OFF) if (e is not None and e.flamp_latched) else set()
         for c, off in CH_OFF.items():
             if c in (3, 4) and not self.cfg.get("js8_channels"):
                 continue
             col = (208, 138, 46) if c == 2 else (70, 140, 230) if c == 1 else (70, 170, 90)
-            if c in paused:
-                col = (90, 90, 90)
             for f in (main + off - BW / 2, main + off + BW / 2):
                 if WF_LO <= f < WF_HI:
                     img[:, min(w - 1, int((f - WF_LO) / (WF_HI - WF_LO) * w))] = col
@@ -8987,10 +9548,7 @@ class App:
                       "a label may follow, e.g. 7.105 40m home, 14.105 20m)", "entry", None),
             "js8_channels": ("Use channels 3-4 (1800 / 2400 Hz, the JS8 area)", "combo", yesno),
             "slow_pc": ("Slower computer: listen on the main channel only", "combo", yesno),
-            "flamp_detect": ("FLAMP (MFSK32) heard: transmit OFF until I turn it on (or 10 min quiet)", "combo", yesno),
-            "flamp_hz": ("FLAMP center on the waterfall (Hz)", "entry", None),
-            "flamp_mode": ("FLAMP mode", "combo", ["MFSK32"]),
-            "flamp_override": ("While FLAMP is on: allow HFLink on channels 3-4", "combo", yesno),
+            "theme": ("Theme (colors)", "combo", list(THEMES)),
             "retries": ("Retries before giving up (1-5)", "combo", ["1", "2", "3", "4", "5"]),
             "partial_hours": ("Keep partial files (hours)", "entry", None),
             "fldigi_on": ("Listen to fldigi (receive only - FLMSG forms)", "combo", yesno),
@@ -9044,7 +9602,7 @@ class App:
             "net_port": ("LAN test: UDP port", "entry", None),
         }
         tabs = [
-            ("Station", ["call", "country", "license_class", "rx_dir", "low_power", "wf_smooth"]),
+            ("Station", ["call", "country", "license_class", "rx_dir", "low_power", "wf_smooth", "theme"]),
             ("Radio & Audio", ["audio_mode", "in_dev", "out_dev", "rate", "ptt", "flrig_host", "flrig_port",
                                "port", "txdelay", "freq_unknown"]),
             ("Frequencies", ["freqs"]),
@@ -9054,10 +9612,10 @@ class App:
                                       "ask_callout_qsy", "callout_after_missed"]),
             ("Station ID", ["id_interval_min", "id_at_end"]),
             ("Speed & Links", ["max_level", "start_level", "resp_timeout", "idle_disc_min", "max_hops", "retries"]),
-            ("Channels", ["js8_channels", "slow_pc", "flamp_detect", "flamp_hz", "flamp_mode"]),
+            ("Channels", ["js8_channels", "slow_pc"]),
             ("Network", ["wl_mode", "wl_extra", "share_files", "hold_hours", "partial_hours"]),
             ("Limits", ["lim_snr", "lim_time_min", "lim_size_kb", "lim_cool_min", "lim_duty"]),
-            ("fldigi & FLMSG", ["fldigi_on", "fldigi_host", "fldigi_port", "flmsg_path", "flmsg_copy"]),
+            ("FLMSG", ["flmsg_path", "flmsg_copy"]),
             ("LAN test", ["net_snr", "net_peers", "net_port"]),
         ]
         sim = bool(self.cfg.get("sim_lock"))
@@ -9198,9 +9756,12 @@ class App:
                     self.write("Settings: %s" % e, "err")
                     return
                 new["call"] = c
+                old_theme = self.cfg.get("theme")
                 self.cfg.clear()
                 self.cfg.update(new)
                 save_cfg(self.cfg)
+                if self.cfg.get("theme") != old_theme:
+                    self.apply_theme()
             win.destroy()
             if want_wizard[0] and save:
                 self.root.after(200, self.ptt_wizard)
@@ -9355,7 +9916,7 @@ class App:
                 heard=sorted([c, round(snr, 1), int(now - t)] for c, (t, snr) in e.heard.items()),
                 outbox=len(e.fwdq) + len(e.failed), forward_box=len(e.fwdbox), partial_files=len(e.partials),
                 limits={k: e.lim(k) for k in LIM_DEFAULTS}, duty_pct=round(e.duty(now), 1),
-                channels_rx=e.rx_channels(), pb_off=sorted(e.pb_off), flamp_latched=e.flamp_latched),
+                channels_rx=e.rx_channels(), pb_off=sorted(e.pb_off)),
                 indent=1))
         z.close()
 

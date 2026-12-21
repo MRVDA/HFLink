@@ -4,3 +4,4 @@ sounddevice
 reedsolo
 pyserial
 psutil
+customtkinter==5.2.2

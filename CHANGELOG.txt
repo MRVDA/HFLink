@@ -1,5 +1,33 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.13-dev  (2026-12-19)  Themes
+  - Main window rebuilt with the UVLink UI kit (CustomTkinter 5.2.2; ui_kit.py and themes.py added). Same one-screen layout and buttons. Without CustomTkinter the older look is used.
+  - Rounded look: buttons, entry boxes, dropdowns and the big panels (waterfall, messages, stations,
+    log) have rounded corners, like UVLink. Every button stays where it was. Low power mode turns the
+    waterfall off; the look stays.
+  - Settings > Station > *Theme*: ten dark, low-glare color themes in one list (Olive drab is the
+    default; also Desert, Maritime, Brass, Hunter green, Mahogany, Rose, Lavender dusk, Teal garden and
+    Night (red)). The change applies at once to every open window. Layout and buttons are unchanged.
+    EMERGENCY and the status colors stay the same in every theme.
+
+1.9.12-dev  (2026-12-19)  You decide when to transmit; JS8Call frequency check; fldigi link off
+  - FLAMP removed completely: no FLAMP detector, no "TX OFF: FLAMP" button or 10-minute lock, no
+    pausing of channels, no FLAMP settings (old settings files with them still load). HFLink never
+    stops the operator from transmitting. Normal listen-before-talk stays ("Transmit anyway" after
+    60 s), and so do Partial files, Get missing blocks, Get file and FLMSG.
+  - Fixed: a transmission through JS8Call outside the operator's band privileges was not stopped.
+    HFLink now runs the same frequency check for JS8Call as for its own signals, over 300-2700 Hz.
+    If it's blocked, nothing goes to JS8Call (the log says "Can't transmit through JS8Call").
+  - New pop-up when a transmission would be outside band privileges: "You are about to transmit
+    outside your band privileges. Your signal would be at X-Y MHz. Do you wish to go into EMERGENCY
+    mode?" Yes turns EMERGENCY on at once (until END EMERGENCY, memory only) and sends the traffic,
+    including the refused JS8Call command; No sends nothing. Mode and unknown-frequency blocks keep
+    the old pop-up.
+  - "Listen to fldigi" is turned off: HFLink no longer contacts fldigi at all (polling its XML-RPC
+    port twice a second could freeze fldigi). The setting is gone from Settings (an old "on" in the
+    settings file is ignored); the settings tab is now "FLMSG".
+  - Removed test_flamp_detect.py and test_flamp_engine.py; added test_js8gate.py.
+
 1.9.11-dev  (2026-12-18)  Get file: the requester calls the offers one at a time
   Update every station that shares files: Get file offers changed (1.9.10 holders answer an
   1.9.11 request, but offers from them can still collide).

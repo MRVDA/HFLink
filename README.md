@@ -28,7 +28,7 @@ HFLink is a free, open sound-card data mode with ARQ (automatic repeat request) 
 * **Error correction:** every frame is one block with a K=7 convolutional code and soft-decision Viterbi decoding, spread over the whole frame, header included, so a short fade can't take out the header. The preamble's tone pattern tells the receiver which kind of frame follows. A frame that fails is kept and combined with its repeat. Every 98-byte chunk carries its own CRC, so nothing damaged is ever shown or saved.
 * **ARQ with selective repeat:** each ACK lists which chunks of a frame arrived, so only the damaged chunks are sent again. The starting speed is set from the SNR of the connect exchange. The speed climbs after clean frames and drops when chunks are lost.
 * **Features (emcomm only, no CQ):** network relaying with Find (SNR-based path choice), group roster CSV import, Roll Call with assigned check-in slots, broadcast (unconnected) messages to a call or ALL, connected chat, file transfer (files are compressed automatically), and an automatic station ID every 10 minutes and on connect and disconnect.
-* **Waterfall:** dark theme, 300–2700 Hz, with the channel edges marked: orange = channel 2 (main), blue = channel 1, green = channels 3–4 when on, grey = channels paused for FLAMP.
+* **Waterfall:** dark theme, 300–2700 Hz, with the channel edges marked: orange = channel 2 (main), blue = channel 1, green = channels 3–4 when on.
 
 HFLink only talks to other HFLink stations (and to JS8Call users through its published JS8 commands). The full protocol is in `PROTOCOL.md` and `hflink.py`, so it is publicly documented as FCC 97.309 requires.
 
@@ -284,8 +284,17 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * No more waiting for JS8 periods (was up to 15 s). Find answers, Get file offers and missing-link offers now come within 4 s, best first; stations that hear a better answer start stay quiet.
 * Listen-before-talk ignores the faint false "maybe a signal" readings noise produces (it used to hold off about 12% of the time on a quiet band); inside a link every possible frame still counts.
 
-## FLAMP: transmit OFF (1.9.8)
-* When FLAMP (MFSK32 at 900 Hz, adjustable) is heard, HFLink turns **transmit OFF** and shows a red **TX OFF: FLAMP** button on the status bar. Transmit comes back on when you click it, or by itself after **10 minutes with nothing heard at 900 Hz**. FLAMP heard again later turns it off again.
+## Themes (1.9.13)
+* **Settings > Station > Theme** picks the colors: Olive drab (default), Desert, Maritime, Brass, Hunter green, Mahogany, Rose, Lavender dusk, Teal garden, or Night (red). All are dark and low-glare. The new colors show at once, with no restart. The main window now has the same look as UVLink (CustomTkinter 5.2.2, in `ui_kit.py` and `themes.py`): UVLink's rounded look: buttons, entry boxes, dropdowns and panels. The layout and every button's place are the same as before, all on one screen. Settings and the other windows keep the older, simpler look. If CustomTkinter isn't installed, HFLink still starts with the older look: run the installer again, or `pip install customtkinter==5.2.2`.
+
+## Transmitting is always your call (1.9.12)
+* HFLink never stops you from transmitting when you decide to. It listens first and waits for a clear channel; if the channel stays busy for 60 seconds, **Transmit anyway** lets you go ahead. It does not try to recognize other programs' signals, and nothing switches your transmitter off.
+
+## Transmitting through JS8Call: frequency check (1.9.12)
+* JS8Call transmits wherever your radio's dial is. Before HFLink sends anything through JS8Call (a roll call, a relay, a command), it runs the same frequency check it uses for its own signals, over the whole 300-2700 Hz span of the JS8 passband. If that is outside your band privileges, **nothing is sent to JS8Call**.
+* **Outside your band privileges:** a pop-up says: *You are about to transmit outside your band privileges. Your signal would be at X-Y MHz. Do you wish to go into EMERGENCY mode? (EMERGENCY stays on until you press END EMERGENCY.)* **Yes** turns EMERGENCY on at once and sends the traffic right away (including the JS8 command that was just refused, if it was refused in the last 2 minutes). **No** sends nothing. The same pop-up appears when HFLink's own signals would fall outside your privileges. It's one question, with no second window.
+* If the radio's mode is wrong or HFLink can't read the dial, the older pop-up (with Open Settings / EMERGENCY... / OK) is shown instead.
+* EMERGENCY stays in memory only: it is never saved or logged, and it ends when you press END EMERGENCY or restart HFLink.
 
 ## Channels (1.9.7)
 * **Every channel listens before it transmits**, so HFLink never keys up on top of anyone, on any channel.
@@ -296,15 +305,10 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * **Retries:** Settings > Speed & Links > *Retries* (default 3, up to 5).
 * **Resource use:** the status bar shows HFLink's real CPU and memory use, measured by the computer (needs the `psutil` package, installed by the installer). Four channels cost about 4 MB of memory and under 10% of one CPU core in tests.
 
-## FLAMP detection (1.9.7)
-* HFLink recognizes **FLAMP / fldigi MFSK32** on its spot (900 Hz by default; Settings > Channels > *FLAMP center*, change it if your group moves it) within about 4 seconds at +6 to −3 dB (about 12 s at −6 dB). Listen-before-transmit covers the first seconds and anything weaker. What happens then: see *FLAMP: transmit OFF* above.
-* Tested against HFLink, JS8Call, PSK31, CW and Olivia at the same spot: none of them was mistaken for FLAMP.
-
-## FLMSG forms and fldigi (1.9.7)
+## FLMSG forms
 * **Over HFLink:** attach the form file FLMSG saved (ICS-213, radiogram, your group's custom forms) to a New Message. HFLink carries it with full error correction, relays it and holds it for pickup like any other message. It arrives exact (simulator: 2 minutes at −3 dB, direct or through a relay).
-* **Forms** (bottom bar) lists the FLMSG forms in Received files, with **Open in FLMSG**. Settings > fldigi & FLMSG > *Also copy received forms to FLMSG's folder* puts a wrapped copy in NBEMS.files/WRAP/recv as well.
-* **From fldigi (receive only):** Settings > fldigi & FLMSG > *Listen to fldigi*. HFLink reads what fldigi has copied through fldigi's XML-RPC port (7362) and **never changes fldigi's settings**, so FLAMP and FLMSG keep running beside it. A form is saved only when its checksum (the same one FLMSG uses) is good. If every copy heard is damaged, HFLink lines the copies up and rebuilds the form when the checksum confirms it (simulator: 2 copies 92%, 3 copies 98% at light copy errors; never a wrong form).
-* **FLAMP blocks** (copying FLAMP files through fldigi and filling their missing blocks) are planned but not in this version.
+* **Forms** (bottom bar) lists the FLMSG forms in Received files, with **Open in FLMSG**. Settings > FLMSG > *Also copy received forms to FLMSG's folder* puts a wrapped copy in NBEMS.files/WRAP/recv as well.
+* **From fldigi:** turned off in 1.9.12. Reading fldigi's XML-RPC port could freeze fldigi, so HFLink no longer contacts fldigi at all. It will come back once there is a safe way to do it.
 
 ## Partial files: every station keeps the blocks it hears (1.9.7)
 * Any HFLink station that hears a Get file transfer keeps every good block, even when the file isn't for it, and saves the whole file when it has all of them (receive only, it never keys up for this).

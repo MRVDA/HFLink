@@ -177,7 +177,7 @@ These ride inside a normal ARQ link as small application messages (the first byt
 * **Calling channel:** CONREQ goes on channel 2 unless session frames of another link were decoded there in the last 20 s; then the next channel in the order 1, 3, 4.
 * **Network OFF:** no frame is sent without an operator action, except replies to a station that calls this station by name (CONREQ to it, FIND for its call) and the link itself once it is up.
 
-## 8c. Channels, FLAMP, partial files, FLMSG (1.9.7)
+## 8c. Channels, partial files, FLMSG (1.9.7)
 
 * **Channel plan:** four 500 Hz channels; centers are the main channel's center plus -600, 0, +600, +1200 Hz.
   Main = 1200 Hz, so channels sit at 600 / 1200 / 1800 / 2400 Hz (350-2650 Hz in all). Frames are the same on
@@ -192,9 +192,6 @@ These ride inside a normal ARQ link as small application messages (the first byt
 * **Turn order** (no airtime): with 4+ stations heard in the last 120 s, the wait after the channel clears is
   1.0 s + 1.5 s x place in line, where the line is the imported group roster order of the stations heard
   (plus us), rotated by floor(wall clock / 15 s), guests after members; EMERGENCY waits 0.3-0.8 s.
-* **FLAMP:** MFSK32 detection on the configured spot (32 ms FFT windows, 8 s look: single tone in most
-  windows, >= 12 of 16 tone positions used, no tones off the grid, no dominant steady tone). While heard and
-  for 60 s after: no transmission (or, with the override, only channels that don't overlap FLAMP's +-320 Hz).
 * **Partial files:** stations record FREQ (name, id), the first FHAVE (size, checksum), FILL (frame sid -> id)
   and keep FDATA blocks of that sid; the file is saved when all blocks are present and its SHA-1 check
   matches. A Get file whose offer matches a partial file's checksum starts with those blocks filled in.

@@ -20,7 +20,7 @@ It uses a narrow signal (500 Hz), so it's friendly to the band and other operato
 * An HF radio with a data/USB-D mode and a sound card connection (built in, like the FT-991A's USB, or an interface like a SignaLink).
 * **flrig**, to control the radio (frequency and PTT).
 * A computer with Windows 10/11, macOS or Linux, and Python 3.11.
-* Optional: **JS8Call** (for JS8 features), **fldigi** and **FLMSG** (for forms).
+* Optional: **JS8Call** (for JS8 features), **FLMSG** (for forms).
 
 ## Install and start
 
@@ -55,7 +55,10 @@ To update later: **Settings > Install update**, and pick the new zip. Your setti
 * **It listens before it talks.** It never transmits on top of another station.
 * **It's quick.** On a quiet channel it keys up right away when you press a button. If someone is talking, it waits for them, then a few seconds at most.
 * **It stays quiet.** It only transmits to move traffic someone asked for. A Call Out heard by ten stations doesn't make ten radios answer. If one of them holds traffic for you, it sends it within a few seconds.
-* **FLAMP rule:** when HFLink hears FLAMP (MFSK32 at 900 Hz), it **turns its transmitter off**, because a net is likely running. A red **TX OFF: FLAMP** button shows on the screen. Click it to turn transmit back on, or it turns back on by itself after 10 minutes with nothing heard at 900 Hz.
+* **You decide.** HFLink listens first and waits for a clear channel, but it never stops you from transmitting. After 60 seconds of a busy channel, **Transmit anyway** lets you go.
+* **Through JS8Call:** HFLink checks that the frequency is inside your band privileges before sending anything to JS8Call. If it isn't, nothing is sent, and a pop-up asks whether to go into EMERGENCY mode (Yes sends it at once; No sends nothing).
+
+* **Colors:** Settings > Station > Theme has ten dark, low-glare color themes.
 
 ## Network OFF: HFLink asks first
 
@@ -108,7 +111,6 @@ Two transfers can run at the same time on different channels. If your radio's fi
 
 * **To send a form:** make it in FLMSG, save it, then attach the saved file to a New Message. It arrives exact.
 * **Forms you receive** are listed under **Forms**, with **Open in FLMSG**.
-* HFLink can also listen to **fldigi** (read only) and save FLMSG forms it copies there. It checks each form, and can rebuild a damaged one from repeated copies.
 
 ## Practice without a radio
 

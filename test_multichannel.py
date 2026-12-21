@@ -57,8 +57,6 @@ def parallel_sessions(snr=8):
     check("two transfers at once, both delivered", both, "%.0f s, channels %s" % (
         t_both, {k: H.CH_NAMES[v] for k, v in chs.items()}))
     check("second transfer moved to another channel", len(set(chs.values())) == 2, str(chs))
-    latched = [c for c in calls if any(e == "flamp" and k.get("on") for e, k in ms.ev[c])]
-    check("two HFLink links at once are not taken for FLAMP", not latched, str(latched))
     # one alone, for comparison
     ms1 = S.MultiSim(calls[:2], snr, seed=12)
     ms1.st["W7QQQ"]._hear("W7BBB", snr, 0)
