@@ -4,7 +4,7 @@
 
 ## What is HFLink?
 
-HFLink is a program that lets ham radio stations send **messages, files and forms to each other over HF radio**, with no internet. It was made for your group's emergency communications.
+HFLink is a program that lets ham radio stations send **messages, files and forms to each other over HF radio**, with no internet. It was made for emergency communications.
 
 Think of it like email over the radio:
 
@@ -129,4 +129,3 @@ Two transfers can run at the same time on different channels. If your radio's fi
 * Check that flrig is running and the radio is in USB-D/DATA mode.
 * Make sure your sound card is set for both input and output in Settings.
 * Click **Report a problem**, write a few lines, save the zip, and send it to K7VDA on Telegram.
-* Or ask in your group.
