@@ -46,7 +46,7 @@ def modem_sweep(trials=12):
                 h+=a; p+=b
                 if e is not None: est.append(e)
             line.append("%+d:%d/%d%s" % (snr, p, h, "(est %+.0f)"%np.mean(est) if est and lvl==1 else ""))
-        print("SL%d %5.1fs  " % (lvl, H.frame_airtime(lvl, plen)), " ".join(line), flush=True)
+        print("HF%d %5.1fs  " % (lvl, H.frame_airtime(lvl, plen)), " ".join(line), flush=True)
 
 def false_alarm(seconds=60):
     rng = np.random.default_rng(2); r = H.Receiver(); n=0
@@ -230,7 +230,7 @@ def throughput_test(snr, nbytes=2000, multipath=False, limit=3000):
         lv = [k['lvl'] for k in s.events('A', 'tx_frame') if k['type'] == 'DATA']
         top = max(set(lv), key=lv.count) if lv else 0
         dt = s.t - t0
-        print("%+3d dB %s: %5d bytes in %4.0f s = %4.0f bps net  (%s; mostly SL%d)" % (
+        print("%+3d dB %s: %5d bytes in %4.0f s = %4.0f bps net  (%s; mostly HF%d)" % (
             snr, "echo " if multipath else "clean", nbytes, dt, nbytes * 8 / dt if ok else 0,
             "OK" if ok else "FAILED", top), flush=True)
     finally:

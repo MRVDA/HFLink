@@ -1,5 +1,31 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.14-dev  (2026-12-21)  Interface
+  - Connected sign: a banner under the buttons shows CONNECTED to <call> (channel, SNR, speed level,
+    time connected, sending progress), or Not connected. The window title (and the taskbar) says
+    CONNECTED <call> too. It shows for every link, also the ones HFLink makes by itself.
+  - Connect and Disconnect are one button: Connect when idle, Disconnect (red) while linked. Abort stays.
+  - Frequency table (Edit next to the Freq dropdown, or Settings > Frequencies...): Frequency and
+    Description, Add, Change, Delete, Move up/down, Save. The dropdown shows "7.1125  40m home".
+    Frequencies may be written 7.1125, 7112.5 (kHz) or 7.112.5; one HFLink can't read is named in
+    the log instead of nothing happening. An older comma list in the settings is read as before.
+  - Tune: no Yes/No any more - pressing Tune tunes.
+  - Broadcast with nothing typed opens a small window (To: ALL or a callsign, Message).
+  - JS8 relay window: Show = JS8Call heard stations (every station JS8Call decodes) or JS8Call
+    stations using HFLink. Relays are listed strongest first with their SNR. Picking a station that
+    only uses HFLink offers to send it as an HFLink message instead. JS8-only stations are used for
+    this window and the waterfall only - never for Stations heard or paths.
+  - Waterfall markers: frequency scale, channel labels, callsign tags with SNR (HFLink stations, and
+    JS8 stations in blue), and a red arrow under the channel HFLink will transmit on. Settings >
+    Station > Waterfall markers turns them off.
+  - New Message shows an estimate (time on the air, time to reach the station, sessions, cooldowns,
+    hops). Sends estimated over 8 minutes ask first (Settings > Limits > Ask before sends longer than:
+    Off, 5, 8, 15, 30 min). Estimates come from the measured SNR and are rough.
+  - Stations heard shows where each reading came from: (HFL) = HFLink's own modem, (JS8) = an HFLink
+    command heard through JS8Call. An HFLink reading from the last 30 min is never replaced by a JS8 one.
+  - New defaults for new installs: cooldown 5 min (was 10), max file size 5 KB (was 10; 10 and 20 KB
+    are still in the list). Existing stations keep what their settings say.
+
 1.9.13-dev  (2026-12-19)  Themes
   - Main window rebuilt with the UVLink UI kit (CustomTkinter 5.2.2; ui_kit.py and themes.py added). Same one-screen layout and buttons. Without CustomTkinter the older look is used.
   - Rounded look: buttons, entry boxes, dropdowns and the big panels (waterfall, messages, stations,

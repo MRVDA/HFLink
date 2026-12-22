@@ -40,7 +40,7 @@ To update later: **Settings > Install update**, and pick the new zip. Your setti
 | **HFL? Roll Call** | Net control asks everyone to check in. Stations answer 7 at a time. |
 | **Find** | Looks for a station and the best path to it. |
 | **Get file** | Asks the net for a file. Up to 4 stations can send it at once. |
-| **Connect / Disconnect** | Manual connection, if you want one. |
+| **Connect** | Manual connection, if you want one. It turns into a red **Disconnect** while you're linked, and a green **CONNECTED** banner shows who you're connected to. |
 | **EMERGENCY** | Marks emergency traffic. It goes first. |
 | **Network ON / OFF** | ON: your station helps the net by itself (answers roll calls, relays, delivers). OFF: **nothing goes out unless you press something**; HFLink asks you with a small pop-up instead. |
 | **Forward (red number)** | Traffic other stations sent through you, waiting for you to click Forward (when Network is OFF). While file traffic is resting (cooldown), it counts down; click it to send now anyway. |
@@ -78,8 +78,8 @@ Long data runs heat up a radio's final amplifier. **Settings > Limits** (also in
 |---|---|
 | Minimum signal for sending files | -5 dB |
 | Longest time sending one file | 7 minutes |
-| Biggest file | 10 KB |
-| Rest between file transfers | 10 minutes |
+| Biggest file | 5 KB |
+| Rest between file transfers | 5 minutes |
 | Most time transmitting in any 10 minutes | 50% |
 
 Texts, Call Outs, check-ins and EMERGENCY are never held back. Only files wait.

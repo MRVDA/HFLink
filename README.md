@@ -192,7 +192,7 @@ Click **Low power** (top right) on PCs that struggle, such as a laptop also runn
 Keyboard-to-keyboard chat stays in JS8Call and your other programs.
 
 ## Frequencies and bands
-Enter your HFLink frequencies in Settings (MHz, separated by commas, e.g. `7.115, 3.585, 14.105`) and pick one from the **Freq** dropdown on the main window: HFLink tunes the radio through flrig. It also follows the radio when you change frequency there.
+Keep your HFLink frequencies in the **frequency table** (**Edit** next to the **Freq** dropdown, or Settings > **Frequencies...**): each row is a frequency and a description, with Add, Change, Delete, Move up/down and Save. Write a frequency as `7.1125`, `7112.5` (kHz) or `7.112.5`. Pick one from the **Freq** dropdown on the main window (it shows `7.1125  40m home`): HFLink tunes the radio through flrig and says so in the log. It also follows the radio when you change frequency there.
 
 **Stations heard is kept per band.** A station heard on 40 m doesn't count on 20 m: propagation differs by band and time of day, and distance alone says little (20 m works long-haul by day and dies at night; 80 m at night and 40 m by day are regional). When you change bands, HFLink switches to that band's list.
 
@@ -231,7 +231,7 @@ How long it takes, and how weak a signal works (from simulation):
 * Names and regions show up next to callsigns in check-ins and messages.
 
 ## Sending messages and files (no manual connect)
-* **New Message / Attach** opens a message window with To, Subject, the message text and **Attach files...** (up to your file size limit, 10 KB by default - see Limits). Press **Send** and you're done. HFLink queues it, connects to the station by itself (directly, or through relays if it can't hear it), delivers the message with its attachments, and disconnects.
+* **New Message / Attach** opens a message window with To, Subject, the message text and **Attach files...** (up to your file size limit, 5 KB by default - see Limits). Under the message it shows an estimate: time on the air, time to reach the station (with hops, sessions and cooldowns). A send estimated over 8 minutes asks first (Settings > Limits). Press **Send** and you're done. HFLink queues it, connects to the station by itself (directly, or through relays if it can't hear it), delivers the message with its attachments, and disconnects.
 * The quick box at the bottom works the same way: type a callsign in the Call box, type a line, and press **Send**. If you're already connected to someone, Send is normal live chat.
 * The receiving station sees the message with sender, relay path and subject. Attachments are saved automatically. **Received files** opens that folder.
 * The chat shows "Delivered: ..." when the station has it, or "Handed to relay X: ..." when a relay is carrying it onward.
@@ -252,8 +252,9 @@ The optional automatic Call Out timer becomes a reminder pop-up.
 |---|---|---|
 | Minimum SNR for sending files | −5 dB | −10 to 0 dB |
 | Max time per file (per connection) | 7 min | 3 to 15 min |
-| Max file size (sending, relaying, receiving, Get file) | 10 KB | 2 to 50 KB |
-| Cooldown between file transfers | 10 min | Off, 2, 5, 10, 15, 30 min |
+| Max file size (sending, relaying, receiving, Get file) | 5 KB | 2 to 50 KB |
+| Cooldown between file transfers | 5 min | Off, 2, 5, 10, 15, 30 min |
+| Ask before sends longer than | 8 min | Off, 5, 8, 15, 30 min |
 | TX duty limit (time on the air in any 10 minutes) | 50 % | Off, 30, 50, 75 % |
 
 * Short texts, ACKs, Call Outs, check-ins and EMERGENCY are never held back. Only file sending waits.
@@ -347,14 +348,17 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * **Audio devices:** the list shows only devices that are plugged in and working, with the system default first. If you plug in a radio or USB sound card while Settings is open, press **Refresh audio devices**. Devices are saved by name, so it still finds your radio's codec if Windows renumbers devices.
 * **Audio input / output:** the radio's USB audio codec. 48000 Hz works on almost every sound card.
 * **Settings are in tabs:** Station, Radio & Audio, Frequencies, JS8Call, Roll call & Call Out, Station ID, Speed & Links, LAN test. Saving Settings keeps Stations heard, links and the Outbox.
-* **TX drive (main window):** the **TX drive** slider under the status bar changes the audio level live, even in the middle of a transmission, and is remembered **per band**. **Tune** sends a steady 1500 Hz tone (30 s at most, click again to stop; only where you may transmit): set the radio's power to what you want (e.g. 35 W), then raise the drive until the power just gets there with **little or no ALC**. During fast transfers (HF4–HF8) the power meter reads lower than on Tune because of the signal's peaks; that's normal, don't turn it up. 16QAM/64QAM need a clean, linear transmitter (no ALC action, no speech processor).
+* **TX drive (main window):** the **TX drive** slider under the status bar changes the audio level live, even in the middle of a transmission, and is remembered **per band**. **Tune** sends a steady 1500 Hz tone straight away, with no Yes/No (30 s at most, click again to stop; only where you may transmit): set the radio's power to what you want (e.g. 35 W), then raise the drive until the power just gets there with **little or no ALC**. During fast transfers (HF4–HF8) the power meter reads lower than on Tune because of the signal's peaks; that's normal, don't turn it up. 16QAM/64QAM need a clean, linear transmitter (no ALC action, no speech processor).
 * **Max speed level:** lower it (e.g. to 5) if the band is poor or your radio's ALC/linearity can't handle 64QAM cleanly.
 * **Response timeout:** default 5 s. Raise it if you use a long TX delay or a slow PTT.
 * Settings are saved in `~/.hflink.json`. Received files go to `~/HFLink/received`.
 
 ## Operating
 * Every HFLink station you decode (connections, roll calls, HFL? answers, Call Outs, searches, broadcasts, even traffic between other stations) is listed under "Stations heard" for the band you're on. Double-click a call to put it in the Call box.
-* **Connect / Disconnect** are only needed for live keyboard chat. Messages and files don't need them (see above). **Broadcast** sends a one-way message to the call in the Call box, or to ALL if it's empty.
+* **Connect** (one button: it turns into a red **Disconnect** while linked) is only needed for live keyboard chat. Messages and files don't need it (see above). While any link is up, a green **CONNECTED to <call>** banner shows the channel, SNR, speed level, time connected and progress, and the window title says CONNECTED too. **Broadcast** sends a one-way message to the call in the Call box, or to ALL if it's empty; with nothing typed it opens a small To / Message window.
+* **Waterfall markers:** a frequency scale, channel labels, callsign tags with SNR (JS8 stations in blue) and a red arrow under the channel HFLink will transmit on. Settings > Station > Waterfall markers turns them off.
+* **Stations heard** marks each reading **(HFL)** (HFLink's own modem) or **(JS8)** (an HFLink command heard through JS8Call). HFLink's own reading wins.
+* **JS8 relay window:** *Show* picks JS8Call heard stations (everything JS8Call decodes) or only JS8Call stations using HFLink, strongest first. A station that only uses HFLink is offered as an HFLink message instead.
 * The link disconnects after 15 minutes with no traffic (you can change this in Settings).
 
 ## Testing without a radio

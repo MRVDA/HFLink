@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.13-dev"
+VERSION = "1.9.14-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -193,7 +193,8 @@ JS8_DECIDE_S = 20.0         # the same through JS8Call (its answers come on 15 s
 ROUTE_FRESH = 3600
 FWD_RETRIES = 3
 # 1.9.9 limits (Settings > Limits, also in the New Message window); the operator sets each one
-LIM_DEFAULTS = dict(lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=10.0, lim_cool_min=10.0, lim_duty=50.0)
+LIM_DEFAULTS = dict(lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=5.0, lim_cool_min=5.0, lim_duty=50.0)
+ASK_LONG_CHOICES = [0, 5, 8, 15, 30]   # 1.9.14: ask before sends longer than this (min, 0 = never)
 LIM_CHOICES = dict(lim_snr=[-10, -8, -6, -5, -4, -3, -2, 0], lim_time_min=[3, 5, 7, 10, 12, 15],
                    lim_size_kb=[2, 5, 10, 20, 30, 50], lim_cool_min=[0, 2, 5, 10, 15, 30],
                    lim_duty=[0, 30, 50, 75])
@@ -1889,7 +1890,7 @@ class Engine:
         return int(self.cfg.get("max_level", NLEVELS))
 
     def status(self):
-        return dict(state=self.state, peer=self.peer, level=self.tx_level,
+        return dict(state=self.state, peer=self.peer, level=self.tx_level, ch=getattr(self, "sess_ch", 2),
                     snr=self.link_snr, busy=self.channel_busy(), queued=len(self.msgq) + (1 if self.cur else 0) + len(self.fwdq),
                     network=self.network_on)
 
@@ -2167,10 +2168,24 @@ class Engine:
         if old is not None:
             self.emit("log", text="Band %s: using Stations heard for %s (%d stations)" % (band, band, len(self.heard)))
 
-    def _hear(self, call, snr, now):
-        """Every properly decoded HFLink transmission lands here (whoever it was meant for)."""
+    def _hear(self, call, snr, now, ch=None, src="HFL"):
+        """Every properly decoded HFLink transmission lands here (whoever it was meant for).
+        1.9.14: src = HFL (HFLink's own modem) or JS8 (an HFLink command heard through JS8Call).
+        HFLink's own reading wins: a JS8 report doesn't replace an HFL one from the last 30 min."""
         call = valid_call(call or "")
         if call and call != self.mycall:
+            self.heard_src = getattr(self, "heard_src", {})
+            self.marks = getattr(self, "marks", {})
+            if src == "HFL":
+                self.hfl_heard = getattr(self, "hfl_heard", {})
+                self.hfl_heard[call] = (snr, now)
+                if ch in CH_OFF:
+                    self.marks[call] = ("HFL", snr, now, self.main_hz() + CH_OFF[ch])
+            else:
+                hf = getattr(self, "hfl_heard", {}).get(call)
+                if hf is not None and now - hf[1] < 1800:
+                    return
+            self.heard_src[call] = src
             self.heard[call] = (now, snr)
             self.links[(call, self.mycall)] = (snr, now)
             if call not in self.roster:
@@ -2178,7 +2193,7 @@ class Engine:
             last = self._station_emit.get(call)
             if last is None or now - last > 5:
                 self._station_emit[call] = now
-                self.emit("station", call=call, snr=snr, text="")
+                self.emit("station", call=call, snr=snr, text="", src=src)
 
     def seed_heard(self, entries, now):
         """Load a Stations heard list (e.g. from the Virtual Net): [(call, snr, seconds ago)] and
@@ -2683,7 +2698,7 @@ class Engine:
         for i, (c, snr) in enumerate(hp):       # learn links from the search itself
             self._link(calls[i], c, snr, now)
         sender = calls[-1]
-        self._hear(sender, f.snr, now)
+        self._hear(sender, f.snr, now, ch=getattr(f, "ch", None))
         if orig == self.mycall:
             return
         if qid in self.seen_q:
@@ -2745,7 +2760,7 @@ class Engine:
             tsnr = float(tsnr)
         except ValueError:
             return
-        self._hear(frm, f.snr, now)
+        self._hear(frm, f.snr, now, ch=getattr(f, "ch", None))
         hp = parse_hops(route)
         calls = [orig] + [c for c, _ in hp] + [target]
         snrs = [x for _, x in hp] + [tsnr]
@@ -3444,7 +3459,7 @@ class Engine:
             return
         if t == T_FREQ and len(parts) >= 3:
             req, name, qid = parts[0].upper(), parts[1], parts[2]
-            self._hear(req, f.snr, now)
+            self._hear(req, f.snr, now, ch=getattr(f, "ch", None))
             if req == self.mycall or not self.cfg.get("share_files", True) or self.state != "idle" \
                     or not self.allowed(req):
                 return
@@ -3503,7 +3518,7 @@ class Engine:
             except ValueError:
                 return
             h = h.upper()
-            self._hear(h, f.snr, now)
+            self._hear(h, f.snr, now, ch=getattr(f, "ch", None))
             fl = self.fill
             if fl and fl["stage"] == "ask" and qid == fl["qid"] and (req is None or req.upper() == self.mycall):
                 if not any(o["call"] == h for o in fl["offers"]):
@@ -3541,7 +3556,7 @@ class Engine:
                             self._offer_go(sv, now, random.uniform(0, 0.3), again=True, aux=a)
         elif t == T_FILL and len(parts) >= 2:
             req, qid = parts[0].upper(), parts[1]
-            self._hear(req, f.snr, now)
+            self._hear(req, f.snr, now, ch=getattr(f, "ch", None))
             if self.offer_tx is not None and self.offer_tx["qid"] == qid:
                 self.offer_tx = None                      # the transfer has started
             sv = self.serve.get(qid)
@@ -4288,12 +4303,12 @@ class Engine:
         t = f.type
         if t == T_NOTE and ok:
             frm, _, txt = f.payload.decode("utf-8", "replace").partition("|")
-            self._hear(frm, f.snr, now)
+            self._hear(frm, f.snr, now, ch=getattr(f, "ch", None))
             self._on_notes(frm, parse_notes(txt.split()), f.snr, now)
             return
         if t == T_PICKUP and ok:
             req, _, holder = f.payload.decode("utf-8", "replace").partition("|")
-            self._hear(req, f.snr, now)
+            self._hear(req, f.snr, now, ch=getattr(f, "ch", None))
             if valid_call(holder) == self.mycall:
                 self._on_pickup(req, now)
             return
@@ -4309,7 +4324,7 @@ class Engine:
             return
         if ok and t in (T_ROLLCALL, T_ID, T_UNPROTO, T_CONREQ, T_CONACK, T_DISC, T_DISCACK, T_ROLLACK):
             try:
-                self._hear(re_call(f.payload), f.snr, now)
+                self._hear(re_call(f.payload), f.snr, now, ch=getattr(f, "ch", None))
             except Exception:
                 pass
         if t == T_ID and ok:
@@ -4382,7 +4397,7 @@ class Engine:
             return                          # our session is on another channel
         self.last_activity = now
         self.link_snr = f.snr
-        self._hear(self.peer, f.snr, now)
+        self._hear(self.peer, f.snr, now, ch=getattr(f, "ch", None))
         if t in (T_CONACK, T_ACK, T_DATA) and ok:
             # the peer decoded what we sent: the link works both ways right now
             self.links[(self.mycall, self.peer)] = (f.snr, now)
@@ -4542,7 +4557,7 @@ class Engine:
         t0 = now + gap
         self.rc_calls = set(roster) | {ncs}
         self.hidden_rc = None
-        self._hear(ncs, f.snr, now)
+        self._hear(ncs, f.snr, now, ch=getattr(f, "ch", None))
         if self.state == "idle":
             # listen to everyone's check-ins and SNR reports (cheap: ~10 ms per group)
             self.rc_seen = set()
@@ -4726,6 +4741,10 @@ class Engine:
         j = self.js8
         if j is None:
             return
+        sp = getattr(j, "spots", None)
+        while sp:
+            s = sp.popleft()
+            self._js8_heard_note(s.get("frm"), s.get("snr"), s.get("offset"), now)
         while j.inbox:
             try:
                 self._js8_msg(j.inbox.popleft(), now)
@@ -4740,6 +4759,73 @@ class Engine:
             self.js8_hidden = None
             self.cmd_callout(now, why="heard HFL? answers without hearing the HFL? itself")
 
+    def _js8_heard_note(self, call, snr, offset, now):
+        """1.9.14: every station JS8Call decodes, for the JS8 relay window and waterfall tags only.
+        These never go into Stations heard or paths ("HFLink is all HFLink cares about")."""
+        call = valid_call(call or "")
+        if not call or call == self.mycall:
+            return
+        try:
+            snr = float(snr or 0)
+        except (TypeError, ValueError):
+            snr = 0.0
+        try:
+            hz = float(offset) if offset is not None else None
+        except (TypeError, ValueError):
+            hz = None
+        self.js8_heard = getattr(self, "js8_heard", {})
+        self.js8_heard[call] = (snr, now, hz)
+        if hz is not None:
+            self.marks = getattr(self, "marks", {})
+            self.marks["JS8:" + call] = ("JS8", snr, now, hz, call)
+
+    def js8_heard_rows(self, now, hfl_only=False, max_age=24 * 3600):
+        """[(call, snr, seconds ago)] of JS8Call stations heard, strongest first. hfl_only = only
+        stations heard sending HFLink commands through JS8Call."""
+        src = getattr(self, "js8_hfl", {}) if hfl_only else dict(getattr(self, "js8_heard", {}))
+        if not hfl_only:
+            for c, v in getattr(self, "js8_hfl", {}).items():
+                if c not in src or src[c][1] < v[1]:
+                    src[c] = (v[0], v[1], None)
+        rows = [(c, v[0], now - v[1]) for c, v in src.items() if now - v[1] <= max_age and c != self.mycall]
+        return sorted(rows, key=lambda r: (-r[1], r[2]))
+
+    def hflink_only(self, call, now):
+        """Heard on HFLink's own signal but never through JS8Call."""
+        call = valid_call(call or "")
+        return bool(call) and call in getattr(self, "hfl_heard", {}) \
+            and call not in getattr(self, "js8_heard", {}) and call not in getattr(self, "js8_hfl", {})
+
+    def estimate_send(self, dst, nbytes, now):
+        """1.9.14: rough time to deliver nbytes to dst with the operator's limits: path, air time,
+        sessions and cooldowns. None if HFLink has no measured path."""
+        dst = valid_call(dst or "")
+        if not dst:
+            return None
+        mp = self.my_path(dst, now)
+        if mp is not None:
+            calls, snrs = list(mp[0]) + [dst], list(mp[1])
+        else:
+            sp = self.suggest_path(dst, now)
+            if not sp:
+                return None
+            calls, snrs = list(sp[0][1:]), list(sp[1])
+        if not snrs:
+            return None
+        sess = max(60.0, self.lim("lim_time_min") * 60.0)
+        cool = max(0.0, self.lim("lim_cool_min") * 60.0)
+        total, air, sessions, cools = 0.0, 0.0, 0, 0
+        for i, s in enumerate(snrs):
+            th = nbytes * 8.0 / est_bps(s) + HOP_OVERHEAD_S
+            n = max(1, int(math.ceil(th / sess)))
+            air += th
+            total += th + (n - 1) * cool
+            cools += n - 1
+            if i == 0:
+                sessions = n
+        return dict(calls=calls, snrs=snrs, total=total, air=air, sessions=sessions, cooldowns=cools,
+                    hops=len(snrs))
+
     def _js8_msg(self, m, now):
         """A directed message JS8Call decoded. Only HFLink commands count: stations that don't
         send them aren't HFLink stations and never go into Stations heard."""
@@ -4751,6 +4837,7 @@ class Engine:
         if key in self.js8_seen:          # same message as RX.DIRECTED and as band activity
             return
         self.js8_seen[key] = now
+        self._js8_heard_note(frm, m.get("snr"), m.get("offset"), now)
         toks = body.upper().split()
         if self.js8_relays and frm:
             self._js8_ack(frm, toks, now)
@@ -4774,7 +4861,9 @@ class Engine:
                 self.set_band(keep, quiet=True)
 
     def _js8_cmd(self, frm, to, cmd, args, snr, now):
-        self._hear(frm, snr, now)
+        self._hear(frm, snr, now, src="JS8")
+        self.js8_hfl = getattr(self, "js8_hfl", {})
+        self.js8_hfl[frm] = (snr, now)
         self.learn(frm)
         P = JS8_PERIOD
         if cmd == "HFL?":
@@ -5648,7 +5737,7 @@ class Engine:
 HFL_CMDS = ("HFL?", "HFL", "HL20", "HL30", "HL31", "HL40", "HL41")
 
 
-YESNO_KEYS = ("auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
+YESNO_KEYS = ("wf_marks", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
               "ask_callout_qsy", "callout_after_missed", "share_files", "auto_pickup",
               "js8_channels", "slow_pc", "fldigi_on", "flmsg_copy")
 
@@ -5829,6 +5918,7 @@ class JS8Link:
         self.callsign = None
         self.ptt = False
         self.inbox = deque()
+        self.spots = deque()               # 1.9.14: RX.SPOT (heard stations)
         self.act = {}                 # band activity being put together, per audio offset
         self.sock = None
         self._closing = False
@@ -5902,6 +5992,11 @@ class JS8Link:
             self.inbox.append(dict(frm=p.get("FROM", ""), to=p.get("TO", ""),
                                    text=p.get("TEXT") or o.get("value") or "", snr=p.get("SNR", 0),
                                    dial=p.get("DIAL"), offset=p.get("OFFSET")))
+        elif t == "RX.SPOT":
+            # 1.9.14: a station JS8Call heard (for the JS8 relay window only)
+            c = p.get("CALL") or o.get("value") or ""
+            if c:
+                self.spots.append(dict(frm=str(c).upper(), snr=p.get("SNR", 0), offset=p.get("OFFSET")))
         elif t == "RX.ACTIVITY":
             # undirected messages ('W7ABC: HFL?') only arrive as band activity, one frame at a time:
             # put the frames together per audio offset until the end-of-message mark
@@ -6962,7 +7057,7 @@ def rollcall_order(stations):
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")
 DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
                 js8_channels=False, slow_pc=False, theme="Olive drab",
-                retries=3, partial_hours=48, wf_smooth="Medium",
+                retries=3, partial_hours=48, wf_smooth="Medium", wf_marks=True, ask_long_min=8,
                 lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=10.0, lim_cool_min=10.0, lim_duty=50.0, fldigi_on=False, fldigi_host="127.0.0.1",
                 fldigi_port=7362, flmsg_path="", flmsg_copy=False,
                 low_power=False, auto_setup_done=False,
@@ -7009,6 +7104,53 @@ def save_cfg(cfg):
 
 
 # ------------------------------------------------------------------ GUI
+def parse_freq_mhz(s):
+    """1.9.14: a frequency the way hams write it -> MHz, or None.
+    7.1125, 7112.5, 7.112.5 (kHz with a dot), '7112.5 kHz', '7.1125 MHz' all give 7.1125."""
+    s = str(s or "").strip().lower().replace(",", "")
+    khz = "khz" in s
+    s = s.replace("khz", "").replace("mhz", "").strip()
+    if not s:
+        return None
+    parts = s.split(".")
+    try:
+        if len(parts) > 2:                       # 7.112.5 = 7112.5 kHz
+            v = float(parts[0] + parts[1] + "." + "".join(parts[2:])) / 1000.0
+        else:
+            v = float(s)
+            if khz or v >= 100:                  # 7112.5 or 14105 are kHz
+                v /= 1000.0
+    except ValueError:
+        return None
+    return round(v, 6) if 1.0 <= v <= 60.0 else None
+
+
+def freq_table(cfg):
+    """[(MHz, description), ...] from Settings: the 1.9.14 table, or the older comma list."""
+    tab = cfg.get("freq_table")
+    out = []
+    if isinstance(tab, list):
+        for row in tab:
+            try:
+                f = parse_freq_mhz(row[0])
+            except (TypeError, IndexError):
+                continue
+            if f:
+                out.append((f, str(row[1] if len(row) > 1 else "").strip()))
+        return out
+    for item in [v.strip() for v in str(cfg.get("freqs", "") or "").split(",") if v.strip()]:
+        tok = item.split(None, 1)
+        f = parse_freq_mhz(tok[0])
+        if f:
+            out.append((f, tok[1].strip() if len(tok) > 1 else ""))
+    return out
+
+
+def fmt_mhz(f):
+    s = ("%.6f" % f).rstrip("0")
+    return s + "0" if s.endswith(".") else s
+
+
 def lim_label(k, v):
     v = float(v)
     if k == "lim_snr":
@@ -7432,6 +7574,7 @@ class App:
         self.root.title("%s %s  -  %s%s" % (APP, VERSION, self.cfg["call"], "   [SIMULATION - NOT ON THE AIR]" if sim_locked(self.cfg) else ""))
         if self.kit is None:
             self.root.configure(bg=BG)
+        self.root.after(1000, self._link_tick)
         sw = self.root.winfo_screenwidth()
         self.root.geometry("%dx760" % (1340 if sw >= 1400 else 1290 if sw >= 1340 else 1220))
         self._style()
@@ -7585,8 +7728,8 @@ class App:
         lab(top, "Call:", False).pack(side="left", padx=(2, 4))
         self.call_e = k.entry(top, "", 120)
         self.call_e.pack(side="left", padx=(0, 8))
-        btn(top, "Connect", self.connect, "accent").pack(side="left", padx=(0, 6))
-        btn(top, "Disconnect", lambda: self.cmd("disconnect", time.monotonic())).pack(side="left", padx=(0, 6))
+        self.conn_b = btn(top, "Connect", self.toggle_connect, "accent", wide=110)
+        self.conn_b.pack(side="left", padx=(0, 6))
         btn(top, "Abort", lambda: self.cmd("abort", time.monotonic())).pack(side="left", padx=(0, 6))
         btn(top, "HFL? Roll Call", self.rollcall).pack(side="left", padx=(14, 6))
         btn(top, "Call Out", self.callout).pack(side="left", padx=(0, 6))
@@ -7603,6 +7746,8 @@ class App:
         bn.pack(fill="x", padx=14)
         self.emg_l = cp(k.label(bn, "", 14, True, color="white", fg_color=P["emerg"], corner_radius=12))
         self.lan_l = cp(k.label(bn, "", 14, True, fg_color=P["warn_bg"], corner_radius=12))
+        self.link_l = k.label(self.root, "", 15, True, fg_color=P["panel2"], corner_radius=12)   # 1.9.14
+        self.link_l.pack(fill="x", padx=14, pady=(2, 2))
         st = k.clear(self.root)
         st.pack(fill="x", padx=14, pady=(2, 2))
         self.ptt_l = k.pill(st, " RX ", color=P["text"])
@@ -7620,6 +7765,7 @@ class App:
         self.freq_v = tk.StringVar(value="")
         self.freq_cb = k.option(st, ["-"], lambda v: self._pick_freq(), width=130, variable=self.freq_v)
         self.freq_cb.pack(side="right", padx=(2, 0))
+        btn(st, "Edit", self.freq_table_window, wide=50).pack(side="right", padx=(4, 0))
         lab(st, "Freq (MHz):", color=P["muted"]).pack(side="right")
         self._freq_values()
         self.js8_l = lab(st, "", color=P["muted"])
@@ -7733,8 +7879,9 @@ class App:
         self.call_e = ttk.Entry(_pi, width=12)
         self.call_e.pack()
         _po.pack(side="left", padx=4)
-        ttk.Button(top, text="Connect", command=self.connect).pack(side="left", padx=2)
-        ttk.Button(top, text="Disconnect", command=lambda: self.cmd("disconnect", time.monotonic())).pack(side="left", padx=2)
+        self.conn_b = tk.Button(top, text="Connect", command=self.toggle_connect, relief="flat", bd=0, padx=10,
+                                font=("Segoe UI", 10, "bold"), bg=GREEN, fg=BG, activebackground=PANEL)
+        self.conn_b.pack(side="left", padx=2)
         ttk.Button(top, text="Abort", command=lambda: self.cmd("abort", time.monotonic())).pack(side="left", padx=2)
         ttk.Button(top, text="HFL? Roll Call", command=self.rollcall).pack(side="left", padx=(14, 2))
         ttk.Button(top, text="Call Out", command=self.callout).pack(side="left", padx=2)
@@ -7759,6 +7906,9 @@ class App:
         self.ptt_l.pack(side="left")
         self.emg_l = tk.Label(bn, text="", bg=RED, fg="white", font=("Segoe UI", 11, "bold"))
         self.lan_l = tk.Label(bn, text="", bg="#7a4a12", fg="white", font=("Segoe UI", 11, "bold"))
+        self.link_l = tk.Label(self.root, text="", bg=PANEL, fg=DIM, font=("Segoe UI", 12, "bold"), anchor="w",
+                               padx=10, pady=3)                                       # 1.9.14
+        self.link_l.pack(fill="x", padx=6, pady=(2, 2), before=st)
         self.status_l = ttk.Label(st, text="idle")
         self.status_l.pack(side="left", padx=10)
         self.lp_b = tk.Button(st, command=self.toggle_lp, relief="flat", font=("Segoe UI", 9, "bold"),
@@ -7777,6 +7927,7 @@ class App:
         self.freq_cb.pack()
         _po.pack(side="right", padx=(2, 0))
         self.freq_cb.bind("<<ComboboxSelected>>", lambda e: self._pick_freq())
+        ttk.Button(st, text="Edit", command=self.freq_table_window).pack(side="right", padx=(4, 0))
         ttk.Label(st, text="Freq (MHz):", style="Dim.TLabel").pack(side="right")
         self._freq_values()
         self.js8_l = ttk.Label(st, text="", style="Dim.TLabel")
@@ -8570,6 +8721,68 @@ class App:
         self._lan_look()
         self._start()
 
+    def toggle_connect(self):
+        """1.9.14: one button - Connect when idle, Disconnect while a link is up or being made."""
+        e = self.engine
+        if e is not None and e.state in ("connected", "connecting", "disconnecting"):
+            self.cmd("disconnect", time.monotonic())
+            return
+        self.connect()
+
+    def _base_title(self):
+        return "%s %s  -  %s%s" % (APP, VERSION, self.cfg["call"],
+                                   "   [SIMULATION - NOT ON THE AIR]" if sim_locked(self.cfg) else "")
+
+    def _link_look(self, st=None):
+        """1.9.14: the connected sign (banner, button, window title). Called on every status and once a second."""
+        if not hasattr(self, "link_l"):
+            return
+        if st is not None:
+            self._link_st = st
+        st = getattr(self, "_link_st", None) or {}
+        state, peer = st.get("state", "idle"), st.get("peer")
+        on = state in ("connected", "connecting", "disconnecting") and peer
+        if on and state == "connected":
+            if getattr(self, "_link_since", None) is None or self._link_peer != peer:
+                self._link_since, self._link_peer = time.monotonic(), peer
+        elif not on:
+            self._link_since, self._link_peer = None, None
+        if on:
+            word = {"connected": "CONNECTED to", "connecting": "CONNECTING to",
+                    "disconnecting": "DISCONNECTING from"}[state]
+            bits = ["Ch %s" % st.get("ch", 2)]
+            if st.get("snr") is not None:
+                bits.append("%+.0f dB" % st["snr"])
+            bits.append("HF%d" % max(1, min(NLEVELS, int(st.get("level") or 1))))
+            if self._link_since is not None:
+                bits.append(_mmss(time.monotonic() - self._link_since))
+            prog = getattr(self, "_link_prog", "")
+            text = "  \u25cf  %s %s      %s%s" % (word, peer, "   ".join(bits), ("      " + prog) if prog else "")
+            colors = ("#1f4d2a", "#e8ffe9")
+            btxt, bcol = "Disconnect", RED
+            title = "%s  -  CONNECTED %s" % (self._base_title(), peer) if state == "connected" else \
+                "%s  -  %s %s" % (self._base_title(), word.split()[0], peer)
+        else:
+            text, colors = "  \u25cf  Not connected", (None, None)
+            btxt, bcol = "Connect", GREEN
+            title = self._base_title()
+        try:
+            if self.kit is not None:
+                P = self.kit.P
+                self.link_l.configure(text=text, fg_color=colors[0] or P["panel2"],
+                                      text_color=colors[1] or P["muted"], anchor="w")
+            else:
+                self.link_l.configure(text=text, bg=colors[0] or PANEL, fg=colors[1] or DIM)
+            self.conn_b.configure(text=btxt, bg=bcol, fg="white" if on else BG)
+            if self.root.title() != title:
+                self.root.title(title)
+        except Exception:
+            pass
+
+    def _link_tick(self):
+        self._link_look()
+        self.root.after(1000, self._link_tick)
+
     def connect(self):
         c = valid_call(self.call_e.get())
         if not c:
@@ -8622,14 +8835,30 @@ class App:
         to_v = tk.StringVar(value=dst)
         rv = [tk.StringVar() for _ in range(3)]
         lab = lambda r: "%s  %+.0f dB  %s" % (r[0], r[1], fmt_age(r[2]))
+        SHOW = ("JS8Call heard stations", "JS8Call stations using HFLink")
+        show_v = tk.StringVar(value=SHOW[0])                       # 1.9.14
+        ttk.Label(fr, text="Show:").grid(row=0, column=2, sticky="e", padx=(12, 4))
+        ttk.Combobox(fr, textvariable=show_v, values=SHOW, width=28, state="readonly").grid(
+            row=0, column=3, sticky="w")
         ttk.Label(fr, text="To:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(fr, textvariable=to_v, width=14).grid(row=0, column=1, sticky="w")
+        to_cb = ttk.Combobox(fr, textvariable=to_v, width=14)
+        to_cb.grid(row=0, column=1, sticky="w")
         boxes = []
         for i in range(3):
             ttk.Label(fr, text="Relay %d:" % (i + 1)).grid(row=1 + i, column=0, sticky="w", pady=2)
             cb = ttk.Combobox(fr, textvariable=rv[i], width=30, state="readonly")
-            cb.grid(row=1 + i, column=1, sticky="w", pady=2)
+            cb.grid(row=1 + i, column=1, columnspan=3, sticky="w", pady=2)
             boxes.append(cb)
+
+        def choices(prev, now_):
+            """Strongest first. First relay: the stations picked by Show. Later relays: stations the
+            previous relay is known to hear, then the rest of the Show list."""
+            pool = e.js8_heard_rows(now_, hfl_only=show_v.get() == SHOW[1])
+            if prev is None:
+                return pool
+            known = e.js8_relay_choices(prev, now_)
+            seen = {r[0] for r in known} | {prev}
+            return known + [r for r in pool if r[0] not in seen]
         prev_l = ttk.Label(fr, text="", style="Dim.TLabel")
         prev_l.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 2))
         ttk.Label(fr, text="Message:").grid(row=5, column=0, sticky="nw")
@@ -8644,8 +8873,9 @@ class App:
 
         def refresh(*_):
             prev = None
+            to_cb["values"] = [r[0] for r in e.js8_heard_rows(time.monotonic(), hfl_only=show_v.get() == SHOW[1])]
             for i, cb in enumerate(boxes):
-                rows = e.js8_relay_choices(prev, time.monotonic())
+                rows = choices(prev, time.monotonic())
                 cb["values"] = ["(none)"] + [lab(r) for r in rows]
                 c = call_of(rv[i])
                 if c and c != "(none)" and c not in [r[0] for r in rows]:
@@ -8667,10 +8897,10 @@ class App:
         if sug:
             prev = None
             for i, c in enumerate(sug[:3]):
-                r = next((r for r in e.js8_relay_choices(prev, now) if r[0] == c), None)
+                r = next((r for r in choices(prev, now) if r[0] == c), None)
                 rv[i].set(lab(r) if r else c)
                 prev = c
-        for v in rv + [to_v]:
+        for v in rv + [to_v, show_v]:
             v.trace_add("write", refresh)
         txt.bind("<KeyRelease>", refresh)
         refresh()
@@ -8688,6 +8918,15 @@ class App:
                            "HFLink network)." % e.JS8_RELAY_MAX, "err")
                 return
             path = [call_of(v) for v in rv if call_of(v) and call_of(v) != "(none)"]
+            if e.hflink_only(d, time.monotonic()):            # 1.9.14: JS8 can't reach it
+                from tkinter import messagebox
+                if messagebox.askyesno("HFLink only", "%s only uses HFLink. Send it as an HFLink message "
+                                       "instead?" % d, parent=win):
+                    self.cmd("send_msg", d, "", body, [], time.monotonic())
+                    self.write("Message to %s queued (HFLink): %s" % (d, body[:60]), "me")
+                    self.msg_e.delete(0, "end")
+                    win.destroy()
+                return
             self.cmd("js8_relay", path, d, body, time.monotonic())
             self.write("%s > %s: %s   (through JS8Call%s)" % (
                 self.cfg["call"], d, body, (" via " + " > ".join(path)) if path else ""), "me")
@@ -8781,9 +9020,15 @@ class App:
             total = sum(len(d) for _, d in files) + len(body.get("1.0", "end").strip().encode())
             fb = sum(len(d) for _, d in files)
             over = files and lim_kb() > 0 and fb > lim_kb() * 1024
-            info.configure(text=("Attachments %s - OVER the %g KB limit (change it below)" % (_kb(fb), lim_kb()))
-                           if over else "Total %s  ~%s at 1000 bps, ~%s at 200 bps" % (
-                               _size(total), _dur(total * 8 / 1000), _dur(total * 8 / 200)))
+            if over:
+                info.configure(text="Attachments %s - OVER the %g KB limit (change it below)" % (_kb(fb), lim_kb()))
+                return
+            est = self.engine.estimate_send(to_v.get(), total, time.monotonic()) if self.engine else None
+            if est is None:
+                info.configure(text="Total %s. No recent signal from %s, so no time estimate yet - try Find first." % (
+                    _size(total), valid_call(to_v.get()) or "that station"))
+                return
+            info.configure(text=self._est_text(total, est))
 
         # 1.9.9: the Limits, right here too (same settings as Settings > Limits)
         lf = ttk.Frame(f)
@@ -8822,6 +9067,14 @@ class App:
         def send():
             dst = valid_call(to_v.get())
             text = body.get("1.0", "end").strip()
+            total0 = sum(len(d) for _, d in files) + len(text.encode())
+            est = self.engine.estimate_send(dst, total0, time.monotonic()) if (self.engine and dst) else None
+            ask = cfg_float(self.cfg, "ask_long_min", 8)
+            if est is not None and ask > 0 and est["total"] > ask * 60:
+                from tkinter import messagebox
+                if not messagebox.askyesno("Long send", "This will take about %s to reach %s%s.\n\nSend anyway?" % (
+                        _dur(est["total"]), dst, self._est_detail(est)), parent=win):
+                    return
             if not dst:
                 info.configure(text="Enter a valid callsign in To.")
                 return
@@ -8850,17 +9103,70 @@ class App:
         ttk.Button(bb, text="Cancel", command=win.destroy).pack(side="left", padx=4)
         ttk.Button(bb, text="Send", command=send).pack(side="left")
         body.bind("<KeyRelease>", lambda e: refresh())
+        to_v.trace_add("write", lambda *_: refresh())
         refresh()
         (body if to_v.get() else to_e).focus_set()
+
+    def _est_detail(self, est):
+        bits = []
+        if est["hops"] > 1:
+            bits.append("%d hops through %s" % (est["hops"], ", ".join(est["calls"][:-1])))
+        bits.append("%d session%s" % (est["sessions"], "" if est["sessions"] == 1 else "s"))
+        if est["cooldowns"]:
+            bits.append("%d cooldown%s" % (est["cooldowns"], "" if est["cooldowns"] == 1 else "s"))
+        return " (" + ", ".join(bits) + ")"
+
+    def _est_text(self, total, est):
+        return "%s to %s (%+.0f dB): about %s on the air, about %s to reach it%s" % (
+            _size(total), est["calls"][-1], est["snrs"][0], _dur(est["air"]), _dur(est["total"]),
+            self._est_detail(est))
 
     def broadcast(self):
         t = self.msg_e.get().strip()
         if not t:
+            self.broadcast_window()
             return
         dst = valid_call(self.call_e.get()) or "ALL"
         self.msg_e.delete(0, "end")
         self.cmd("unproto", dst, t)
         self.write("%s>%s (broadcast): %s" % (self.cfg["call"], dst, t), "me")
+
+    def broadcast_window(self):
+        """1.9.14: Broadcast with nothing typed opens this window (To + Message)."""
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        win.title("Broadcast")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        fr = ttk.Frame(win, padding=10)
+        fr.pack(fill="both", expand=True)
+        ttk.Label(fr, text="To:").grid(row=0, column=0, sticky="w")
+        to_v = tk.StringVar(value=valid_call(self.call_e.get()) or "ALL")
+        ttk.Combobox(fr, textvariable=to_v, values=["ALL"] + sorted(self.heard_calls), width=14).grid(
+            row=0, column=1, sticky="w", pady=3)
+        ttk.Label(fr, text="Message:").grid(row=1, column=0, sticky="nw")
+        txt = tk.Text(fr, width=50, height=5, bg=PANEL, fg=FG, insertbackground=FG, wrap="word")
+        txt.grid(row=1, column=1, sticky="we", pady=3)
+        note = ttk.Label(fr, text="One-way: goes out once, nobody answers.", style="Dim.TLabel")
+        note.grid(row=2, column=1, sticky="w")
+
+        def go():
+            body = " ".join(txt.get("1.0", "end").split())
+            dst = valid_call(to_v.get()) or ("ALL" if to_v.get().strip().upper() == "ALL" else None)
+            if not body:
+                note.configure(text="Write a message first.")
+                return
+            if not dst:
+                note.configure(text="To: ALL or a valid callsign.")
+                return
+            self.cmd("unproto", dst, body)
+            self.write("%s>%s (broadcast): %s" % (self.cfg["call"], dst, body), "me")
+            win.destroy()
+        bb = ttk.Frame(fr)
+        bb.grid(row=3, column=1, sticky="e", pady=(8, 0))
+        ttk.Button(bb, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        ttk.Button(bb, text="Send", command=go).pack(side="left")
+        txt.focus_set()
 
     def send_file(self):
         from tkinter import filedialog
@@ -9040,20 +9346,104 @@ class App:
         self.write("Queued file %s for %s via network (%d bytes)" % (os.path.basename(p), c, len(data)), "me")
 
     def _freq_values(self):
-        vals = [v.strip() for v in str(self.cfg.get("freqs", "") or "").split(",") if v.strip()]
-        self.freq_cb.configure(values=vals or ["(add in Settings)"])
+        vals = ["%s  %s" % (fmt_mhz(f), d) if d else fmt_mhz(f) for f, d in freq_table(self.cfg)]
+        self.freq_cb.configure(values=vals or ["(add frequencies)"])
+        cur = self.freq_v.get().strip()
+        if cur and cur not in vals:
+            self.freq_v.set("")
 
     def _pick_freq(self):
-        try:
-            mhz = float(self.freq_v.get().split()[0])
-        except (ValueError, IndexError):
-            self.write("Add your HFLink frequencies in Settings (MHz, separated by commas).", "sys")
+        txt = self.freq_v.get().strip()
+        mhz = parse_freq_mhz(txt.split()[0]) if txt.split() else None
+        if mhz is None:
+            if txt.startswith("(add"):
+                self.freq_table_window()
+            else:
+                self.write("Can't read the frequency \"%s\". Write it like 7.1125 or 7112.5 (kHz) in the "
+                           "frequency table." % txt, "err")
             return
         if self.cfg.get("audio_mode") == "lan":
             self.write("LAN test mode: no radio to tune (band %s)." % (band_of(mhz * 1e6) or "?"), "sys")
             return
         if self.driver is not None and hasattr(self.driver, "set_freq"):
             self.driver.set_freq(mhz * 1e6)
+        else:
+            self.write("Can't tune: the radio isn't connected yet.", "err")
+
+    def freq_table_window(self):
+        """1.9.14: the frequency table - Frequency and Description, Add / Delete / Move / Save."""
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        win.title("Frequencies")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        fr = ttk.Frame(win, padding=10)
+        fr.pack(fill="both", expand=True)
+        tv = ttk.Treeview(fr, columns=("f", "d"), show="headings", height=10, selectmode="browse")
+        tv.heading("f", text="Frequency (MHz)")
+        tv.heading("d", text="Description")
+        tv.column("f", width=130, anchor="w")
+        tv.column("d", width=280, anchor="w")
+        tv.grid(row=0, column=0, columnspan=4, sticky="nsew")
+        for f, d in freq_table(self.cfg):
+            tv.insert("", "end", values=(fmt_mhz(f), d))
+        ttk.Label(fr, text="Frequency:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        fv, dv = tk.StringVar(), tk.StringVar()
+        ttk.Entry(fr, textvariable=fv, width=14).grid(row=1, column=1, sticky="w", pady=(8, 0))
+        ttk.Label(fr, text="Description:").grid(row=2, column=0, sticky="w")
+        ttk.Entry(fr, textvariable=dv, width=34).grid(row=2, column=1, columnspan=3, sticky="w")
+        msg = ttk.Label(fr, text="7.1125, 7112.5 (kHz) and 7.112.5 all work.", style="Dim.TLabel")
+        msg.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        def picked(e=None):
+            s = tv.selection()
+            if s:
+                f, d = tv.item(s[0], "values")
+                fv.set(f)
+                dv.set(d)
+        tv.bind("<<TreeviewSelect>>", picked)
+
+        def add(replace=False):
+            f = parse_freq_mhz(fv.get())
+            if f is None:
+                msg.configure(text="Can't read \"%s\". Write it like 7.1125 or 7112.5." % fv.get().strip())
+                return
+            row = (fmt_mhz(f), dv.get().strip())
+            s = tv.selection()
+            if replace and s:
+                tv.item(s[0], values=row)
+            else:
+                tv.insert("", "end", values=row)
+            msg.configure(text="%s added." % row[0] if not (replace and s) else "%s changed." % row[0])
+            fv.set("")
+            dv.set("")
+
+        def delete():
+            for s in tv.selection():
+                tv.delete(s)
+
+        def move(d):
+            for s in tv.selection():
+                tv.move(s, "", max(0, tv.index(s) + d))
+
+        def save():
+            rows = [list(tv.item(i, "values")) for i in tv.get_children()]
+            self.cfg["freq_table"] = rows
+            self.cfg["freqs"] = ", ".join(("%s %s" % (a, b)).strip() for a, b in rows)
+            save_cfg(self.cfg)
+            self._freq_values()
+            win.destroy()
+        bf = ttk.Frame(fr)
+        bf.grid(row=4, column=0, columnspan=4, sticky="we", pady=(8, 0))
+        for txt, cmd in (("Add", add), ("Change selected", lambda: add(True)), ("Delete", delete),
+                         ("Move up", lambda: move(-1)), ("Move down", lambda: move(1))):
+            ttk.Button(bf, text=txt, command=cmd).pack(side="left", padx=(0, 4))
+        bb = ttk.Frame(fr)
+        bb.grid(row=5, column=0, columnspan=4, sticky="e", pady=(8, 0))
+        ttk.Button(bb, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        ttk.Button(bb, text="Save", command=save).pack(side="left")
+        fr.columnconfigure(3, weight=1)
+        fr.rowconfigure(0, weight=1)
 
     def _on_freq(self, hz, mode):
         """Dial reading from flrig (every 2 s): band for Stations heard, and after a move,
@@ -9108,10 +9498,7 @@ class App:
         if d.tune_on:
             d.tune(False)
             return
-        if not messagebox_ok(self.root, "Tune", "Transmit a steady 1500 Hz tone for up to 30 seconds?\n\n"
-                             "Use a dummy load or a clear frequency. Click Tune again to stop."):
-            return
-        d.tune(True)
+        d.tune(True)                                   # 1.9.14: no Yes/No - the operator pressed Tune
 
     def _heard_band(self, band):
         """Stations heard is kept per band: swap the times/SNRs shown."""
@@ -9218,7 +9605,7 @@ class App:
                 elif ev == "tx_frame":
                     self.log("TX %-7s HF%d %d bytes" % (kw["type"], kw["lvl"], kw["plen"]))
                 elif ev == "station":
-                    self._heard(kw["call"], kw["snr"])
+                    self._heard(kw["call"], kw["snr"], "(%s)" % kw.get("src", "HFL"))
                 elif ev == "roster":
                     self.cfg["roster"] = kw["roster"]
                     save_cfg(self.cfg)
@@ -9326,6 +9713,8 @@ class App:
                 elif ev == "tx_progress":
                     self.prog["maximum"] = max(1, kw["total"])
                     self.prog["value"] = kw["sent"]
+                    self._link_prog = "Sending %d %%" % round(100.0 * kw["sent"] / max(1, kw["total"])) \
+                        if kw["sent"] < kw["total"] else ""
                 elif ev == "tune":
                     on = kw["on"]
                     self.tune_b.configure(text="STOP TUNE" if on else "Tune", bg=RED if on else PANEL,
@@ -9345,6 +9734,7 @@ class App:
                     if kw.get("network"):
                         s += "   [relay ON]"
                     self.status_l.configure(text=s)
+                    self._link_look(kw)
                 elif ev == "freq":
                     self._on_freq(kw["hz"], kw.get("mode", ""))
                 elif ev == "callout":
@@ -9463,6 +9853,53 @@ class App:
         self.wf_img = self.tk.PhotoImage(data=ppm, format="PPM")
         self.wf_c.delete("all")
         self.wf_c.create_image(0, 0, anchor="nw", image=self.wf_img)
+        if self.cfg.get("wf_marks", True):
+            try:
+                self._wf_marks(ww, h)
+            except Exception:
+                pass
+
+    def _wf_marks(self, w, h):
+        """1.9.14: frequency scale, channel labels, callsign tags (HFLink and JS8), TX arrow."""
+        c, e = self.wf_c, self.engine
+        x = lambda hz: (hz - WF_LO) / float(WF_HI - WF_LO) * w
+        font = ("Segoe UI", 8)
+        for hz in range(400, WF_HI, 400):                       # scale
+            c.create_line(x(hz), 0, x(hz), 4, fill="#a9ae98")
+            c.create_text(x(hz), 5, text=str(hz), anchor="n", fill="#a9ae98", font=font)
+        main = e.main_hz() if e is not None else MAIN_HZ
+        for ch, off in CH_OFF.items():                          # channel labels
+            if ch in (3, 4) and not self.cfg.get("js8_channels"):
+                continue
+            hz = main + off
+            if WF_LO <= hz < WF_HI:
+                c.create_text(x(hz), 18, text="Ch %d%s" % (ch, " main" if ch == 2 else ""),
+                              fill="#f0c040" if ch == 2 else "#e2d9b0", font=font)
+        if e is None:
+            return
+        now = time.monotonic()
+        row = 0
+        for k, m in sorted(list(getattr(e, "marks", {}).items()), key=lambda kv: -kv[1][2]):
+            if m is None or now - m[2] > 120:
+                continue
+            src, snr, hz = m[0], m[1], m[3]
+            if hz is None or not (WF_LO <= hz < WF_HI):
+                continue
+            call = m[4] if len(m) > 4 else k
+            label = ("JS8 %s %+.0f" if src == "JS8" else "%s %+.0f dB") % (call, snr)
+            y = 34 + (row % 4) * 16
+            row += 1
+            t_ = c.create_text(x(hz) + 6, y, text=label, anchor="w", font=font,
+                               fill="#c9d6f0" if src == "JS8" else "#e6e9da")
+            bb = c.bbox(t_)
+            if bb:
+                r_ = c.create_rectangle(bb[0] - 4, bb[1] - 1, bb[2] + 4, bb[3] + 1, outline="",
+                                        fill="#22304a" if src == "JS8" else "#2a3022")
+                c.tag_lower(r_, t_)
+        ch = getattr(e, "sess_ch", None) if e.state != "idle" else 2       # TX arrow
+        hz = main + CH_OFF.get(ch or 2, 0)
+        if WF_LO <= hz < WF_HI:
+            c.create_polygon(x(hz) - 6, h - 1, x(hz) + 6, h - 1, x(hz), h - 9, fill="#d9534f", outline="")
 
     def _wf_image(self, w):
         a = self.wf
@@ -9596,16 +10033,18 @@ class App:
             "lim_duty": ("TX duty limit (time on the air in any 10 min)", "combo",
                          [lim_label("lim_duty", v) for v in LIM_CHOICES["lim_duty"]]),
             "wf_smooth": ("Waterfall smoothing", "combo", ["Off", "Low", "Medium", "High"]),
+            "wf_marks": ("Waterfall markers (scale, channels, callsigns, TX)", "combo", yesno),
+            "ask_long_min": ("Ask before sends longer than", "combo",
+                             ["Off" if v <= 0 else "%g min" % v for v in ASK_LONG_CHOICES]),
             "rx_dir": ("Save received files to", "entry", None),
             "net_snr": ("LAN test: noise (SNR dB, blank = none)", "entry", None),
             "net_peers": ("LAN test: send to IPs (blank = all PCs)", "entry", None),
             "net_port": ("LAN test: UDP port", "entry", None),
         }
         tabs = [
-            ("Station", ["call", "country", "license_class", "rx_dir", "low_power", "wf_smooth", "theme"]),
+            ("Station", ["call", "country", "license_class", "rx_dir", "low_power", "wf_smooth", "wf_marks", "theme"]),
             ("Radio & Audio", ["audio_mode", "in_dev", "out_dev", "rate", "ptt", "flrig_host", "flrig_port",
                                "port", "txdelay", "freq_unknown"]),
-            ("Frequencies", ["freqs"]),
             ("JS8Call", ["js8_enabled", "js8_group", "js8_port"]),
             ("Roll call & Call Out", ["auto_checkin", "checkin_text", "rollcall_text", "rc_reports", "open_slots",
                                       "auto_hfl", "js8_timing", "callout_remind_min", "callout_auto_min",
@@ -9614,7 +10053,7 @@ class App:
             ("Speed & Links", ["max_level", "start_level", "resp_timeout", "idle_disc_min", "max_hops", "retries"]),
             ("Channels", ["js8_channels", "slow_pc"]),
             ("Network", ["wl_mode", "wl_extra", "share_files", "hold_hours", "partial_hours"]),
-            ("Limits", ["lim_snr", "lim_time_min", "lim_size_kb", "lim_cool_min", "lim_duty"]),
+            ("Limits", ["lim_snr", "lim_time_min", "lim_size_kb", "lim_cool_min", "lim_duty", "ask_long_min"]),
             ("FLMSG", ["flmsg_path", "flmsg_copy"]),
             ("LAN test", ["net_snr", "net_peers", "net_port"]),
         ]
@@ -9691,6 +10130,9 @@ class App:
                         val = COUNTRIES[country(self.cfg)]["default"]
                 if key in LIM_DEFAULTS:
                     val = lim_label(key, cfg_float(self.cfg, key, LIM_DEFAULTS[key]))
+                if key == "ask_long_min":
+                    a = cfg_float(self.cfg, key, 8)
+                    val = "Off" if a <= 0 else "%g min" % a
                 v.set(("yes" if val else "no") if key in YESNO_KEYS else str(val))
                 w = ttk.Combobox(win_, textvariable=v, values=opts, width=40, state="readonly")
             w.grid(row=gr, column=1, sticky="w", padx=4, pady=3)
@@ -9734,6 +10176,8 @@ class App:
                             new[k] = float(s_ or 0)
                         elif k in YESNO_KEYS:
                             new[k] = s_ == "yes"
+                        elif k == "ask_long_min":
+                            new[k] = lim_parse(s_)
                         elif k in LIM_DEFAULTS:
                             new[k] = lim_parse(s_)
                         elif k == "checkin_text":
@@ -9797,6 +10241,7 @@ class App:
                 vars_[key].set(dev_text(combos[key][1], self.cfg.get(key)))
         if not sim:
             ttk.Button(bf, text="Copy from my other programs", command=copy_setup).pack(side="left", padx=6)
+        ttk.Button(bf, text="Frequencies...", command=self.freq_table_window).pack(side="left", padx=6)
         ttk.Button(bf, text="Rules...", command=lambda: self.rules_window(
             next((c for c, v in COUNTRIES.items() if v["name"] == vars_["country"].get()), "US"))
                    ).pack(side="left", padx=6)
