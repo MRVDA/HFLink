@@ -1,5 +1,12 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.16-dev  (2026-12-23)  Fix: Call Out, HFL? and Find through JS8Call went out without your callsign
+  JS8Call only puts your callsign in front of a message that is addressed to a station or a group.
+  HFLink sent its net-wide commands as bare text (just "HL20"), so they went out with no callsign and
+  other HFLink stations couldn't tell who sent them. They now go to a JS8 group: "K7VDA: @ALLCALL HL20 ...".
+  Settings > JS8Call > JS8 group: blank = @ALLCALL, or your group's own name. Stations on older versions
+  still understand the new form.
+
 1.9.15-dev  (2026-12-22)  Tooltips, QSY TO ?
   - Tooltips on every main-window button: what it does, and whether it goes through JS8Call, how and why.
     Settings > Station > Show tooltips (a checkbox) turns them off.

@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.15-dev"
+VERSION = "1.9.16-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -4637,10 +4637,12 @@ class Engine:
         return bool(j is not None and j.connected)
 
     def js8_group(self):
-        """Optional JS8 group for net-wide commands; blank (default) = bare command. JS8Call puts
-        our callsign in front of every transmission, so 'HFL?' goes out as 'W7ABC: HFL?'."""
-        g = str(self.cfg.get("js8_group", "") or "").strip().upper()
-        return ("@" + g.lstrip("@")) if g else ""
+        """JS8 group for net-wide commands (HFL?, Call Out, Find). 1.9.16: never blank - JS8Call only puts
+        our callsign in front of a message that is addressed (to a station or a group); bare free text
+        like 'HL20' goes out with no callsign at all. Blank setting = @ALLCALL, so a Call Out goes out as
+        'W7ABC: @ALLCALL HL20 ...'."""
+        g = str(self.cfg.get("js8_group", "") or "").strip().upper().lstrip("@")
+        return "@" + (g or "ALLCALL")
 
     def js8_net(self, text):
         g = self.js8_group()
@@ -10252,7 +10254,7 @@ class App:
             "flmsg_path": ("FLMSG program (blank = find it)", "entry", None),
             "flmsg_copy": ("Also copy received forms to FLMSG's folder (NBEMS.files/WRAP/recv)", "combo", yesno),
             "js8_enabled": ("Use JS8Call when it's running", "combo", yesno),
-            "js8_group": ("JS8 group for HFLink commands (blank = none)", "entry", None),
+            "js8_group": ("JS8 group for HFLink net commands (blank = @ALLCALL)", "entry", None),
             "js8_port": ("JS8Call TCP API port", "entry", None),
             "auto_hfl": ("Answer HFL? automatically (Network ON only)", "combo", yesno),
             "js8_timing": ("Start announcements on JS8 periods (15 s)", "combo", yesno),

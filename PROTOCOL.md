@@ -136,14 +136,14 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 
 ### 7b. HFLink commands over JS8Call
 
-When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`), plus undirected messages, which arrive frame by frame as band activity (`RX.ACTIVITY`, put together per audio offset up to the end-of-message mark). JS8Call does its own transmitting and timing and puts the sender's callsign in front of every message (`W7ABC: HFL?`). `GROUP` is optional (the operator's setting, **blank by default**: a group makes every transmission longer); when blank, net-wide commands are sent bare. SNR is in dB (2500 Hz), times are UTC `HHMM`.
+When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`), plus undirected messages, which arrive frame by frame as band activity (`RX.ACTIVITY`, put together per audio offset up to the end-of-message mark). JS8Call does its own transmitting and timing and puts the sender's callsign in front of every **addressed** message (`W7ABC: @ALLCALL HFL?`); bare free text goes out with no callsign. So net-wide commands always go to a group: the operator's setting, **@ALLCALL when blank** (1.9.16). Receivers accept the command after any station or group address. SNR is in dB (2500 Hz), times are UTC `HHMM`.
 
 | Message | Sent by | Meaning |
 |---|---|---|
-| `[GROUP] HFL?` | anyone | HFLink stations: who are you hearing? |
+| `GROUP HFL?` | anyone | HFLink stations: who are you hearing? |
 | `CALLER HFL C1 S1 T1 C2 S2 T2 C3 S3 T3` | every HFLink station that heard the HFL?, after 0–3 periods at random | the last 3 HFLink stations heard |
-| `[GROUP] HL20 C1 S1 T1 ...` | Call Out | I'm here; the last 3 HFLink stations I heard |
-| `[GROUP] HL30 TARGET` | Find | who can reach TARGET? |
+| `GROUP HL20 C1 S1 T1 ...` | Call Out | I'm here; the last 3 HFLink stations I heard |
+| `GROUP HL30 TARGET` | Find | who can reach TARGET? |
 | `CALLER HL31 TARGET [H1 S1 H2 S2 ...]` | the target (no hops, within 1 period) or a station with a measured path (hops H with the SNR of each hop, ending at TARGET; after 1–4 periods, strongest path first) | path offer |
 | `CALL HL40 FREQ` | QSY TO ? | please QSY to FREQ MHz (the operator answers Yes/No; nothing happens after 10 s) |
 | `CALL HL41` | answer to HL40 | OK, going there |

@@ -33,10 +33,8 @@ dial[0] = None
 chk("frequency unknown (block setting): refused", e.js8_send("HFL?", 0.0) is False)
 cfg["emergency_until"] = -1; dial[0] = 8.115e6
 chk("EMERGENCY on: goes", e.js8_send("HFL?", 0.0) is True)
-print("ALL OK" if ok else "SOME FAILED")
 chk("band reason counts as band", H.tx_block_is_band(H.tx_check(dict(license_class="General"), 8.115e6, "USB")[1]))
 chk("LSB mode is not a band reason", not H.tx_block_is_band(H.tx_check(dict(license_class="General"), 7.078e6, "LSB")[1]))
-print("ALL OK" if ok else "SOME FAILED")
 cfg["emergency_until"] = 0; dial[0] = 8.115e6; e.js8.sent.clear()
 e.js8_send("HL20 test", 10.0)
 cfg["emergency_until"] = -1
@@ -46,4 +44,17 @@ e.js8.sent.clear(); e.cmd_js8_resend(12.0)
 chk("not sent twice", e.js8.sent == [])
 cfg["emergency_until"] = 0; e.js8_send("HL20 old", 0.0); cfg["emergency_until"] = -1; e.cmd_js8_resend(500.0)
 chk("stale refusal (>2 min) not sent", e.js8.sent == [])
+
+# 1.9.16: net-wide JS8 commands are always addressed (JS8Call adds the callsign only then)
+e3 = H.Engine(dict(call="W7QQQ"), lambda a, **k: None)
+chk("blank group = @ALLCALL", e3.js8_net("HL20") == "@ALLCALL HL20")
+e4 = H.Engine(dict(call="W7QQQ", js8_group="mynet"), lambda a, **k: None)
+chk("own group used", e4.js8_net("HFL?") == "@MYNET HFL?")
+e3.js8 = FakeJ(); e3.policy = lambda now, span=None: ("ok", "")
+e3.cmd_callout(0.0); e3.cmd_hfl(0.0)
+chk("Call Out and HFL? go out addressed, never bare", e3.js8.sent and all(s.startswith("@") for s in e3.js8.sent))
+ev5 = []
+e5 = H.Engine(dict(call="W7BBB"), lambda a, **k: ev5.append((a, k)))
+e5._js8_msg(dict(frm="W7QQQ", text="W7QQQ: @ALLCALL HL20", snr=-5), 10.0)
+chk("a receiving HFLink station understands the addressed Call Out", "W7QQQ" in getattr(e5, "js8_hfl", {}))
 print("ALL OK" if ok else "SOME FAILED")
