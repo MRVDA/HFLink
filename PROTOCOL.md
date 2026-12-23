@@ -145,7 +145,7 @@ When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8
 | `[GROUP] HL20 C1 S1 T1 ...` | Call Out | I'm here; the last 3 HFLink stations I heard |
 | `[GROUP] HL30 TARGET` | Find | who can reach TARGET? |
 | `CALLER HL31 TARGET [H1 S1 H2 S2 ...]` | the target (no hops, within 1 period) or a station with a measured path (hops H with the SNR of each hop, ending at TARGET; after 1–4 periods, strongest path first) | path offer |
-| `CALL HL40 FREQ` | Meet me on... | meet me on HFLink at FREQ MHz |
+| `CALL HL40 FREQ` | QSY TO ? | please QSY to FREQ MHz (the operator answers Yes/No; nothing happens after 10 s) |
 | `CALL HL41` | answer to HL40 | OK, going there |
 
 * Only stations that send these commands are HFLink stations. Other JS8 traffic is ignored and never enters Stations heard or the routing map.

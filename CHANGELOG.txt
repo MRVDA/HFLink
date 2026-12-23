@@ -1,5 +1,16 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.15-dev  (2026-12-22)  Tooltips, QSY TO ?
+  - Tooltips on every main-window button: what it does, and whether it goes through JS8Call, how and why.
+    Settings > Station > Show tooltips (a checkbox) turns them off.
+  - "Meet me on..." is now "QSY TO ?" (still HL40/HL41 on the air). The other station gets a small Yes/No
+    pop-up that closes by itself after 10 s and does nothing. Yes sends the OK first, on the current
+    frequency, and tunes through flrig only after JS8Call has sent it; if JS8Call doesn't confirm within
+    30 s, HFLink asks before tuning. The radio's frequency never changes without the operator's action.
+  - Low power is switched with its main-window button only (gone from the Settings tabs), and its
+    description now says what it really does: waterfall off, simpler pop-up windows, screen updated
+    5 times a second instead of 10, flrig asked every 5 s instead of 2. Everything on the air works normally.
+
 1.9.14-dev  (2026-12-21)  Interface
   - Connected sign: a banner under the buttons shows CONNECTED to <call> (channel, SNR, speed level,
     time connected, sending progress), or Not connected. The window title (and the taskbar) says

@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.14-dev"
+VERSION = "1.9.15-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -4970,13 +4970,36 @@ class Engine:
             self.cmd_unproto(call, "HL40 %s" % freq)
         self.emit("log", text="Asked %s to meet on %s" % (call, freq))
 
+    def _qsy_watch_tick(self, now):
+        w = getattr(self, "_qsy_watch", None)
+        j = getattr(self, "js8", None)
+        if not w:
+            return
+        if w.get("own"):
+            if now - w["t0"] > 30:
+                self._qsy_watch = None
+                self.emit("qsy_sent", confirmed=False)
+            return
+        if j is not None and getattr(j, "ptt", False):
+            w["on"] = True
+        elif w.get("on"):
+            self._qsy_watch = None
+            self.emit("qsy_sent", confirmed=True)
+            return
+        if now - w["t0"] > 30:
+            self._qsy_watch = None
+            self.emit("qsy_sent", confirmed=False)
+
     def cmd_meet_ok(self, call, now=None):
         call = valid_call(call)
         if not call:
             return
+        now = time.monotonic() if now is None else now
         if self.js8_ok():
+            self._qsy_watch = dict(t0=now, on=False)          # 1.9.15: tune only after JS8Call sent it
             self.js8_send("%s HL41" % call, now)
         else:
+            self._qsy_watch = dict(t0=now, on=False, own=True)  # our own signal: tune after it went out
             self.cmd_unproto(call, "HL41")
 
     def cmd_hfl(self, now=None):
@@ -5346,6 +5369,7 @@ class Engine:
         if not self.tx_busy and not self._may_transmit(now):
             self.now_hint = now
             self._js8_tick(now)
+            self._qsy_watch_tick(now)
             self._housekeeping(now)
             return None
         if self._session_only:
@@ -5404,6 +5428,7 @@ class Engine:
     def _poll_tx_int(self, now):
         self.now_hint = now
         self._js8_tick(now)
+        self._qsy_watch_tick(now)
         self._housekeeping(now)
         if self.tx_busy:
             return None
@@ -5684,6 +5709,10 @@ class Engine:
         return (T_CONREQ, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode())
 
     def tx_done(self, now):
+        w = getattr(self, "_qsy_watch", None)
+        if w and w.get("own"):
+            self._qsy_watch = None
+            self.emit("qsy_sent", confirmed=True)
         self.tx_busy = False
         self.tx_span = None
         fl0 = self.fill
@@ -5737,7 +5766,7 @@ class Engine:
 HFL_CMDS = ("HFL?", "HFL", "HL20", "HL30", "HL31", "HL40", "HL41")
 
 
-YESNO_KEYS = ("wf_marks", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
+YESNO_KEYS = ("show_tips", "wf_marks", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
               "ask_callout_qsy", "callout_after_missed", "share_files", "auto_pickup",
               "js8_channels", "slow_pc", "fldigi_on", "flmsg_copy")
 
@@ -7057,7 +7086,7 @@ def rollcall_order(stations):
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")
 DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
                 js8_channels=False, slow_pc=False, theme="Olive drab",
-                retries=3, partial_hours=48, wf_smooth="Medium", wf_marks=True, ask_long_min=8,
+                retries=3, partial_hours=48, wf_smooth="Medium", wf_marks=True, ask_long_min=8, show_tips=True,
                 lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=10.0, lim_cool_min=10.0, lim_duty=50.0, fldigi_on=False, fldigi_host="127.0.0.1",
                 fldigi_port=7362, flmsg_path="", flmsg_copy=False,
                 low_power=False, auto_setup_done=False,
@@ -7104,6 +7133,80 @@ def save_cfg(cfg):
 
 
 # ------------------------------------------------------------------ GUI
+# 1.9.15: tooltips (what the button does; second line: whether it uses JS8Call, how and why)
+TIPS = {
+    "Connect": ("Links to the station in the Call box for live keyboard chat. Messages and files don't need it. "
+                "Red while linked: press to disconnect.",
+                "HFLink's own signal: a live link needs HFLink's speed and error correction."),
+    "Abort": ("Stops what HFLink is transmitting or trying to send, right now.", ""),
+    "HFL? Roll Call": ("Asks which HFLink stations are on the air. Stations check in, and you get a list with "
+                       "their signals.",
+                       "Through JS8Call when it's open (HFL?, on the next JS8 period), since your group already "
+                       "holds roll calls on JS8 and it copies weak signals. Otherwise HFLink's own roll call: up "
+                       "to 7 check-ins at once, no clock timing."),
+    "Call Out": ("Tells HFLink stations you're on the air and which stations you hear. Sends once.",
+                 "Through JS8Call when it's open (HL20), so more stations copy it and learn the paths. "
+                 "Otherwise on HFLink's own signal."),
+    "Find": ("Searches the network for a path to the station in the Call box. Only stations that can reach it "
+             "answer.",
+             "Through JS8Call when it's open (HL30, answers HL31), so a weak station can still be found. "
+             "Otherwise on HFLink's own signal."),
+    "EMERGENCY": ("For real emergencies only. Lifts HFLink's band limits until you end it or restart HFLink. "
+                  "Nothing is saved.",
+                  "Applies to HFLink's own signals and to what HFLink sends through JS8Call."),
+    "Forms": ("FLMSG forms you've received. Open one in FLMSG.", ""),
+    "Network": ("ON: your station relays and answers for others automatically. OFF: nothing goes out unless "
+                "you press something.",
+                "Other stations aren't told your setting. With OFF, your station simply stays quiet."),
+    "Settings": ("Your callsign, radio, frequencies, limits, folders and look.", ""),
+    "Freq": ("Pick a frequency. HFLink tunes the radio through flrig.", ""),
+    "Edit": ("Your frequency table: add, change, delete or reorder frequencies with a description.", ""),
+    "Ch 3-4": ("Also uses channels 3 and 4 (1800 and 2400 Hz) for more room. Turn off for radios with "
+               "narrow filters.", ""),
+    "Low power": ("For slow computers: waterfall off, simpler pop-up windows, fewer screen updates. Everything on "
+                  "the air still works.", ""),
+    "TX drive": ("Audio level going to the radio, remembered per band. Set it so the ALC barely moves.", ""),
+    "Tune": ("Sends a steady tone so you can set your power. Press again to stop.", "HFLink's own tone."),
+    "Roll call list": ("Choose who's in the roll call: heard stations or your imported roster.", ""),
+    "Import CSV": ("Load your group's roster file. It stays on your computer only.", ""),
+    "Forget selected": ("Removes the selected station from this list.", ""),
+    "Move up": ("Changes the station's turn in the roll call.", ""),
+    "Move down": ("Changes the station's turn in the roll call.", ""),
+    "Report a problem": ("Saves a zip of the log and settings where you choose. Send it to K7VDA on Telegram.", ""),
+    "Message": ("Type a short message and press Send. It goes to the station in the Call box, connecting by "
+                "itself.", "HFLink's network: it needs HFLink's error correction."),
+    "Send": ("Type a short message and press Send. It goes to the station in the Call box, connecting by "
+             "itself.", "HFLink's network: it needs HFLink's error correction."),
+    "New Message / Attach": ("Write a message with files or forms. HFLink finds the station, through relays "
+                             "if needed.", "HFLink's network: JS8 is too slow for files."),
+    "Broadcast": ("A one-way message to one station or to ALL. Nobody answers.", "HFLink's own signal."),
+    "JS8 relay": ("Sends a short text through JS8Call, passed from station to station.",
+                  "Always JS8Call (CALL>CALL>CALL MSG), so it reaches stations that don't run HFLink. "
+                  "Texts only, 200 characters or less."),
+    "QSY TO ?": ("Asks a station to change to another frequency with you.",
+                 "JS8Call only (HL40, reply HL41): a short request that gets through on a crowded or weak band."),
+    "Received files": ("Files and messages that reached you.", ""),
+    "Get file": ("Asks the network for a file. Up to 4 stations can send it to you at once (theoretically).",
+                 "HFLink's own signal, on up to 4 channels at once."),
+    "Outbox": ("Your messages still waiting to go out. Retry or delete them.", ""),
+    "Forward": ("Traffic other stations sent through you, waiting to go on. Press to send it now.",
+                "HFLink's network."),
+    "Partial files": ("Files you've only got part of. Get just the missing blocks.", ""),
+}
+TIP_NOTE = "Everything sent through JS8Call is checked against your band privileges first."
+
+
+def tip_key(text):
+    """Button text -> TIPS key ('Outbox (3)' -> 'Outbox', 'Network: ON' -> 'Network')."""
+    s = str(text or "").strip().rstrip(".").strip()
+    for k in ("Network", "Low power", "Ch 3-4", "Outbox", "Forward"):
+        if s.startswith(k):
+            return k
+    if s in ("Connect", "Disconnect"):
+        return "Connect"
+    return s if s in TIPS else None
+
+
 def parse_freq_mhz(s):
     """1.9.14: a frequency the way hams write it -> MHz, or None.
     7.1125, 7112.5, 7.112.5 (kHz with a dot), '7112.5 kHz', '7.1125 MHz' all give 7.1125."""
@@ -7575,6 +7678,7 @@ class App:
         if self.kit is None:
             self.root.configure(bg=BG)
         self.root.after(1000, self._link_tick)
+        self.root.after(300, self._attach_tips)
         sw = self.root.winfo_screenwidth()
         self.root.geometry("%dx760" % (1340 if sw >= 1400 else 1290 if sw >= 1340 else 1220))
         self._style()
@@ -7823,7 +7927,7 @@ class App:
         btn(bot, "Broadcast", self.broadcast).pack(side="left", padx=(0, 4))
         btn(bot, "JS8 relay...", lambda: self.js8_relay_dialog(
             valid_call(self.call_e.get()) or "", self.msg_e.get().strip())).pack(side="left", padx=(0, 4))
-        btn(bot, "Meet me on...", self.meet).pack(side="left", padx=(0, 4))
+        btn(bot, "QSY TO ?", self.meet).pack(side="left", padx=(0, 4))
         btn(bot, "Received files", self.open_rx_dir).pack(side="left", padx=(8, 4))
         btn(bot, "Get file...", self.get_file).pack(side="left", padx=(0, 4))
         self.outbox_b = btn(bot, "Outbox (0)", self.outbox_window)
@@ -7989,7 +8093,7 @@ class App:
         ttk.Button(bot, text="Broadcast", command=self.broadcast).pack(side="left", padx=2)
         ttk.Button(bot, text="JS8 relay...", command=lambda: self.js8_relay_dialog(
             valid_call(self.call_e.get()) or "", self.msg_e.get().strip())).pack(side="left", padx=2)
-        ttk.Button(bot, text="Meet me on...", command=self.meet).pack(side="left", padx=2)
+        ttk.Button(bot, text="QSY TO ?", command=self.meet).pack(side="left", padx=2)
         ttk.Button(bot, text="Received files", command=self.open_rx_dir).pack(side="left", padx=(10, 2))
         ttk.Button(bot, text="Get file...", command=self.get_file).pack(side="left", padx=2)
         self.outbox_b = ttk.Button(bot, text="Outbox (0)", command=self.outbox_window)
@@ -8721,6 +8825,98 @@ class App:
         self._lan_look()
         self._start()
 
+    # ---------------------------------------------------------- tooltips (1.9.15)
+    def _tip_bind(self, w, key=None):
+        """Show a tooltip after 3/4 s of resting the mouse on w. key=None: from the widget's text,
+        looked up again each time (the Connect button turns into Disconnect)."""
+        state = {}
+
+        def hide(*_):
+            j = state.pop("job", None)
+            if j is not None:
+                try:
+                    self.root.after_cancel(j)
+                except Exception:
+                    pass
+            tw = state.pop("win", None)
+            if tw is not None:
+                try:
+                    tw.destroy()
+                except Exception:
+                    pass
+
+        def show():
+            state.pop("job", None)
+            if not self.cfg.get("show_tips", True):
+                return
+            k = key
+            if k is None:
+                try:
+                    k = tip_key(w.cget("text"))
+                except Exception:
+                    k = None
+            if not k or k not in TIPS:
+                return
+            main, note = TIPS[k]
+            hide()
+            try:
+                tw = self.tk.Toplevel(self.root)
+                tw.wm_overrideredirect(True)
+                tw.attributes("-topmost", True)
+                fr = self.tk.Frame(tw, bg=PANEL, highlightthickness=1, highlightbackground=DIM, padx=9, pady=6)
+                fr.pack()
+                self.tk.Label(fr, text=main, bg=PANEL, fg=FG, justify="left", wraplength=340,
+                              font=("Segoe UI", 10)).pack(anchor="w")
+                if note:
+                    self.tk.Label(fr, text=note, bg=PANEL, fg=DIM, justify="left", wraplength=340,
+                                  font=("Segoe UI", 9)).pack(anchor="w", pady=(3, 0))
+                tw.update_idletasks()
+                x = w.winfo_rootx()
+                y = w.winfo_rooty() + w.winfo_height() + 4
+                x = max(0, min(x, tw.winfo_screenwidth() - tw.winfo_reqwidth() - 4))
+                if y + tw.winfo_reqheight() > tw.winfo_screenheight():
+                    y = w.winfo_rooty() - tw.winfo_reqheight() - 4
+                tw.geometry("+%d+%d" % (x, y))
+                state["win"] = tw
+            except Exception:
+                pass
+
+        def enter(*_):
+            hide()
+            state["job"] = self.root.after(750, show)
+        try:
+            w.bind("<Enter>", enter, "+")
+            w.bind("<Leave>", hide, "+")
+            w.bind("<ButtonPress>", hide, "+")
+        except Exception:
+            pass
+
+    def _attach_tips(self):
+        """Tooltips on every main-window button (found by their text) and a few named controls."""
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, self.tk.Toplevel):
+                    continue
+                txt = None
+                try:
+                    txt = c.cget("text")
+                except Exception:
+                    pass
+                k = tip_key(str(txt).rstrip(":")) if txt else None
+                if k:
+                    self._tip_bind(c)
+                    continue                         # don't also bind the button's own inner parts
+                walk(c)
+        try:
+            walk(self.root)
+        except Exception:
+            pass
+        for attr, k in (("freq_cb", "Freq"), ("msg_e", "Message"), ("drive_s", "TX drive"),
+                        ("list_cb", "Roll call list")):
+            w = getattr(self, attr, None)
+            if w is not None:
+                self._tip_bind(w, k)
+
     def toggle_connect(self):
         """1.9.14: one button - Connect when idle, Disconnect while a link is up or being made."""
         e = self.engine
@@ -9292,8 +9488,9 @@ class App:
                             fg=BG if lp else DIM)
 
     def toggle_lp(self):
-        """Low power mode for slow PCs: no waterfall, slower screen updates, flrig polled less,
-        and other stations' roll-call check-ins are only decoded when we are net control."""
+        """Low power mode for slow PCs: waterfall off, simpler (square) buttons and panels in pop-up windows,
+        the screen updated 5 times a second instead of 10, flrig asked for the frequency every 5 s instead of 2.
+        Everything on the air works normally (decoding, sending, relaying, roll calls, Network)."""
         self.cfg["low_power"] = not bool(self.cfg.get("low_power", False))
         save_cfg(self.cfg)
         self._net_look()
@@ -9302,8 +9499,10 @@ class App:
             self.wf_c.delete("all")
             self.wf_c.create_text(10, 50, anchor="w", fill=DIM, font=("Segoe UI", 10),
                                   text="Waterfall off (Low power mode)")
-        self.write("Low power mode %s." % ("ON: waterfall off, lighter processing" if self.cfg["low_power"]
-                                            else "OFF"), "sys")
+        self.write("Low power mode %s." % ("ON: waterfall off, simpler pop-up windows (after a restart), fewer screen "
+                                            "updates, flrig asked less often. Everything on the air works "
+                                            "normally. For even less load: Settings > Channels > Slower computer"
+                                            if self.cfg["low_power"] else "OFF"), "sys")
 
     def toggle_net(self):
         self.cfg["network"] = not bool(self.cfg.get("network", False))
@@ -9522,30 +9721,87 @@ class App:
     def meet(self):
         from tkinter import simpledialog
         c = valid_call(self.call_e.get()) or self._sel_call()
-        c = valid_call(simpledialog.askstring("Meet me on HFLink", "Callsign to ask:", initialvalue=c or "",
+        c = valid_call(simpledialog.askstring("QSY TO ?", "Callsign to ask:", initialvalue=c or "",
                                               parent=self.root) or "")
         if not c:
             return
         f = self.freq_v.get().split()[0] if self.freq_v.get().strip() else ""
-        f = simpledialog.askstring("Meet me on HFLink", "Frequency (MHz):", initialvalue=f, parent=self.root)
+        f = simpledialog.askstring("QSY TO ?", "Frequency (MHz):", initialvalue=f, parent=self.root)
         if not f:
             return
         self.cmd("meet", c, f.strip())
-        self.write("Asked %s to meet you on %s MHz (HL40)." % (c, f.strip()), "me")
+        self.write("Asked %s to QSY to %s MHz (HL40)." % (c, f.strip()), "me")
 
     def _meet_request(self, call, freq, via):
-        def go():
+        """1.9.15: 'QSY TO ?' from another station. A small pop-up that closes by itself after 10 s and then
+        does nothing. Yes: the OK (HL41) goes out first on this frequency, and the radio is tuned only after
+        JS8Call has sent it. The frequency never changes without the operator's Yes."""
+        tk, ttk = self.tk, self.ttk
+        mhz = parse_freq_mhz(freq)
+        win = tk.Toplevel(self.root)
+        win.title("QSY TO ?")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        fr = ttk.Frame(win, padding=12)
+        fr.pack(fill="both", expand=True)
+        ttk.Label(fr, text="%s asks you to QSY to %s MHz." % (self._who(call), fmt_mhz(mhz) if mhz else freq),
+                  font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        left = ttk.Label(fr, text="", style="Dim.TLabel")
+        left.pack(anchor="w", pady=(4, 8))
+        state = dict(n=10, done=False)
+
+        def close():
+            state["done"] = True
+            if win.winfo_exists():
+                win.destroy()
+
+        def yes():
+            if state["done"]:
+                return
+            close()
+            if mhz is None:
+                self.write("Can't read the frequency %s from %s - not changing." % (freq, call), "err")
+                return
+            self._qsy_pending = dict(call=call, mhz=mhz)
             self.cmd("meet_ok", call)
-            try:
-                hz = float(freq) * 1e6
-                if self.driver is not None and hasattr(self.driver, "set_freq") and self.cfg.get("audio_mode") != "lan":
-                    self.driver.set_freq(hz)
-            except ValueError:
-                pass
-            self.write("Going to %s MHz to meet %s." % (freq, call), "ok")
-        self._ask("meet_" + call, "Meet request",
-                  "%s asks you to meet on %s MHz for a file transfer (HL40, via %s)." % (self._who(call), freq, via),
-                  [("Go there", go), ("No thanks", None)])
+            self.write("Sending OK to %s, then QSY to %s MHz..." % (call, fmt_mhz(mhz)), "sys")
+
+        def tick():
+            if state["done"] or not win.winfo_exists():
+                return
+            left.configure(text="Closes in %d s (nothing happens)" % state["n"])
+            state["n"] -= 1
+            if state["n"] < 0:
+                close()
+                return
+            win.after(1000, tick)
+        bf = ttk.Frame(fr)
+        bf.pack(anchor="e")
+        ttk.Button(bf, text="Yes", command=yes).pack(side="left", padx=4)
+        ttk.Button(bf, text="No", command=close).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", close)
+        tick()
+
+    def _qsy_now(self, confirmed):
+        """The OK went out (or JS8Call never confirmed it): tune now, or ask the operator first."""
+        q = getattr(self, "_qsy_pending", None)
+        self._qsy_pending = None
+        if not q:
+            return
+
+        def tune():
+            if self.driver is not None and hasattr(self.driver, "set_freq") and self.cfg.get("audio_mode") != "lan":
+                self.driver.set_freq(q["mhz"] * 1e6)
+            self.write("QSY to %s MHz to meet %s." % (fmt_mhz(q["mhz"]), q["call"]), "ok")
+        if confirmed:
+            tune()
+            return
+        from tkinter import messagebox
+        if messagebox.askyesno("QSY TO ?", "JS8Call didn't confirm the OK to %s.\n\nQSY to %s MHz anyway?" % (
+                q["call"], fmt_mhz(q["mhz"])), parent=self.root):
+            tune()
+        else:
+            self.write("Staying on this frequency.", "sys")
 
     def _callout_timers(self):
         """Optional Call Out reminder / timer, as the operator set them (0 = off)."""
@@ -9745,6 +10001,8 @@ class App:
                         self.write("%s hears: %s" % (kw["call"], kw["text"]), "sys")
                 elif ev == "meet_request":
                     self._meet_request(kw["call"], kw["freq"], kw.get("via", ""))
+                elif ev == "qsy_sent":
+                    self._qsy_now(kw.get("confirmed", True))
                 elif ev == "meet_ok":
                     self.write("%s is going to the HFLink frequency (HL41)." % kw["call"], "ok")
                 elif ev == "ask_send":
@@ -10034,6 +10292,7 @@ class App:
                          [lim_label("lim_duty", v) for v in LIM_CHOICES["lim_duty"]]),
             "wf_smooth": ("Waterfall smoothing", "combo", ["Off", "Low", "Medium", "High"]),
             "wf_marks": ("Waterfall markers (scale, channels, callsigns, TX)", "combo", yesno),
+            "show_tips": ("Show tooltips", "check", None),
             "ask_long_min": ("Ask before sends longer than", "combo",
                              ["Off" if v <= 0 else "%g min" % v for v in ASK_LONG_CHOICES]),
             "rx_dir": ("Save received files to", "entry", None),
@@ -10042,7 +10301,7 @@ class App:
             "net_port": ("LAN test: UDP port", "entry", None),
         }
         tabs = [
-            ("Station", ["call", "country", "license_class", "rx_dir", "low_power", "wf_smooth", "wf_marks", "theme"]),
+            ("Station", ["call", "country", "license_class", "rx_dir", "wf_smooth", "wf_marks", "show_tips", "theme"]),
             ("Radio & Audio", ["audio_mode", "in_dev", "out_dev", "rate", "ptt", "flrig_host", "flrig_port",
                                "port", "txdelay", "freq_unknown"]),
             ("JS8Call", ["js8_enabled", "js8_group", "js8_port"]),
@@ -10114,6 +10373,9 @@ class App:
             elif kind == "entry":
                 v.set(str(self.cfg.get(key, "")))
                 w = ttk.Entry(win_, textvariable=v, width=42)
+            elif kind == "check":                        # 1.9.15: a real checkbox
+                v.set("yes" if self.cfg.get(key, True) else "no")
+                w = ttk.Checkbutton(win_, variable=v, onvalue="yes", offvalue="no")
             else:
                 val = self.cfg.get(key, "")
                 if key == "ptt":

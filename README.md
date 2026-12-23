@@ -155,7 +155,10 @@ Like fldigi and other digital-mode programs, HFLink keys every radio through **f
 * **Settings → Copy from my other programs** repeats the auto-match. **Check flrig / PTT** (also **Check flrig PTT (Windows).bat**) test-keys through flrig without audio and explains what to do if the radio doesn't key.
 
 ## Low power mode (slow PCs)
-Click **Low power** (top right) on PCs that struggle, such as a laptop also running flrig and several other programs. It turns the waterfall off, slows screen updates, polls flrig less often, and only decodes other stations' roll-call check-ins when you are net control. Sending, receiving, roll call check-in and relaying all work normally.
+Click **Low power** (top right) on PCs that struggle, such as a laptop also running flrig and several other programs. It turns the waterfall off, uses simpler (square) buttons and panels in pop-up windows, updates the screen 5 times a second instead of 10, and asks flrig for the frequency every 5 seconds instead of 2. Everything on the air works normally: decoding, sending, relaying, roll calls and Network. For even less load: Settings > Channels > *Slower computer: listen on the main channel only*. (Low power is switched with its button only; it is no longer in the Settings tabs.)
+
+## Tooltips
+Rest the mouse on any main-window button for a moment and a small box says what it does, and whether it goes through JS8Call, how and why. Settings > Station > **Show tooltips** turns them off.
 
 ## flrig
 * HFLink talks to flrig at 127.0.0.1 port 12345 (flrig's defaults; change them in Settings if needed) and shows the dial frequency from flrig.
@@ -186,8 +189,10 @@ Click **Low power** (top right) on PCs that struggle, such as a laptop also runn
 | `HL20 CALL SNR HHMM ...` | Call Out | I'm here; these are the HFLink stations I hear |
 | `HL30 CALL` | Find | Who can reach CALL? |
 | `HL31 CALL [HOP SNR ...]` | (automatic answer) | I can reach CALL, through these hops at these SNRs (no hops = it's me) |
-| `HL40 FREQ` | Meet me on... | Meet me on HFLink at FREQ MHz for a file transfer |
-| `HL41` | (Go there) | OK, going there |
+| `HL40 FREQ` | QSY TO ? | Please QSY to FREQ MHz |
+| `HL41` | (Yes) | OK, going there |
+
+**QSY TO ?** On the other station a small pop-up asks *"W7ABC asks you to QSY to 7.1125 MHz. Yes / No"*. It closes by itself after 10 seconds and then does nothing. **Yes** sends the OK (HL41) first, on the current frequency, and HFLink tunes the radio through flrig only after JS8Call has sent it. If JS8Call doesn't confirm within 30 seconds, HFLink asks before tuning. **HFLink never changes the radio's frequency without the operator's own action** (the Freq dropdown, or Yes here).
 
 Keyboard-to-keyboard chat stays in JS8Call and your other programs.
 

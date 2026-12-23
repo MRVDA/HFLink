@@ -55,4 +55,34 @@ big = e.estimate_send("W7ABC", 5000, now)
 check("bigger file: more sessions and cooldowns, total includes them",
       big["sessions"] >= est["sessions"] and abs(big["total"] - big["air"] - big["cooldowns"] * e.lim("lim_cool_min") * 60) < 1, big)
 check("new defaults: 5 min cooldown, 5 KB", H.LIM_DEFAULTS["lim_cool_min"] == 5.0 and H.LIM_DEFAULTS["lim_size_kb"] == 5.0)
+
+# 1.9.15: tooltips and QSY TO ?
+for txt, k in (("Connect", "Connect"), ("Disconnect", "Connect"), ("Outbox (3)", "Outbox"), ("Forward 2", "Forward"),
+               ("Network: ON", "Network"), ("Low power: OFF", "Low power"), ("Ch 3-4 ON", "Ch 3-4"),
+               ("Get file...", "Get file"), ("QSY TO ?", "QSY TO ?"), ("Nothing here", None)):
+    check("tooltip for %r" % txt, H.tip_key(txt) == k, H.tip_key(txt))
+check("Get file tooltip says (theoretically)", "(theoretically)" in H.TIPS["Get file"][0])
+check("no 'Meet me on' left", "Meet me on" not in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hflink.py")).read())
+
+
+class FakeJ:
+    connected = True
+    ptt = False
+    def __init__(s): s.sent = []
+    def send(s, t): s.sent.append(t)
+
+ev2 = []
+e2 = H.Engine(dict(call="W7QQQ"), lambda a, **k: ev2.append((a, k)))
+e2.js8 = FakeJ()
+e2.policy = lambda now, span=None: ("ok", "")
+e2.cmd_meet_ok("W7ABC", 0.0)
+check("QSY Yes: the OK goes out through JS8Call first", e2.js8.sent == ["W7ABC HL41"])
+e2._qsy_watch_tick(1.0)
+check("no tuning while JS8Call hasn't sent it", not any(a == "qsy_sent" for a, k in ev2))
+e2.js8.ptt = True; e2._qsy_watch_tick(5.0); e2.js8.ptt = False; e2._qsy_watch_tick(8.0)
+check("JS8Call sent it: tune (confirmed)", ("qsy_sent", dict(confirmed=True)) in ev2)
+ev2.clear()
+e2.cmd_meet_ok("W7ABC", 100.0)
+e2._qsy_watch_tick(131.0)
+check("no confirmation in 30 s: ask the operator (not confirmed)", ("qsy_sent", dict(confirmed=False)) in ev2)
 print("ALL OK" if ok else "SOME FAILED")
