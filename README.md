@@ -157,6 +157,11 @@ Like fldigi and other digital-mode programs, HFLink keys every radio through **f
 ## Low power mode (slow PCs)
 Click **Low power** (top right) on PCs that struggle, such as a laptop also running flrig and several other programs. It turns the waterfall off, uses simpler (square) buttons and panels in pop-up windows, updates the screen 5 times a second instead of 10, and asks flrig for the frequency every 5 seconds instead of 2. Everything on the air works normally: decoding, sending, relaying, roll calls and Network. For even less load: Settings > Channels > *Slower computer: listen on the main channel only*. (Low power is switched with its button only; it is no longer in the Settings tabs.)
 
+## Radio panel
+**Radio** (next to the Freq dropdown) opens a panel like flrig's: a big frequency readout you can tune by scrolling over a digit (or click a digit and use the arrow keys), a box to type a frequency, band buttons that jump to the first frequency on that band in your frequency table, the mode (with a warning if it isn't a data mode), and meters if your radio reports them through flrig (S-meter on receive; power, SWR and ALC on transmit). Meters are off in Low power and the LAN test. The frequency only ever changes when you scroll, type or click.
+
+When a station you asked to **QSY TO ?** says OK, HFLink asks *"QSY to ... now? Yes / No"* before it tunes your own radio.
+
 ## Tooltips
 Rest the mouse on any main-window button for a moment and a small box says what it does, and whether it goes through JS8Call, how and why. Settings > Station > **Show tooltips** turns them off.
 

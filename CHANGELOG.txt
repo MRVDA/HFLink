@@ -1,5 +1,16 @@
 HFLink change log  (dev versions: install each one over the last; settings are kept)
 
+1.9.17-dev  (2026-12-23)  Radio panel, QSY on your side, on-air test checklist
+  - Radio button (next to the Freq dropdown): a panel like flrig's. Big frequency readout - scroll over a
+    digit to tune it, or click a digit and use the arrow keys; type a frequency (7.1125, 7112.5, 7.112.5);
+    band buttons jump to the first frequency on that band in your frequency table. Shows the mode (warns if
+    it isn't a data mode) and the description from your table. Meters if your radio reports them through
+    flrig: S-meter on receive; power, SWR and ALC on transmit. Meters are off in Low power and the LAN test.
+    The frequency only changes when you scroll, type or click.
+  - QSY TO ?: when the station you asked says OK, HFLink asks "QSY to ... now? Yes / No" before tuning
+    your own radio.
+  - ON_AIR_TEST_CHECKLIST.md: a one-page test plan for testers.
+
 1.9.16-dev  (2026-12-23)  Fix: Call Out, HFL? and Find through JS8Call went out without your callsign
   JS8Call only puts your callsign in front of a message that is addressed to a station or a group.
   HFLink sent its net-wide commands as bare text (just "HL20"), so they went out with no callsign and

@@ -53,7 +53,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HFLink"
-VERSION = "1.9.16-dev"
+VERSION = "1.9.17-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -7162,6 +7162,9 @@ TIPS = {
                 "Other stations aren't told your setting. With OFF, your station simply stays quiet."),
     "Settings": ("Your callsign, radio, frequencies, limits, folders and look.", ""),
     "Freq": ("Pick a frequency. HFLink tunes the radio through flrig.", ""),
+    "Radio": ("Opens the radio panel: a big frequency readout you can tune by scrolling over a digit, band "
+              "buttons from your frequency table, the mode, and meters if your radio reports them.",
+              "Everything goes through flrig. The frequency only changes when you scroll, type or click."),
     "Edit": ("Your frequency table: add, change, delete or reorder frequencies with a description.", ""),
     "Ch 3-4": ("Also uses channels 3 and 4 (1800 and 2400 Hz) for more room. Turn off for radios with "
                "narrow filters.", ""),
@@ -7196,6 +7199,14 @@ TIPS = {
     "Partial files": ("Files you've only got part of. Get just the missing blocks.", ""),
 }
 TIP_NOTE = "Everything sent through JS8Call is checked against your band privileges first."
+
+
+DATA_MODES = ("DATA", "PKT", "DIG", "USB-D", "D-U", "USBD", "RTTY-R")   # 1.9.17: data / digital modes
+
+
+def is_data_mode(mode):
+    m = str(mode or "").upper()
+    return any(k in m for k in DATA_MODES)
 
 
 def tip_key(text):
@@ -7806,6 +7817,7 @@ class App:
         self.root.option_add("*TCombobox*Listbox.foreground", FG)
 
     def _ptt_set(self, on):
+        self._tx_on = bool(on)
         if self.kit is not None:
             P = self.kit.P
             self.ptt_l.configure(text=" TX " if on else " RX ", text_color=P["tx"] if on else P["text"])
@@ -7871,6 +7883,7 @@ class App:
         self.freq_v = tk.StringVar(value="")
         self.freq_cb = k.option(st, ["-"], lambda v: self._pick_freq(), width=130, variable=self.freq_v)
         self.freq_cb.pack(side="right", padx=(2, 0))
+        btn(st, "Radio", self.radio_window, wide=56).pack(side="right", padx=(4, 0))
         btn(st, "Edit", self.freq_table_window, wide=50).pack(side="right", padx=(4, 0))
         lab(st, "Freq (MHz):", color=P["muted"]).pack(side="right")
         self._freq_values()
@@ -8033,6 +8046,7 @@ class App:
         self.freq_cb.pack()
         _po.pack(side="right", padx=(2, 0))
         self.freq_cb.bind("<<ComboboxSelected>>", lambda e: self._pick_freq())
+        ttk.Button(st, text="Radio", command=self.radio_window).pack(side="right", padx=(4, 0))
         ttk.Button(st, text="Edit", command=self.freq_table_window).pack(side="right", padx=(4, 0))
         ttk.Label(st, text="Freq (MHz):", style="Dim.TLabel").pack(side="right")
         self._freq_values()
@@ -9731,6 +9745,7 @@ class App:
         f = simpledialog.askstring("QSY TO ?", "Frequency (MHz):", initialvalue=f, parent=self.root)
         if not f:
             return
+        self._qsy_asked = dict(call=c, mhz=parse_freq_mhz(f), t=time.monotonic())
         self.cmd("meet", c, f.strip())
         self.write("Asked %s to QSY to %s MHz (HL40)." % (c, f.strip()), "me")
 
@@ -9783,6 +9798,243 @@ class App:
         ttk.Button(bf, text="No", command=close).pack(side="left")
         win.protocol("WM_DELETE_WINDOW", close)
         tick()
+
+    def _qsy_ok(self, call):
+        """1.9.17: the station we asked to QSY said OK. Ask before tuning our own radio (never automatic)."""
+        q = getattr(self, "_qsy_asked", None)
+        if not q or q["call"] != call or time.monotonic() - q["t"] > 600 or q["mhz"] is None:
+            return
+        self._qsy_asked = None
+        from tkinter import messagebox
+        if messagebox.askyesno("QSY TO ?", "%s said OK.\n\nQSY to %s MHz now?" % (call, fmt_mhz(q["mhz"])),
+                               parent=self.root):
+            if self.driver is not None and hasattr(self.driver, "set_freq") and self.cfg.get("audio_mode") != "lan":
+                self.driver.set_freq(q["mhz"] * 1e6)
+            self.write("QSY to %s MHz to meet %s." % (fmt_mhz(q["mhz"]), call), "ok")
+        else:
+            self.write("Staying on this frequency.", "sys")
+
+    def radio_window(self):
+        """1.9.17: radio panel like flrig's - big frequency readout (scroll over a digit to tune, click a
+        digit to pick it, arrow keys), typed frequency, band buttons from the frequency table, mode, and
+        meters if the radio reports them through flrig. The frequency only changes on the operator's action."""
+        old = getattr(self, "_radio_win", None)
+        if old is not None and old.winfo_exists():
+            old.lift()
+            return
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        self._radio_win = win
+        win.title("Radio")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        S = dict(hz=None, pending=None, job=None, sel=4, meters={}, stop=False, methods=None)
+        STEPS = [10e6, 1e6, None, 100e3, 10e3, 1e3, None, 100, 10, 1]
+        top = tk.Frame(win, bg=BG, padx=12, pady=10)
+        top.pack(fill="x")
+        disp = tk.Frame(top, bg="#0f140c", highlightthickness=1, highlightbackground=DIM, padx=10, pady=4)
+        disp.pack(side="left")
+        cells = []
+        for i, st in enumerate(STEPS):
+            l = tk.Label(disp, text="0" if st else ".", bg="#0f140c", fg="#e8c56a" if st else DIM,
+                         font=("Consolas", 30, "bold"), padx=1)
+            l.pack(side="left")
+            cells.append(l)
+        side = tk.Frame(top, bg=BG, padx=12)
+        side.pack(side="left", fill="y")
+        mode_l = tk.Label(side, text="", bg=PANEL, fg=FG, font=("Segoe UI", 11, "bold"), padx=8, pady=2)
+        mode_l.pack(anchor="w")
+        desc_l = tk.Label(side, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
+        desc_l.pack(anchor="w", pady=(4, 0))
+        warn_l = tk.Label(side, text="", bg=BG, fg="#e2b04a", font=("Segoe UI", 9))
+        warn_l.pack(anchor="w")
+        tk.Label(win, text="Scroll over a digit to tune it. Click a digit to pick it, then use the arrow keys "
+                 "or the wheel.", bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(anchor="w", padx=12)
+
+        def show(hz):
+            if hz is None:
+                for i, st in enumerate(STEPS):
+                    if st:
+                        cells[i].configure(text="-")
+                return
+            hz = int(round(hz))
+            s = "%2d%03d%03d" % (hz // 1000000, (hz // 1000) % 1000, hz % 1000)
+            j = 0
+            for i, st in enumerate(STEPS):
+                if st:
+                    ch = s[j]
+                    j += 1
+                    cells[i].configure(text=ch if ch != " " else " ",
+                                       font=("Consolas", 30, "bold underline" if i == S["sel"] else "bold"))
+            desc = next((d for f, d in freq_table(self.cfg) if abs(f * 1e6 - hz) < 50), "")
+            desc_l.configure(text=desc)
+
+        def apply():
+            S["job"] = None
+            hz = S["pending"]
+            if hz is None:
+                return
+            if self.driver is not None and hasattr(self.driver, "set_freq") and self.cfg.get("audio_mode") != "lan":
+                self.driver.set_freq(hz)
+            else:
+                self.write("Can't tune: the radio isn't connected.", "err")
+            S["hold"] = time.monotonic() + 1.5          # let flrig catch up before reading it again
+
+        def change(step, d):
+            base = S["pending"] if S["pending"] is not None else S["hz"]
+            if base is None:
+                return
+            hz = max(100000.0, min(60e6, base + d * step))
+            S["pending"] = hz
+            show(hz)
+            if S["job"] is not None:
+                win.after_cancel(S["job"])
+            S["job"] = win.after(350, apply)
+
+        def wheel(i, ev):
+            d = 1 if (getattr(ev, "delta", 0) > 0 or getattr(ev, "num", 0) == 4) else -1
+            S["sel"] = i
+            change(STEPS[i], d)
+
+        def pick(i):
+            S["sel"] = i
+            show(S["pending"] if S["pending"] is not None else S["hz"])
+        for i, st in enumerate(STEPS):
+            if st:
+                cells[i].bind("<MouseWheel>", lambda e, i=i: wheel(i, e))
+                cells[i].bind("<Button-4>", lambda e, i=i: wheel(i, e))
+                cells[i].bind("<Button-5>", lambda e, i=i: wheel(i, e))
+                cells[i].bind("<Button-1>", lambda e, i=i: pick(i))
+        win.bind("<Up>", lambda e: change(STEPS[S["sel"]], 1))
+        win.bind("<Down>", lambda e: change(STEPS[S["sel"]], -1))
+
+        row = tk.Frame(win, bg=BG, padx=12, pady=8)
+        row.pack(fill="x")
+        for name in ("80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m"):
+            first = next((f for f, d in freq_table(self.cfg) if band_of(f * 1e6) == name), None)
+
+            def go(f=first, n=name):
+                if f is None:
+                    self.write("No %s frequency in your frequency table yet (Edit)." % n, "sys")
+                    return
+                S["pending"] = f * 1e6
+                show(S["pending"])
+                apply()
+            ttk.Button(row, text=name, command=go, width=5).pack(side="left", padx=(0, 3))
+        ev_ = tk.StringVar()
+        ent = ttk.Entry(row, textvariable=ev_, width=11)
+        ent.pack(side="right")
+
+        def typed(*_):
+            f = parse_freq_mhz(ev_.get())
+            if f is None:
+                self.write("Can't read \"%s\". Write it like 7.1125 or 7112.5." % ev_.get().strip(), "err")
+                return
+            S["pending"] = f * 1e6
+            show(S["pending"])
+            apply()
+            ev_.set("")
+        ent.bind("<Return>", typed)
+        tk.Label(row, text="Type:", bg=BG, fg=DIM).pack(side="right", padx=(8, 4))
+
+        mf = tk.Frame(win, bg=BG, padx=12, pady=6)
+        mf.pack(fill="x")
+        bars = {}
+        for r, (k, lab) in enumerate((("s", "S-meter"), ("pwr", "Power"), ("swr", "SWR"), ("alc", "ALC"))):
+            tk.Label(mf, text=lab, bg=BG, fg=DIM, width=8, anchor="w").grid(row=r, column=0, sticky="w")
+            c = tk.Canvas(mf, width=260, height=10, bg=PANEL, highlightthickness=0)
+            c.grid(row=r, column=1, padx=6, pady=2)
+            v = tk.Label(mf, text="", bg=BG, fg=FG, width=14, anchor="w")
+            v.grid(row=r, column=2, sticky="w")
+            bars[k] = (c, v)
+
+        def poll_meters():
+            """Background: read the meters from flrig (only the ones this flrig offers), 1 per second."""
+            import threading
+            def run():
+                try:
+                    px = _flrig_proxy(self.cfg, timeout=2.0)
+                    try:
+                        S["methods"] = set(px.system.listMethods())
+                    except Exception:
+                        S["methods"] = set()
+                    while not S["stop"]:
+                        m = {}
+                        tx = getattr(self, "_tx_on", False)
+                        # SWR: rig.get_SWR gives the ratio (newer flrig); rig.get_swrmeter a 0-100 meter reading
+                        want = (("pwr", "rig.get_pwrmeter"), ("swr", "rig.get_SWR"), ("swrm", "rig.get_swrmeter"),
+                                ("alc", "rig.get_alc")) if tx else (("s", "rig.get_smeter"),)
+                        for k, meth in want:
+                            if k in m or (k == "swrm" and "swr" in m) or (S["methods"] and meth not in S["methods"]):
+                                continue
+                            a, b = meth.split(".", 1)
+                            try:
+                                m[k] = float(getattr(getattr(px, a), b)())
+                            except Exception:
+                                pass
+                        m["tx"] = tx
+                        S["meters"] = m
+                        time.sleep(1.0)
+                except Exception:
+                    S["meters"] = {"err": True}
+            threading.Thread(target=run, daemon=True).start()
+
+        def draw_meters():
+            m = S["meters"]
+            for k, (c, v) in bars.items():
+                c.delete("all")
+                if self.cfg.get("low_power"):
+                    v.configure(text="off (Low power)")
+                    continue
+                if m.get("err"):
+                    v.configure(text="flrig not answering")
+                    continue
+                tx = m.get("tx")
+                if (k == "s") == bool(tx):
+                    v.configure(text="TX only" if k != "s" else "RX only")
+                    continue
+                if k == "swr" and k not in m and "swrm" in m:
+                    x = m["swrm"]
+                    c.create_rectangle(0, 0, int(260 * max(0.0, min(1.0, x / 100.0))), 10, fill="#6b9a4a", outline="")
+                    v.configure(text="%.0f (meter)" % x)
+                    continue
+                if k not in m:
+                    v.configure(text="not reported")
+                    continue
+                x = m[k]
+                frac = max(0.0, min(1.0, (x - 1.0) / 2.0 if k == "swr" else x / 100.0))
+                col = "#d9534f" if (k == "swr" and x >= 2.0) or (k == "alc" and x > 50) else "#6b9a4a"
+                c.create_rectangle(0, 0, int(260 * frac), 10, fill=col, outline="")
+                v.configure(text=("%.1f:1" % x) if k == "swr" else ("%.0f" % x))
+
+        def refresh():
+            if S["stop"] or not win.winfo_exists():
+                return
+            d = self.driver
+            hz = getattr(d, "dial", None) if d is not None else None
+            if hz and S["job"] is None and time.monotonic() > S.get("hold", 0):
+                if S["pending"] is not None and abs(hz - S["pending"]) < 2:
+                    S["pending"] = None
+                if S["pending"] is None:
+                    S["hz"] = hz
+                    show(hz)
+            elif S["hz"] is None and not hz:
+                show(None)
+            mode = getattr(d, "mode", "") if d is not None else ""
+            mode_l.configure(text=mode or "mode ?")
+            warn_l.configure(text="" if (not mode or is_data_mode(mode)) else "Not a data mode - set DATA/USB-D")
+            draw_meters()
+            win.after(500, refresh)
+
+        def close():
+            S["stop"] = True
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close)
+        if not self.cfg.get("low_power") and self.cfg.get("audio_mode") != "lan":
+            poll_meters()
+        else:
+            S["meters"] = {}
+        refresh()
 
     def _qsy_now(self, confirmed):
         """The OK went out (or JS8Call never confirmed it): tune now, or ask the operator first."""
@@ -10006,7 +10258,8 @@ class App:
                 elif ev == "qsy_sent":
                     self._qsy_now(kw.get("confirmed", True))
                 elif ev == "meet_ok":
-                    self.write("%s is going to the HFLink frequency (HL41)." % kw["call"], "ok")
+                    self.write("%s said OK to the QSY (HL41)." % kw["call"], "ok")
+                    self._qsy_ok(kw["call"])
                 elif ev == "ask_send":
                     self._ask_send(kw)
                 elif ev == "ask_done":

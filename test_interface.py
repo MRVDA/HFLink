@@ -85,4 +85,9 @@ ev2.clear()
 e2.cmd_meet_ok("W7ABC", 100.0)
 e2._qsy_watch_tick(131.0)
 check("no confirmation in 30 s: ask the operator (not confirmed)", ("qsy_sent", dict(confirmed=False)) in ev2)
+
+# 1.9.17: data-mode check for the Radio panel
+for m, want in (("DATA-U", True), ("USB-D", True), ("PKTUSB", True), ("DIG", True), ("USB", False), ("LSB", False), ("", False)):
+    check("data mode %r" % m, H.is_data_mode(m) == want)
+check("Radio has a tooltip", "Radio" in H.TIPS and H.tip_key("Radio") == "Radio")
 print("ALL OK" if ok else "SOME FAILED")
