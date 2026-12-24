@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# HFLink installer for Linux (Mint, Ubuntu, Debian, Fedora, Arch, Raspberry Pi OS)
+# HF Courier installer for Linux (Mint, Ubuntu, Debian, Fedora, Arch, Raspberry Pi OS)
 # Double-click and choose "Run in Terminal", or run:  bash install_linux.sh
 cd "$(dirname "$0")" || exit 1
 echo
-echo " HFLink installer for Linux"
+echo " HF Courier installer for Linux"
 echo " --------------------------"
 
 pause_exit() { echo; read -r -p " Press Enter to close..." _; exit "${1:-0}"; }
@@ -32,23 +32,23 @@ if getent group dialout >/dev/null && ! id -nG "$USER" | grep -qw dialout; then
     sudo usermod -aG dialout "$USER" && echo " Added $USER to the 'dialout' group (log out and back in once)."
 fi
 
-chmod +x start_hflink.sh
+chmod +x start_hfcourier.sh
 # desktop launcher
-cat > HFLink.desktop <<EOF
+cat > HFCourier.desktop <<EOF
 [Desktop Entry]
 Type=Application
-Name=HFLink
+Name=HF Courier
 Comment=HF ARQ chat and file transfer
-Exec="$(pwd)/start_hflink.sh"
+Exec="$(pwd)/start_hfcourier.sh"
 Path=$(pwd)
-Icon=$(pwd)/hflink_icon.png
+Icon=$(pwd)/hfcourier_icon.png
 Terminal=false
 Categories=HamRadio;Network;
 EOF
-chmod +x HFLink.desktop
-mkdir -p "$HOME/.local/share/applications" && cp HFLink.desktop "$HOME/.local/share/applications/"
+chmod +x HFCourier.desktop
+mkdir -p "$HOME/.local/share/applications" && cp HFCourier.desktop "$HOME/.local/share/applications/"
 
 echo
-echo " Done. Start HFLink from your applications menu (Ham Radio / Internet),"
-echo " or double-click start_hflink.sh."
+echo " Done. Start HF Courier from your applications menu (Ham Radio / Internet),"
+echo " or double-click start_hfcourier.sh."
 pause_exit 0

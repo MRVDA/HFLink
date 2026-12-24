@@ -1,8 +1,8 @@
 #!/bin/bash
-# HFLink installer for macOS - double-click in Finder.
+# HF Courier installer for macOS - double-click in Finder.
 cd "$(dirname "$0")" || exit 1
 echo
-echo " HFLink installer for macOS"
+echo " HF Courier installer for macOS"
 echo " --------------------------"
 
 PY=""
@@ -27,9 +27,9 @@ echo " Using: $PY ($("$PY" --version))"
 ./.venv/bin/python -m pip install -r requirements.txt || { echo " *** Package install FAILED"; read -r -p " Press Enter..." _; exit 1; }
 ./.venv/bin/python -c "import numpy, scipy, sounddevice, reedsolo, serial, tkinter; print('  All packages OK')" \
     || { echo " *** Something is still missing"; read -r -p " Press Enter..." _; exit 1; }
-chmod +x "Start HFLink (Mac).command"
+chmod +x "Start HF Courier (Mac).command"
 
 echo
-echo " Done. Double-click \"Start HFLink (Mac).command\" to run HFLink."
-echo " The first time, macOS asks for microphone access: click Allow, or HFLink can't hear the radio."
+echo " Done. Double-click \"Start HF Courier (Mac).command\" to run HF Courier."
+echo " The first time, macOS asks for microphone access: click Allow, or HF Courier can't hear the radio."
 read -r -p " Press Enter to close..." _

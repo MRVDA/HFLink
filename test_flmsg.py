@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -7,14 +7,14 @@
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
 """FLMSG simulation (1.9.7): checksum, finding forms in fldigi text, rebuilding from damaged
-copies, and sending a form over HFLink (direct and through a relay with fading).
+copies, and sending a form over HF Courier (direct and through a relay with fading).
 Usage: python test_flmsg.py"""
 import os
 import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hflink as F
+import hfcourier as F
 
 RESULTS = []
 
@@ -84,7 +84,7 @@ def text_tests():
 
 
 def radio_tests():
-    """The same form as an attachment over HFLink's own modem."""
+    """The same form as an attachment over HF Courier's own modem."""
     import sim_test as S
     data = FORM.encode()
     # direct, poor signal
@@ -94,7 +94,7 @@ def radio_tests():
     ms.run(900, stop=lambda: ms.events(B, "message"))
     got = ms.events(B, "message")
     ok = got and got[0]["files"] and got[0]["files"][0][1] == data
-    check("form over HFLink, direct at -3 dB, arrives exact", bool(ok), "%.0f s" % ms.t)
+    check("form over HF Courier, direct at -3 dB, arrives exact", bool(ok), "%.0f s" % ms.t)
     # through a relay
     R = "W7MID"
     ms = S.MultiSim([A, R, B], 3, cfgs={R: dict(network=True)},
@@ -107,7 +107,7 @@ def radio_tests():
     ms.run(1200, stop=lambda: ms.events(B, "message"))
     got = ms.events(B, "message")
     ok = got and got[0]["files"] and got[0]["files"][0][1] == data
-    check("form over HFLink through a relay, arrives exact", bool(ok), "%.0f s, via %s" % (
+    check("form over HF Courier through a relay, arrives exact", bool(ok), "%.0f s, via %s" % (
         ms.t, got[0].get("via") if got else None))
     w = F.make_wrap("N0CALL-20261216-1830.213", FORM)
     check("arrived form re-checks with FLMSG's checksum", F.find_wraps(w)[0][3])

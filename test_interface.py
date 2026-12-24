@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -6,10 +6,10 @@
 # This program is distributed in the hope that it will be useful, but WITHOUT ANY
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
-"""1.9.14 interface: frequency formats and table, JS8 heard list, HFL/JS8 readings, send estimate."""
+"""1.9.14 interface: frequency formats and table, JS8 heard list, HFC/JS8 readings, send estimate."""
 import sys, os, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hflink as H
+import hfcourier as H
 
 ok = True
 
@@ -34,20 +34,20 @@ ev = []
 e = H.Engine(dict(call="W7QQQ"), lambda a, **k: ev.append((a, k)))
 now = 1000.0
 e._hear("W7ABC", -3.0, now, ch=2)
-check("HFLink reading marked HFL", e.heard_src.get("W7ABC") == "HFL" and e.marks["W7ABC"][0] == "HFL")
+check("HF Courier reading marked HFC", e.heard_src.get("W7ABC") == "HFC" and e.marks["W7ABC"][0] == "HFC")
 e._hear("W7ABC", +9.0, now + 10, src="JS8")
-check("fresh HFL reading not replaced by JS8", e.heard["W7ABC"][1] == -3.0)
+check("fresh HFC reading not replaced by JS8", e.heard["W7ABC"][1] == -3.0)
 e._hear("N7CCC", -6.0, now, src="JS8")
-check("JS8 reading kept when there is no HFL one", e.heard_src.get("N7CCC") == "JS8")
+check("JS8 reading kept when there is no HFC one", e.heard_src.get("N7CCC") == "JS8")
 check("station event carries the source", any(a == "station" and k.get("src") == "JS8" for a, k in ev))
 e._js8_heard_note("W7KKK", -12, 1850, now)
 e._js8_heard_note("W7XYZ", +2, 1900, now)
 rows = e.js8_heard_rows(now)
 check("JS8 heard list, strongest first", [r[0] for r in rows] == ["W7XYZ", "W7KKK"], rows)
 check("JS8-only stations stay out of Stations heard", "W7KKK" not in e.heard and "W7XYZ" not in e.heard)
-check("HFLink-only station recognized", e.hflink_only("W7ABC", now) and not e.hflink_only("W7KKK", now))
-e._js8_cmd("N7CCC", "", "HL20", [], -6.0, now)
-check("'using HFLink' list = HFLink commands heard through JS8", [r[0] for r in e.js8_heard_rows(now, hfl_only=True)] == ["N7CCC"])
+check("HF Courier-only station recognized", e.courier_only("W7ABC", now) and not e.courier_only("W7KKK", now))
+e._js8_cmd("N7CCC", "", "HC20", [], -6.0, now)
+check("'using HF Courier' list = HF Courier commands heard through JS8", [r[0] for r in e.js8_heard_rows(now, hfl_only=True)] == ["N7CCC"])
 est = e.estimate_send("W7ABC", 2000, now)
 check("estimate for a heard station", est is not None and est["hops"] == 1 and est["total"] >= est["air"] > 0, est)
 check("no estimate for an unknown station", e.estimate_send("W1AW", 2000, now) is None)
@@ -62,7 +62,7 @@ for txt, k in (("Connect", "Connect"), ("Disconnect", "Connect"), ("Outbox (3)",
                ("Get file...", "Get file"), ("QSY TO ?", "QSY TO ?"), ("Nothing here", None)):
     check("tooltip for %r" % txt, H.tip_key(txt) == k, H.tip_key(txt))
 check("Get file tooltip says (theoretically)", "(theoretically)" in H.TIPS["Get file"][0])
-check("no 'Meet me on' left", "Meet me on" not in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hflink.py")).read())
+check("no 'Meet me on' left", "Meet me on" not in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hfcourier.py")).read())
 
 
 class FakeJ:
@@ -76,7 +76,7 @@ e2 = H.Engine(dict(call="W7QQQ"), lambda a, **k: ev2.append((a, k)))
 e2.js8 = FakeJ()
 e2.policy = lambda now, span=None: ("ok", "")
 e2.cmd_meet_ok("W7ABC", 0.0)
-check("QSY Yes: the OK goes out through JS8Call first", e2.js8.sent == ["W7ABC HL41"])
+check("QSY Yes: the OK goes out through JS8Call first", e2.js8.sent == ["W7ABC HC41"])
 e2._qsy_watch_tick(1.0)
 check("no tuning while JS8Call hasn't sent it", not any(a == "qsy_sent" for a, k in ev2))
 e2.js8.ptt = True; e2._qsy_watch_tick(5.0); e2.js8.ptt = False; e2._qsy_watch_tick(8.0)

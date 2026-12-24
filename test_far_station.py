@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -11,7 +11,7 @@ roll call with SNR reports, then a 3 KB message to the farthest station.
 Usage: python test_far_station.py SEED   (try seeds 1-7; each should print DELIVERED)"""
 import sys, random, queue, math, time, itertools
 import os; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hflink as H, hflink_virtual_net as V
+import hfcourier as H, hfcourier_virtual_net as V
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 random.seed(seed)
 uq = queue.Queue()

@@ -1,5 +1,5 @@
-# Lists the HFLink zips in your Downloads folder and installs the one you choose over this
-# HFLink folder. Settings, roster and received files are kept (they live in your user folder).
+# Lists the HF Courier zips in your Downloads folder and installs the one you choose over this
+# HF Courier folder. Settings, roster and received files are kept (they live in your user folder).
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -13,17 +13,17 @@ function Ver-Key([string]$v) {
 }
 
 $installed = "?"
-$hp = Join-Path $here "hflink.py"
+$hp = Join-Path $here "hfcourier.py"
 if (Test-Path $hp) { $installed = Get-Ver (Get-Content -Raw $hp) }
 
-$zips = Get-ChildItem -Path (Join-Path $env:USERPROFILE "Downloads") -Filter "HFLink*.zip" -ErrorAction SilentlyContinue
-if (-not $zips) { Write-Host "No HFLink zip found in your Downloads folder."; exit 1 }
+$zips = Get-ChildItem -Path (Join-Path $env:USERPROFILE "Downloads") -Filter "HFCourier*.zip" -ErrorAction SilentlyContinue
+if (-not $zips) { Write-Host "No HF Courier zip found in your Downloads folder."; exit 1 }
 $list = @()
 foreach ($z in $zips) {
     $v = "?"
     try {
         $a = [System.IO.Compression.ZipFile]::OpenRead($z.FullName)
-        $e = $a.Entries | Where-Object { $_.Name -eq "hflink.py" } | Select-Object -First 1
+        $e = $a.Entries | Where-Object { $_.Name -eq "hfcourier.py" } | Select-Object -First 1
         if ($e) { $r = New-Object System.IO.StreamReader($e.Open()); $v = Get-Ver ($r.ReadToEnd()); $r.Close() }
         $a.Dispose()
     } catch { }
@@ -31,7 +31,7 @@ foreach ($z in $zips) {
 }
 $list = $list | Sort-Object Key -Descending
 Write-Host ""
-Write-Host "Installed now: HFLink $installed"
+Write-Host "Installed now: HF Courier $installed"
 Write-Host ""
 for ($i = 0; $i -lt $list.Count; $i++) {
     $mark = ""
@@ -49,11 +49,11 @@ if ($installed -ne "?" -and (Ver-Key $pick.Ver) -lt (Ver-Key $installed)) {
     if ($ok -notmatch '^[yY]') { Write-Host "Nothing installed."; exit 0 }
 }
 Write-Host "Installing $($pick.Zip.Name) into $here"
-$tmp = Join-Path $env:TEMP ("hflink_update_" + [guid]::NewGuid())
+$tmp = Join-Path $env:TEMP ("hfcourier_update_" + [guid]::NewGuid())
 Expand-Archive -Path $pick.Zip.FullName -DestinationPath $tmp -Force
-$src = Get-ChildItem -Path $tmp -Recurse -Filter "hflink.py" | Select-Object -First 1
-if (-not $src) { Write-Host "That zip does not contain hflink.py"; exit 1 }
+$src = Get-ChildItem -Path $tmp -Recurse -Filter "hfcourier.py" | Select-Object -First 1
+if (-not $src) { Write-Host "That zip does not contain hfcourier.py"; exit 1 }
 Get-ChildItem -Path $src.DirectoryName -Force | Where-Object { $_.Name -ne ".venv" -and $_.Name -ne ".python.txt" } |
     ForEach-Object { Copy-Item -Path $_.FullName -Destination $here -Recurse -Force }
 Remove-Item -Recurse -Force $tmp
-Write-Host "HFLink is now version $(Get-Ver (Get-Content -Raw $hp))"
+Write-Host "HF Courier is now version $(Get-Ver (Get-Content -Raw $hp))"

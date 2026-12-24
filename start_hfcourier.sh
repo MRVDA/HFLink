@@ -1,9 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 cd "$(dirname "$0")" || exit 1
 if [ -x .venv/bin/python ]; then
     ./.venv/bin/python -c "import customtkinter" 2>/dev/null || ./.venv/bin/python -m pip install customtkinter==5.2.2
-    ./.venv/bin/python hflink.py
+    exec ./.venv/bin/python hfcourier.py
 else
-    echo "HFLink is not installed yet: double-click \"Install (Mac).command\" first."
+    echo "HF Courier is not installed yet: run install_linux.sh first."
     read -r -p "Press Enter to close..." _
 fi

@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -6,11 +6,11 @@
 # This program is distributed in the hope that it will be useful, but WITHOUT ANY
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
-"""Simulation tests for HFLink: modem sensitivity and a full ARQ session over a noisy channel."""
+"""Simulation tests for HF Courier: modem sensitivity and a full ARQ session over a noisy channel."""
 import sys, time, random
 import numpy as np
 from scipy.signal import hilbert
-import hflink as H
+import hfcourier as H
 
 def channel(x, snr_db, foff=0.0, rng=np.random, multipath=False):
     xs = np.real(hilbert(x) * np.exp(2j*np.pi*foff*np.arange(len(x))/H.FS)) if foff else x.copy()

@@ -1,4 +1,4 @@
-# UVLink / HFLink UI kit - Copyright (C) 2026 MRVDA and contributors, GPL-3.0
+# UVLink / HF Courier UI kit - Copyright (C) 2026 MRVDA and contributors, GPL-3.0
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -17,7 +17,7 @@ Build every screen ONLY from these functions. Do not pass colors, fonts or sizes
     ctk.set_appearance_mode("dark")
     root = ctk.CTk()
     kit = Kit(root, "Olive drab")
-    shell = kit.shell(title="HFLink", tabs=["Inbox", "Send", "Network"], on_tab=show_tab, on_stop=stop, on_menu=menu)
+    shell = kit.shell(title="HF Courier", tabs=["Inbox", "Send", "Network"], on_tab=show_tab, on_stop=stop, on_menu=menu)
 
 Needs: customtkinter==5.2.2 and themes.py (next to this file).
 """

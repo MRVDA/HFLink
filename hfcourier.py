@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -8,7 +8,7 @@
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
 """
-HFLink - an open HF emcomm file-sharing network: messages and files relayed station to station over HF SSB.
+HF Courier - an open HF emcomm file-sharing network: messages and files relayed station to station over HF SSB.
 
   * Four 500 Hz channels inside 300-2700 Hz: 600, 1200 (main / calling), 1800, 2400 Hz centers
   * Eight speed levels (HF1..HF8) that adapt automatically to conditions
@@ -31,7 +31,7 @@ HFLink - an open HF emcomm file-sharing network: messages and files relayed stat
   * Windows, Linux and macOS (Python 3.9+)
 
 Install:  double-click the installer for your system (or pip install -r requirements.txt)
-Run:      python hflink.py
+Run:      python hfcourier.py
 Protocol is fully described in this source file (public, per FCC 97.309).
 """
 import base64
@@ -41,6 +41,7 @@ import json
 import math
 import os
 import queue
+import shutil
 import random
 import struct
 import sys
@@ -52,8 +53,8 @@ from collections import deque
 import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
-APP = "HFLink"
-VERSION = "1.9.17-dev"
+APP = "HF Courier"
+VERSION = "2.0.0-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -162,7 +163,7 @@ NB_CODED = NB_DATA_BYTES + 2 + NB_RS            # + CRC16 = 28 bytes
 NB_DATA_SYMS = math.ceil(NB_CODED * 8 / 3)      # 75
 NB_NSYM = 7 + NB_DATA_SYMS + 7                  # Costas sync at start and end
 NB_LEN = NB_NSYM * NB_SPS                       # 11.4 s
-JS8_PERIOD = 15.0           # JS8 'Normal' transmit period: HFLink starts announcements on it too
+JS8_PERIOD = 15.0           # JS8 'Normal' transmit period: HF Courier starts announcements on it too
 NB_GROUP = JS8_PERIOD                           # seconds per roll-call group (11.4 s signal + guard)
 NB_CHARS = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/.-"
 
@@ -173,7 +174,7 @@ NB_CHARS = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/.-"
 # (b"R" + JSON header + b"\n" + message) and sent over normal ARQ links, one hop at
 # a time; each relay stores the message and forwards it (store-and-forward).
 HEARD_FRESH = 2 * 3600      # a station heard directly in the last 2 h counts as reachable
-NB_REPORT_N = 3             # stations listed in one SNR report / HFL? answer / Call Out
+NB_REPORT_N = 3             # stations listed in one SNR report / HFC? answer / Call Out
 # how long ago a station was heard, in a report (4 bits): upper edges in minutes
 AGE_EDGES_MIN = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 720]
 WEAK_DIRECT_SNR = 3.0       # a known path with a hop weaker than this is re-checked with Find
@@ -202,7 +203,7 @@ FILE_MIN_BYTES = 300        # a delivery with an attachment, or bigger than this
 HAVE_WAIT_S = 60.0          # HAVE? not answered in this long (older version): send everything
 RESUME_AUTO_S = 15.0        # Network ON: a cut-off file resumes by itself if nobody answers the pop-up
 DUTY_WINDOW_S = 600.0       # TX duty limit: share of the last 10 minutes spent transmitting
-LINK_SEEN_S = 20.0          # a channel with another HFLink link decoded this recently is in use
+LINK_SEEN_S = 20.0          # a channel with another HF Courier link decoded this recently is in use
 CC_HOLD_S = 1800            # an offer to carry ("CC") stays in our notes for 30 min
 PICKUP_GAP_S = 600          # ask the same holder for our traffic at most every 10 min
 # rough net speed (bps) of one ARQ hop at a given SNR, from ARQ simulation with HF fading (1.9.5)
@@ -921,32 +922,32 @@ COUNTRIES = {
                default="Basic with Honours", emergency=["CA48", "INTL"]),
 }
 
-# What each country's rules say and what HFLink does about it (shown in Settings > Rules...).
+# What each country's rules say and what HF Courier does about it (shown in Settings > Rules...).
 RULES_TEXT = {
     "US": [
-        ("Bandwidth - 97.307(f)", "HF data up to 2.8 kHz. HFLink is 500 Hz wide."),
+        ("Bandwidth - 97.307(f)", "HF data up to 2.8 kHz. HF Courier is 500 Hz wide."),
         ("Data segments - 97.305", "Checked against your licence class before every transmission, using the "
                                    "dial frequency and mode from flrig."),
-        ("Automatic control - 97.221", "HFLink doesn't guess whether you're at the station. What it does on its "
+        ("Automatic control - 97.221", "HF Courier doesn't guess whether you're at the station. What it does on its "
                                        "own (relaying, answering roll calls, Call Out timer) is set by you in "
                                        "Settings; automatic-control rules are the operator's responsibility."),
         ("Station ID - 97.119", "Callsign in every link, roll call, check-in, Find and broadcast frame. The "
                                 "separate ID (default every 10 min and at the end) is set in Settings."),
-        ("No encryption - 97.113(a)(4)", "HFLink never encrypts. What you send is your responsibility."),
+        ("No encryption - 97.113(a)(4)", "HF Courier never encrypts. What you send is your responsibility."),
         ("Public technique - 97.309(a)(4)", "PROTOCOL.md and the source code are included."),
         ("Emergencies - 97.403 / 97.405", "EMERGENCY button, with a warning."),
     ],
     "CA": [
         ("Bands and bandwidth - RBR-4 Schedule I", "No legal data sub-bands: any part of a band within its "
-                                                   "bandwidth limit (1 kHz on 30 m). HFLink is 500 Hz wide. "
+                                                   "bandwidth limit (1 kHz on 30 m). HF Courier is 500 Hz wide. "
                                                    "Please follow the voluntary RAC band plan."),
         ("Qualification below 30 MHz - RBR-4", "Basic only: no HF. Honours, Morse or Advanced: all HF bands."),
-        ("Station ID - RBR-4", "Start and end of each exchange and at least every 30 min. HFLink IDs every "
+        ("Station ID - RBR-4", "Start and end of each exchange and at least every 30 min. HF Courier IDs every "
                                "frame type; in Canadian mode the separate ID goes at least every 30 min "
-                               "(0 or a longer setting counts as 30). No HFLink transmitting on 60 m."),
+                               "(0 or a longer setting counts as 30). No HF Courier transmitting on 60 m."),
         ("Retransmission - RBR-4 s.11", "Automatic retransmission below 29.5 MHz only of signals from "
                                         "HF-qualified operators. Relaying is on only when you turn Network ON."),
-        ("Codes and ciphers - Regs s.47", "Only codes that are not secret. HFLink's codes are public "
+        ("Codes and ciphers - Regs s.47", "Only codes that are not secret. HF Courier's codes are public "
                                           "(PROTOCOL.md)."),
         ("Emergencies - Regs s.48", "Emergency messages for a person, government or relief organization, "
                                     "amateur stations only. EMERGENCY button, with a warning."),
@@ -1015,8 +1016,8 @@ def ca_band_ok(cfg, lo, hi):
                        "Honours, Morse Code or Advanced). Change 'Licence' in Settings if you hold one of those.")
     if lo < 5.45 and hi > 5.25:
         # 1.9.10: 60 m in Canada (RBR-4 condition C21) allows only certain emission designators;
-        # HFLink's 500 Hz signal may not be one of them, so HFLink doesn't transmit there
-        return False, "HFLink doesn't transmit on 60 m in Canada (RBR-4 limits 60 m to set emission types)"
+        # HF Courier's 500 Hz signal may not be one of them, so HF Courier doesn't transmit there
+        return False, "HF Courier doesn't transmit on 60 m in Canada (RBR-4 limits 60 m to set emission types)"
     for a, b, maxbw in CA_BANDS:
         if a <= lo and hi <= b:
             if bw_hz > maxbw:
@@ -1043,7 +1044,7 @@ def tx_check(cfg, dial_hz, mode, attended=True, span=None):
     """Decide whether we may transmit. Returns (policy, reason):
        'ok'    - anything may be sent
        'block' - nothing may be sent (wrong band/segment/mode for the licence)
-    HFLink never decides whether the operator is at the station: what the station does on its
+    HF Courier never decides whether the operator is at the station: what the station does on its
     own is set by the operator in Settings, and the operator is responsible for it."""
     if cfg.get("audio_mode") == "lan":
         return "ok", ""
@@ -1054,11 +1055,11 @@ def tx_check(cfg, dial_hz, mode, attended=True, span=None):
     if dial_hz is None:
         if cfg.get("freq_unknown") == "allow":
             return "ok", ""
-        return "block", ("can't read the dial frequency from flrig, so HFLink can't confirm you're in a "
+        return "block", ("can't read the dial frequency from flrig, so HF Courier can't confirm you're in a "
                          "data segment (Settings: 'If the frequency is unknown')")
     m = str(mode or "").upper()
     if "LSB" in m or m.endswith("-L") or m in ("CW", "CW-R", "AM", "FM", "WFM", "RTTY", "RTTY-R"):
-        return "block", "radio is in %s mode; HFLink needs USB / DATA-U" % mode
+        return "block", "radio is in %s mode; HF Courier needs USB / DATA-U" % mode
     lo, hi = rf_span(dial_hz, span)
     if is_canada(cfg):
         ok, why = ca_band_ok(cfg, lo, hi)
@@ -1082,7 +1083,7 @@ def tx_block_is_band(why):
     """True when tx_check blocked for band/segment/licence privileges (not for the radio's mode
     or an unknown frequency): then the operator is asked whether to go into EMERGENCY."""
     w = str(why or "")
-    return bool(w) and "mode; HFLink needs" not in w and "can't read the dial frequency" not in w
+    return bool(w) and "mode; HF Courier needs" not in w and "can't read the dial frequency" not in w
 
 
 # Emergency provisions (shown in the EMERGENCY warning; nothing is chosen, recorded or saved).
@@ -1102,8 +1103,8 @@ EMERGENCY_BASES = {
 
 
 def app_home(cfg=None):
-    """HFLink's data folder (the folder holding 'received'), e.g. ~/HFLink."""
-    rx = (cfg or {}).get("rx_dir") or os.path.join(os.path.expanduser("~"), "HFLink", "received")
+    """HF Courier's data folder (the folder holding 'received'), e.g. ~/HFCourier."""
+    rx = (cfg or {}).get("rx_dir") or os.path.join(os.path.expanduser("~"), "HFCourier", "received")
     return os.path.dirname(rx)
 
 
@@ -1158,7 +1159,7 @@ def _age_seconds(code):
 
 
 def nb_pack_report(reporter, entries):
-    """Report (HFL? answer, roll-call report, Call Out): reporter hash + up to 3 x
+    """Report (HFC? answer, roll-call report, Call Out): reporter hash + up to 3 x
     (heard-station hash 16 bits, SNR 5 bits in 2 dB steps, how long ago 4 bits).
     Fits the same 12 data bytes as a check-in: values above 40^18, marker bit 92."""
     v = (1 << 16) | call_hash(reporter)          # the 1 becomes the marker bit
@@ -1795,8 +1796,8 @@ class Engine:
         self.js8_find = {}            # target -> qid of a search sent through JS8Call
         self.js8 = None               # JS8Link when JS8Call is running
         self.js8_out = []             # [(send_at, text, meta)] replies waiting for their moment
-        self.js8_queries = {}         # caller -> time we heard its HFL?
-        self.js8_hidden = None        # heard HFL answers without hearing the HFL? itself
+        self.js8_queries = {}         # caller -> time we heard its HFC?
+        self.js8_hidden = None        # heard HFC answers without hearing the HFC? itself
         self.js8_last_hfl = -1e9
         self.routes = {}              # target -> (relays, time)        (per band)
         self.waiting = {}             # target -> [items waiting for a route]
@@ -1843,7 +1844,7 @@ class Engine:
         self.last_file_tx = -1e9      # when our radio last sent a file (cooldown)
         self.lim_override = False     # operator said "Send now anyway" (one file delivery)
         self._limit_state = None
-        self.ch_link_seen = {c: -1e9 for c in CH_OFF}   # another HFLink link decoded on this channel
+        self.ch_link_seen = {c: -1e9 for c in CH_OFF}   # another HF Courier link decoded on this channel
         self.rx_qids = {}             # queue IDs of messages delivered to us -> wall time (HAVE?)
         self.rx_partial = {}          # "QID|sha" -> cut-off incoming message we can resume
         self.rx_next_key = None
@@ -2019,12 +2020,12 @@ class Engine:
         return self.state in ("connected", "disconnecting") or (self.state == "connecting" and self.await_kind)
 
     def _link_on(self, c, now):
-        """Another HFLink link (connect, data, ACKs) was decoded on channel c just now."""
+        """Another HF Courier link (connect, data, ACKs) was decoded on channel c just now."""
         return now - self.ch_link_seen.get(c, -1e9) < LINK_SEEN_S
 
     def _call_channel(self, now, allowed=None):
         """1.9.9: calls go out on the main channel (1200 Hz), where every station listens - even a
-        Slow PC station that hears only that one. Only another HFLink link actually running there
+        Slow PC station that hears only that one. Only another HF Courier link actually running there
         moves a call to the next channel. Noise and other modes don't (listen-before-talk still
         waits for a clear moment)."""
         allowed = [c for c in FILL_CH if c in (self.tx_channels(now) if allowed is None else allowed)]
@@ -2036,7 +2037,7 @@ class Engine:
         return allowed[0]
 
     def _pick_session_channel(self, now):
-        """Calling: the main channel unless another HFLink link is running there."""
+        """Calling: the main channel unless another HF Courier link is running there."""
         allowed = [c for c in FILL_CH if c in self.tx_channels(now)]
         if not allowed:
             return
@@ -2045,7 +2046,7 @@ class Engine:
         c = self._call_channel(now, allowed)
         if c != self.sess_ch:
             self.emit("log", text="Calling %s on channel %s%s" % (
-                self.peer, CH_NAMES[c], " (another HFLink link is on the main channel)" if c != 2 else ""))
+                self.peer, CH_NAMES[c], " (another HF Courier link is on the main channel)" if c != 2 else ""))
         self.sess_ch = c
 
     def _set_state(self, s):
@@ -2128,7 +2129,7 @@ class Engine:
         if not d:
             return
         for i in d.get("fwdq", []):                   # Outbox survives too, including what was
-            i["done"] = False                         # being sent when Settings restarted HFLink
+            i["done"] = False                         # being sent when Settings restarted HF Courier
             self.fwdq.append(i)
         self.failed.extend(d.get("failed", []))
         self.fwdbox.extend(d.get("fwdbox", []))
@@ -2168,19 +2169,19 @@ class Engine:
         if old is not None:
             self.emit("log", text="Band %s: using Stations heard for %s (%d stations)" % (band, band, len(self.heard)))
 
-    def _hear(self, call, snr, now, ch=None, src="HFL"):
-        """Every properly decoded HFLink transmission lands here (whoever it was meant for).
-        1.9.14: src = HFL (HFLink's own modem) or JS8 (an HFLink command heard through JS8Call).
-        HFLink's own reading wins: a JS8 report doesn't replace an HFL one from the last 30 min."""
+    def _hear(self, call, snr, now, ch=None, src="HFC"):
+        """Every properly decoded HF Courier transmission lands here (whoever it was meant for).
+        1.9.14: src = HFC (HF Courier's own modem) or JS8 (an HF Courier command heard through JS8Call).
+        HF Courier's own reading wins: a JS8 report doesn't replace an HFC one from the last 30 min."""
         call = valid_call(call or "")
         if call and call != self.mycall:
             self.heard_src = getattr(self, "heard_src", {})
             self.marks = getattr(self, "marks", {})
-            if src == "HFL":
+            if src == "HFC":
                 self.hfl_heard = getattr(self, "hfl_heard", {})
                 self.hfl_heard[call] = (snr, now)
                 if ch in CH_OFF:
-                    self.marks[call] = ("HFL", snr, now, self.main_hz() + CH_OFF[ch])
+                    self.marks[call] = ("HFC", snr, now, self.main_hz() + CH_OFF[ch])
             else:
                 hf = getattr(self, "hfl_heard", {}).get(call)
                 if hf is not None and now - hf[1] < 1800:
@@ -2305,7 +2306,7 @@ class Engine:
         if tries == 1:
             self.cmd_suggest(target, now)
         if self.js8_ok():
-            self.js8_send(self.js8_net("HL30 %s" % target), now)
+            self.js8_send(self.js8_net("HC30 %s" % target), now)
             self.js8_find[target] = qid
             self.emit("log", text="Searching the network for %s through JS8Call..." % target)
             return
@@ -2322,7 +2323,7 @@ class Engine:
 
     def cmd_send_msg(self, dst, subject, text, files, now=0.0):
         """Send a message (with optional attachments) to dst. No manual connect needed:
-        HFLink connects by itself (directly or through relays), delivers and disconnects."""
+        HF Courier connects by itself (directly or through relays), delivers and disconnects."""
         dst = valid_call(dst)
         if not dst:
             return
@@ -2832,7 +2833,7 @@ class Engine:
                 del self.find_pending[target]
                 p = self.suggest_path(target, now)
                 if p and not self._route_dead(p[0][1:-1], target, now):
-                    # nobody answered, but our own Stations heard / HFL? answers show a path that
+                    # nobody answered, but our own Stations heard / HFC? answers show a path that
                     # should carry data (every hop -9 dB or better): try it rather than give up
                     relays = p[0][1:-1]
                     self.emit("log", text="No answers to the search; trying the path we know: %s"
@@ -2842,7 +2843,7 @@ class Engine:
                     continue
                 items = self.waiting.pop(target, [])
                 for item in items:
-                    self._fail(item, "no station reported a path to %s (try HFL? or ask %s to Call Out)"
+                    self._fail(item, "no station reported a path to %s (try HFC? or ask %s to Call Out)"
                                % (target, target))
                 self.emit("route_fail", target=target, dropped=0, kept=len(items))
 
@@ -3076,14 +3077,14 @@ class Engine:
                       % (len(roster), ROSTER_MAX))
         roster = roster[:ROSTER_MAX]
         nopen = max(1, int(self.cfg.get("open_slots", 7)))
-        # enough open positions for the HFLink stations we've heard lately that aren't on the roster
+        # enough open positions for the HF Courier stations we've heard lately that aren't on the roster
         now_ = self.now_feed
         extra = [c for c, h in self.heard.items() if c not in roster and now_ - h[0] < HEARD_FRESH]
         if extra:
             nopen = max(nopen, min(ROSTER_MAX - len(roster), int(math.ceil(len(extra) * 1.5))))
         text = (text or "Stations please check in").replace("|", "/")[:60]
         p = "%s|%d|%s|%s" % (self.mycall, nopen, ",".join(roster), text)
-        # flags: S = HFL? (everyone also sends the last 3 HFLink stations it heard);
+        # flags: S = HFC? (everyone also sends the last 3 HF Courier stations it heard);
         # G = ms from the end of this frame to group 1 (filled in when sent, so the groups
         # start on JS8 periods). Receivers just follow the frame: no clock needed.
         p += "|%sG00000" % ("S," if reports else "")
@@ -3095,7 +3096,7 @@ class Engine:
         self.ctrlq.append((T_ROLLCALL, 1 if len(p) <= 64 else CHECKIN_LEVEL, p))
         groups = math.ceil((len(roster) + nopen) / NB_CHANNELS)
         self.emit("log", text="Roll call: %d roster + %d open positions = %d group(s) of 7%s, about %.0f s"
-                  % (len(roster), nopen, groups, " + HFL? answers" if reports else "",
+                  % (len(roster), nopen, groups, " + HFC? answers" if reports else "",
                      groups * NB_GROUP * (2 if reports else 1) + 8))
 
     def cmd_forget(self, call):
@@ -3372,7 +3373,7 @@ class Engine:
                 cp.append(body)
                 fixed = combine(name, chk, cp, max_tries=32) if len(cp) >= 2 else None
                 if fixed is None:
-                    self.emit("log", text="FLMSG form %s copied with errors (copy %d; HFLink rebuilds it "
+                    self.emit("log", text="FLMSG form %s copied with errors (copy %d; HF Courier rebuilds it "
                                           "when it hears it again)" % (name, len(cp)))
                     self.emit("flmsg", name=name, ok=False, copies=len(cp))
                     continue
@@ -3387,7 +3388,7 @@ class Engine:
         return [c for c in FILL_CH if c in self.rx_channels()][:FILL_MAX_HOLDERS]
 
     def _fill_dir(self):
-        return self.cfg.get("rx_dir") or os.path.join(os.path.expanduser("~"), "HFLink", "received")
+        return self.cfg.get("rx_dir") or os.path.join(os.path.expanduser("~"), "HFCourier", "received")
 
     def _find_file(self, name):
         d = self._fill_dir()
@@ -3777,7 +3778,7 @@ class Engine:
         if not text:
             return
         if self.js8_ok():
-            self.js8_send(self.js8_net("HL20 %s" % text), now)
+            self.js8_send(self.js8_net("HC20 %s" % text), now)
         else:
             self.ctrlq.append((T_NOTE, 1, ("%s|%s" % (self.mycall, text)).encode()[:98]))
 
@@ -3874,7 +3875,7 @@ class Engine:
             return
         self._pickup_asked[holder] = now
         if self.js8_ok():
-            self.js8_send("%s HL51" % holder, now)
+            self.js8_send("%s HC51" % holder, now)
         else:
             self.ctrlq.append((T_PICKUP, 1, ("%s|%s" % (self.mycall, holder)).encode()))
         self.emit("log", text="Asked %s for the traffic it holds for us" % holder)
@@ -4157,7 +4158,7 @@ class Engine:
         hw = self.have_wait
         if hw is not None and now > hw["until"] and self.state == "connected":
             self.have_wait = None
-            self.emit("log", text="No answer to HAVE? (older HFLink?) - sending everything")
+            self.emit("log", text="No answer to HAVE? (older HF Courier?) - sending everything")
             for it in hw["items"]:
                 self._queue_item(it)
 
@@ -4263,7 +4264,7 @@ class Engine:
     # ---------------------------------------------------------- white list
     def allowed(self, call):
         """Who may use our station (connect, send through us, Get file, pickup). Roll calls,
-        HFL?, Call Outs and Find answers stay open to everyone."""
+        HFC?, Call Outs and Find answers stay open to everyone."""
         mode = self.cfg.get("wl_mode", "auto")
         group = self.cfg.get("group") or []
         if mode == "everyone" or (mode == "auto" and not group) or emergency_active(self.cfg):
@@ -4354,13 +4355,13 @@ class Engine:
             hdr, _, text = s.partition("|")
             src, _, dst = hdr.partition(">")
             self.learn(src)
-            w = text.upper().split()
-            if w and w[0] == "HL40" and dst.upper() == self.mycall and len(w) > 1:
-                self.emit("meet_request", call=src, freq=w[1], via="HFLink")
+            w = new_cmds(text.upper().split())
+            if w and w[0] == "HC40" and dst.upper() == self.mycall and len(w) > 1:
+                self.emit("meet_request", call=src, freq=w[1], via="HF Courier")
                 return
-            if w and w[0] == "HL41" and dst.upper() == self.mycall:
+            if w and w[0] == "HC41" and dst.upper() == self.mycall:
                 self.emit("meet_ok", call=src)
-                self.emit("log", text="%s: OK, going to the HFLink frequency" % src)
+                self.emit("log", text="%s: OK, going to the HF Courier frequency" % src)
                 return
             self.emit("unproto", src=src, dst=dst, text=text, snr=f.snr,
                       tome=dst.upper() in (self.mycall, "ALL"))
@@ -4582,11 +4583,11 @@ class Engine:
         self.checkin_tries = 0
         if not self.network_on:
             # 1.9.9 Network OFF: nothing goes out without the operator. Ask; the question closes
-            # when our check-in moment has passed. No HFL? answer (heard list) in this mode.
+            # when our check-in moment has passed. No HFC? answer (heard list) in this mode.
             self.checkin_at = self.report_at = None
             self.checkin_ncs = None
             self.checkin_offer = dict(at=at, ncs=ncs, chan=k, afc=float(f.foff))
-            self._ask_op("checkin", "Roll call from %s. Check in now? (Network is OFF, so HFLink only "
+            self._ask_op("checkin", "Roll call from %s. Check in now? (Network is OFF, so HF Courier only "
                                     "checks in when you say so.)" % ncs,
                          self._checkin_yes, title="Check in?", expires=at - 0.3)
             self.emit("log", text="Roll call from %s: Network is OFF - waiting for you to click Check in "
@@ -4637,10 +4638,10 @@ class Engine:
         return bool(j is not None and j.connected)
 
     def js8_group(self):
-        """JS8 group for net-wide commands (HFL?, Call Out, Find). 1.9.16: never blank - JS8Call only puts
+        """JS8 group for net-wide commands (HFC?, Call Out, Find). 1.9.16: never blank - JS8Call only puts
         our callsign in front of a message that is addressed (to a station or a group); bare free text
-        like 'HL20' goes out with no callsign at all. Blank setting = @ALLCALL, so a Call Out goes out as
-        'W7ABC: @ALLCALL HL20 ...'."""
+        like 'HC20' goes out with no callsign at all. Blank setting = @ALLCALL, so a Call Out goes out as
+        'W7ABC: @ALLCALL HC20 ...'."""
         g = str(self.cfg.get("js8_group", "") or "").strip().upper().lstrip("@")
         return "@" + (g or "ALLCALL")
 
@@ -4653,7 +4654,7 @@ class Engine:
 
     def js8_relay_choices(self, prev, now):
         """Stations for a relay dropdown: [(call, snr, seconds ago)], best first. First relay =
-        HFLink stations we heard; later relays = stations the previous relay reported hearing."""
+        HF Courier stations we heard; later relays = stations the previous relay reported hearing."""
         out = {}
         for (a, b), (snr, t) in self.links.items():
             if now - t > 24 * 3600:
@@ -4671,7 +4672,7 @@ class Engine:
         return sorted(((c, v[0], now - v[1]) for c, v in out.items()), key=lambda r: (-r[1], r[2]))
 
     def js8_suggest_chain(self, dst, now):
-        """HFLink's best guess at a JS8 relay chain to dst (0-3 relays), or None."""
+        """HF Courier's best guess at a JS8 relay chain to dst (0-3 relays), or None."""
         mp = self.my_path(dst, now)
         if mp is not None:
             return mp[0][:3]
@@ -4706,7 +4707,7 @@ class Engine:
                 self.emit("log", text="DELIVERED through JS8Call: %s acknowledged \"%s\"" % (d, r["text"][:40]))
                 self.emit("chat", frm=d, text="(ACK) %s" % r["text"][:60])
 
-    # 1.9.12: JS8Call transmits wherever the dial is, so the same rules check HFLink uses for
+    # 1.9.12: JS8Call transmits wherever the dial is, so the same rules check HF Courier uses for
     # its own signals runs before anything goes to JS8Call. JS8 signals can sit anywhere in the
     # passband, so the whole 300-2700 Hz span is checked.
     JS8_SPAN = (300.0, 2700.0)
@@ -4759,11 +4760,11 @@ class Engine:
         if (self.js8_hidden is not None and now - self.js8_last_hfl > 45 and now - self.last_callout > 300
                 and self.cfg.get("callout_after_missed", True) and self.network_on):
             self.js8_hidden = None
-            self.cmd_callout(now, why="heard HFL? answers without hearing the HFL? itself")
+            self.cmd_callout(now, why="heard HFC? answers without hearing the HFC? itself")
 
     def _js8_heard_note(self, call, snr, offset, now):
         """1.9.14: every station JS8Call decodes, for the JS8 relay window and waterfall tags only.
-        These never go into Stations heard or paths ("HFLink is all HFLink cares about")."""
+        These never go into Stations heard or paths ("HF Courier is all HF Courier cares about")."""
         call = valid_call(call or "")
         if not call or call == self.mycall:
             return
@@ -4783,7 +4784,7 @@ class Engine:
 
     def js8_heard_rows(self, now, hfl_only=False, max_age=24 * 3600):
         """[(call, snr, seconds ago)] of JS8Call stations heard, strongest first. hfl_only = only
-        stations heard sending HFLink commands through JS8Call."""
+        stations heard sending HF Courier commands through JS8Call."""
         src = getattr(self, "js8_hfl", {}) if hfl_only else dict(getattr(self, "js8_heard", {}))
         if not hfl_only:
             for c, v in getattr(self, "js8_hfl", {}).items():
@@ -4792,15 +4793,15 @@ class Engine:
         rows = [(c, v[0], now - v[1]) for c, v in src.items() if now - v[1] <= max_age and c != self.mycall]
         return sorted(rows, key=lambda r: (-r[1], r[2]))
 
-    def hflink_only(self, call, now):
-        """Heard on HFLink's own signal but never through JS8Call."""
+    def courier_only(self, call, now):
+        """Heard on HF Courier's own signal but never through JS8Call."""
         call = valid_call(call or "")
         return bool(call) and call in getattr(self, "hfl_heard", {}) \
             and call not in getattr(self, "js8_heard", {}) and call not in getattr(self, "js8_hfl", {})
 
     def estimate_send(self, dst, nbytes, now):
         """1.9.14: rough time to deliver nbytes to dst with the operator's limits: path, air time,
-        sessions and cooldowns. None if HFLink has no measured path."""
+        sessions and cooldowns. None if HF Courier has no measured path."""
         dst = valid_call(dst or "")
         if not dst:
             return None
@@ -4829,8 +4830,8 @@ class Engine:
                     hops=len(snrs))
 
     def _js8_msg(self, m, now):
-        """A directed message JS8Call decoded. Only HFLink commands count: stations that don't
-        send them aren't HFLink stations and never go into Stations heard."""
+        """A directed message JS8Call decoded. Only HF Courier commands count: stations that don't
+        send them aren't HF Courier stations and never go into Stations heard."""
         text = str(m.get("text", "")).replace("\u2662", " ").strip()
         frm = valid_call(m.get("frm") or text.split(":", 1)[0])
         body = text.split(":", 1)[1] if ":" in text[:16] else text
@@ -4840,7 +4841,7 @@ class Engine:
             return
         self.js8_seen[key] = now
         self._js8_heard_note(frm, m.get("snr"), m.get("offset"), now)
-        toks = body.upper().split()
+        toks = new_cmds(body.upper().split())
         if self.js8_relays and frm:
             self._js8_ack(frm, toks, now)
         idx = next((i for i, t in enumerate(toks) if t in HFL_CMDS), None)
@@ -4868,19 +4869,19 @@ class Engine:
         self.js8_hfl[frm] = (snr, now)
         self.learn(frm)
         P = JS8_PERIOD
-        if cmd == "HFL?":
+        if cmd == "HFC?":
             self.js8_queries[frm] = now
             self.js8_last_hfl = now
-            self.emit("log", text="%s asked HFL? (JS8, %+.0f dB)" % (frm, snr))
+            self.emit("log", text="%s asked HFC? (JS8, %+.0f dB)" % (frm, snr))
             if not self.network_on:
-                self.emit("log", text="Not answering HFL? - Network is OFF")
+                self.emit("log", text="Not answering HFC? - Network is OFF")
             elif self.cfg.get("auto_hfl", True):
-                txt = "%s HFL %s" % (frm, js8_entries(self.last_heard(now, exclude=(frm,))))
+                txt = "%s HFC %s" % (frm, js8_entries(self.last_heard(now, exclude=(frm,))))
                 self.js8_out.append((now + random.randint(0, 3) * P + random.uniform(0, 2), txt.strip(), None))
-        elif cmd == "HL51":
+        elif cmd == "HC51":
             if valid_call(to) == self.mycall:
                 self._on_pickup(frm, now)
-        elif cmd in ("HFL", "HL20"):
+        elif cmd in ("HFC", "HC20"):
             notes = parse_notes([a for a in args if ":" in a])
             args = [a for a in args if ":" not in a]
             if notes["tw"] or notes["d2d"] or notes["cc"]:
@@ -4890,23 +4891,23 @@ class Engine:
                 if c != frm:
                     self._link(c, frm, s_, now - age)
             self.emit("report", call=frm, text=", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents))
-            self.emit("log", text="%s %s %s" % (frm, "Call Out:" if cmd == "HL20" else "hears",
+            self.emit("log", text="%s %s %s" % (frm, "Call Out:" if cmd == "HC20" else "hears",
                                                 ", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents)
                                                 or "(nobody yet)"))
-            if cmd == "HL20":
+            if cmd == "HC20":
                 self.emit("callout", call=frm, snr=snr)
                 self._heard_callout(frm, snr, now)
             else:
                 self.js8_last_hfl = now
                 q = valid_call(to)
                 if q and q != self.mycall and now - self.js8_queries.get(q, -1e9) > 180:
-                    self.js8_hidden = now          # answers to an HFL? we never heard
-        elif cmd == "HL30" and args:
+                    self.js8_hidden = now          # answers to an HFC? we never heard
+        elif cmd == "HC30" and args:
             target = valid_call(args[0])
             if not target:
                 return
             if target == self.mycall:
-                self.js8_out.append((now + random.uniform(0, 1), "%s HL31 %s" % (frm, self.mycall), None))
+                self.js8_out.append((now + random.uniform(0, 1), "%s HC31 %s" % (frm, self.mycall), None))
                 self.emit("log", text="%s is looking for us (JS8); answering" % frm)
             elif self.network_on:
                 mp = self.my_path(target, now)
@@ -4915,9 +4916,9 @@ class Engine:
                     hops = " ".join("%s %+03d" % (c, round(x)) for c, x in zip(rel + [target], snrs))
                     t_mine = path_time([snr] + snrs)
                     self.js8_out.append((now + (1 + min(3, int(t_mine / 60))) * P + random.uniform(0, 2),
-                                         "%s HL31 %s %s" % (frm, target, hops), ("found", target, frm, t_mine)))
+                                         "%s HC31 %s %s" % (frm, target, hops), ("found", target, frm, t_mine)))
                     self.emit("log", text="%s is looking for %s (JS8); we have a path, answering" % (frm, target))
-        elif cmd == "HL31" and args:
+        elif cmd == "HC31" and args:
             target = valid_call(args[0])
             pairs = args[1:]
             hops = []
@@ -4952,24 +4953,24 @@ class Engine:
             fp["answers"].append((relays, snrs))
             if fp["decide"] is None:
                 fp["decide"] = now + JS8_DECIDE_S + 2 * P
-        elif cmd == "HL40" and to == self.mycall and args:
+        elif cmd == "HC40" and to == self.mycall and args:
             self.emit("meet_request", call=frm, freq=args[0], via="JS8")
-        elif cmd == "HL41" and to == self.mycall:
+        elif cmd == "HC41" and to == self.mycall:
             self.emit("meet_ok", call=frm)
-            self.emit("log", text="%s: OK, going to the HFLink frequency" % frm)
+            self.emit("log", text="%s: OK, going to the HF Courier frequency" % frm)
 
     def cmd_set_band(self, band):
         self.set_band(band)
 
     def cmd_meet(self, call, freq, now=None):
-        """HL40: ask a station to meet us on an HFLink frequency for a file transfer."""
+        """HC40: ask a station to meet us on an HF Courier frequency for a file transfer."""
         call = valid_call(call)
         if not call:
             return
         if self.js8_ok():
-            self.js8_send("%s HL40 %s" % (call, freq), now)
+            self.js8_send("%s HC40 %s" % (call, freq), now)
         else:
-            self.cmd_unproto(call, "HL40 %s" % freq)
+            self.cmd_unproto(call, "HC40 %s" % freq)
         self.emit("log", text="Asked %s to meet on %s" % (call, freq))
 
     def _qsy_watch_tick(self, now):
@@ -4999,21 +5000,21 @@ class Engine:
         now = time.monotonic() if now is None else now
         if self.js8_ok():
             self._qsy_watch = dict(t0=now, on=False)          # 1.9.15: tune only after JS8Call sent it
-            self.js8_send("%s HL41" % call, now)
+            self.js8_send("%s HC41" % call, now)
         else:
             self._qsy_watch = dict(t0=now, on=False, own=True)  # our own signal: tune after it went out
-            self.cmd_unproto(call, "HL41")
+            self.cmd_unproto(call, "HC41")
 
     def cmd_hfl(self, now=None):
-        """HFL?: every HFLink station that hears it answers with the last 3 HFLink stations it
-        heard. Through JS8Call when it's running, otherwise HFLink's own roll call."""
+        """HFC?: every HF Courier station that hears it answers with the last 3 HF Courier stations it
+        heard. Through JS8Call when it's running, otherwise HF Courier's own roll call."""
         now = self.now_feed if now is None else now
         if self.js8_ok():
             self.js8_queries[self.mycall] = now
-            self.js8_send(self.js8_net("HFL?"), now)
-            self.emit("log", text="HFL? sent through JS8Call: HFLink stations will answer over the next minute")
+            self.js8_send(self.js8_net("HFC?"), now)
+            self.emit("log", text="HFC? sent through JS8Call: HF Courier stations will answer over the next minute")
             return
-        self.cmd_rollcall(text="HFL?", reports=True)
+        self.cmd_rollcall(text="HFC?", reports=True)
 
     def rc_timing(self):
         """1.9.9: roll calls (and their check-in groups) always run on JS8 periods."""
@@ -5028,21 +5029,21 @@ class Engine:
         return 0.0 if w < 0.2 or w > JS8_PERIOD - 0.05 else w
 
     def last_heard(self, now, n=NB_REPORT_N, exclude=()):
-        """The last n HFLink stations heard on this band: [(call, snr, seconds ago)]."""
+        """The last n HF Courier stations heard on this band: [(call, snr, seconds ago)]."""
         rows = sorted(((c, h[1], now - h[0]) for c, h in self.heard.items()
                        if c not in exclude and c != self.mycall and now - h[0] < 24 * 3600),
                       key=lambda e: e[2])
         return rows[:n]
 
     def cmd_callout(self, now=None, why=""):
-        """Call Out: tell everyone listening that we're here and who we hear (last 3 HFLink
+        """Call Out: tell everyone listening that we're here and who we hear (last 3 HF Courier
         stations, SNR and time). One short transmission; everyone who decodes it learns the links."""
         now = self.now_feed if now is None else now
         ents = self.last_heard(now)
         self.last_callout = now
         notes = self.notes_text(now)
         if self.js8_ok():
-            self.js8_send(self.js8_net(("HL20 %s %s" % (js8_entries(ents), notes)).strip()), now)
+            self.js8_send(self.js8_net(("HC20 %s %s" % (js8_entries(ents), notes)).strip()), now)
             self.emit("log", text="Call Out sent through JS8Call%s" % (" (%s)" % why if why else ""))
             return
         if notes:                       # the notes ride along with this Call Out (one short frame)
@@ -5084,7 +5085,7 @@ class Engine:
         return hit[0] if len(hit) == 1 else None
 
     def _report_entries(self, now):
-        """HFL? answer: the last 3 HFLink stations we heard, with SNR and time."""
+        """HFC? answer: the last 3 HF Courier stations we heard, with SNR and time."""
         return self.last_heard(now, exclude=(getattr(self, "checkin_ncs", None),))
 
     def _nb_result(self, r, via_monitor=False):
@@ -5509,7 +5510,7 @@ class Engine:
             self.tx_busy = True
             self.last_id = now
             self.emit("tx_frame", type="REPORT", lvl=0, plen=0)
-            self.emit("log", text="Sent HFL? answer: %s" % (", ".join("%s %+d (%s)" % (c, round(x), fmt_age(ag))
+            self.emit("log", text="Sent HFC? answer: %s" % (", ".join("%s %+d (%s)" % (c, round(x), fmt_age(ag))
                                                                       for c, x, ag in ents)
                                                             or "no other stations heard"))
             self.emit("ptt", on=True)
@@ -5765,7 +5766,16 @@ class Engine:
 
 
 # ------------------------------------------------------------------ JS8Call
-HFL_CMDS = ("HFL?", "HFL", "HL20", "HL30", "HL31", "HL40", "HL41")
+HFL_CMDS = ("HFC?", "HFC", "HC20", "HC30", "HC31", "HC40", "HC41")
+# 2.0.0: HFLink is now HF Courier. Stations still running an HFLink copy send the old words;
+# they're understood (never sent) for now, so nobody is cut off while the group updates.
+OLD_CMDS = {"HFL?": "HFC?", "HFL": "HFC", "HL20": "HC20", "HL30": "HC30", "HL31": "HC31",
+            "HL40": "HC40", "HL41": "HC41", "HL51": "HC51"}
+
+
+def new_cmds(words):
+    """Old HFLink command words turned into today's HF Courier ones."""
+    return [OLD_CMDS.get(w, w) for w in words]
 
 
 YESNO_KEYS = ("show_tips", "wf_marks", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
@@ -5939,9 +5949,9 @@ class FldigiLink:
 
 class JS8Link:
     """Talks to JS8Call's API (TCP, one JSON object per line; JS8Call: Settings > Reporting >
-    'Enable TCP Server API' and 'Accept TCP Requests'). HFLink sends its published HFL/HL
+    'Enable TCP Server API' and 'Accept TCP Requests'). HF Courier sends its published HFC/HC
     commands as ordinary JS8 messages and reads every directed message JS8Call decodes.
-    JS8Call does its own transmitting and timing; HFLink never needs the clock to decode."""
+    JS8Call does its own transmitting and timing; HF Courier never needs the clock to decode."""
 
     def __init__(self, cfg, log=print):
         self.cfg, self.log = cfg, log
@@ -5968,7 +5978,7 @@ class JS8Link:
                 sk = socket.create_connection((host, port), timeout=3)
             except OSError:
                 if not warned:
-                    self.log("JS8Call not found at %s:%d - HFLink uses its own narrow channels. (In JS8Call: "
+                    self.log("JS8Call not found at %s:%d - HF Courier uses its own narrow channels. (In JS8Call: "
                              "Settings > Reporting > enable the TCP Server API.) Will keep looking." % (host, port))
                     warned = True
                 for _ in range(10):
@@ -5978,7 +5988,7 @@ class JS8Link:
                 continue
             sk.settimeout(1.0)
             self.sock, self.connected, warned = sk, True, False
-            self.log("JS8Call connected (%s:%d): HFL?, Call Out, Find and the HL buttons now go through JS8Call"
+            self.log("JS8Call connected (%s:%d): HFC?, Call Out, Find and the HC buttons now go through JS8Call"
                      % (host, port))
             self._raw({"type": "STATION.GET_CALLSIGN", "value": "", "params": {}})
             buf = b""
@@ -6006,7 +6016,7 @@ class JS8Link:
             except OSError:
                 pass
             if not self._closing:
-                self.log("JS8Call disconnected - back to HFLink's own narrow channels")
+                self.log("JS8Call disconnected - back to HF Courier's own narrow channels")
 
     def _handle(self, o):
         t = o.get("type", "")
@@ -6018,7 +6028,7 @@ class JS8Link:
             self.callsign = str(o.get("value") or "").upper()
             mine = str(self.cfg.get("call", "")).upper()
             if self.callsign and mine and self.callsign != mine:
-                self.log("WARNING: JS8Call's callsign is %s but HFLink's is %s" % (self.callsign, mine))
+                self.log("WARNING: JS8Call's callsign is %s but HF Courier's is %s" % (self.callsign, mine))
         elif t == "RX.DIRECTED":
             self.inbox.append(dict(frm=p.get("FROM", ""), to=p.get("TO", ""),
                                    text=p.get("TEXT") or o.get("value") or "", snr=p.get("SNR", 0),
@@ -6029,7 +6039,7 @@ class JS8Link:
             if c:
                 self.spots.append(dict(frm=str(c).upper(), snr=p.get("SNR", 0), offset=p.get("OFFSET")))
         elif t == "RX.ACTIVITY":
-            # undirected messages ('W7ABC: HFL?') only arrive as band activity, one frame at a time:
+            # undirected messages ('W7ABC: HFC?') only arrive as band activity, one frame at a time:
             # put the frames together per audio offset until the end-of-message mark
             self._activity(p, str(o.get("value") or ""))
         self._flush_activity()
@@ -6111,7 +6121,7 @@ def parse_js8_entries(args, now_wall=None):
 # ------------------------------------------------------------------ PTT
 def _flrig_proxy(cfg, timeout=4.0):
     """XML-RPC proxy to flrig with a time limit on every call (flrig may be busy
-    serving several programs; HFLink must never hang waiting for it)."""
+    serving several programs; HF Courier must never hang waiting for it)."""
     import xmlrpc.client
 
     class T(xmlrpc.client.Transport):
@@ -6176,7 +6186,7 @@ _flrig_started = [False]
 
 def start_flrig(cfg, log=print, wait=25):
     """Connect to flrig. Starts it ONLY if no copy of flrig is running at all,
-    and at most once per HFLink session. Returns (proxy, name) or (None, None)."""
+    and at most once per HF Courier session. Returns (proxy, name) or (None, None)."""
     if sim_locked(cfg):
         return None, None
     p, name = flrig_probe(cfg)
@@ -6229,12 +6239,12 @@ def _fmt_freq(f):
 
 
 def mode_warning(mode):
-    """HFLink needs upper sideband (USB / USB-D / DATA-U / PKT-U)."""
+    """HF Courier needs upper sideband (USB / USB-D / DATA-U / PKT-U)."""
     if not mode:
         return None
     m = str(mode).upper()
     if "LSB" in m or m.endswith("-L") or m in ("CW", "CW-R", "AM", "FM", "WFM", "RTTY", "RTTY-R"):
-        return "radio is in %s mode - set it to USB / DATA-U (USB-D) for HFLink" % mode
+        return "radio is in %s mode - set it to USB / DATA-U (USB-D) for HF Courier" % mode
     return None
 
 
@@ -6362,7 +6372,7 @@ def auto_setup(cfg, log=print):
             cfg["ptt_line"] = s["ptt"] if s["ptt"] in ("RTS", "DTR") else ""
             cfg["port"] = s["port"] or cfg.get("port", "")
             cfg["ptt_from"] = s["source"]
-            log("PTT: %s keys the radio by %s%s; HFLink will do the same (through flrig when it can)." % (
+            log("PTT: %s keys the radio by %s%s; HF Courier will do the same (through flrig when it can)." % (
                 s["source"], s["ptt"], (" on " + s["port"]) if s["port"] else ""))
             changed = True
         if cfg.get("in_dev") and cfg.get("ptt_from"):
@@ -6659,7 +6669,7 @@ class AudioDriver(threading.Thread):
         operator can set the drive for full power with little or no ALC. Same rules as any TX."""
         eng = self.engine
         if eng.state != "idle" or eng.tx_busy:
-            self.log("Tune: wait until HFLink is idle (not connected or transmitting)")
+            self.log("Tune: wait until HF Courier is idle (not connected or transmitting)")
             self.tune_on = False
             self.ui_q.put(("tune", dict(on=False)))
             return
@@ -6855,7 +6865,7 @@ class AudioDriver(threading.Thread):
         self.engine.tx_done(time.monotonic())
 
     def set_freq(self, hz):
-        """Tune the radio through flrig (from the HFLink frequency dropdown)."""
+        """Tune the radio through flrig (from the HF Courier frequency dropdown)."""
         def go():
             try:
                 if self.ptt and self.ptt.flrig is not None:
@@ -6882,7 +6892,7 @@ NET_MAGIC = b"HFLA"
 
 class NetAudioDriver(AudioDriver):
     """LAN test mode: instead of a sound card and radio, transmit audio is sent over the
-    local network (UDP broadcast, or to listed IPs) and every other HFLink in LAN test mode
+    local network (UDP broadcast, or to listed IPs) and every other HF Courier in LAN test mode
     hears it, mixed with adjustable noise. No radio is keyed. Works with 2 or more PCs."""
 
     def __init__(self, engine, cfg, ui_q, cmd_q):
@@ -6966,7 +6976,7 @@ class NetAudioDriver(AudioDriver):
         try:
             sock.bind(("", self.port))
         except OSError as e:
-            self.log("LAN TEST ERROR: can't use UDP port %d (%s). Is another HFLink open on this PC?"
+            self.log("LAN TEST ERROR: can't use UDP port %d (%s). Is another HF Courier open on this PC?"
                      % (self.port, e))
             return
         threading.Thread(target=self._rx_thread, args=(sock,), daemon=True).start()
@@ -7085,7 +7095,8 @@ def rollcall_order(stations):
 
 
 # ------------------------------------------------------------------ settings
-CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")
+CFG_PATH = os.path.join(os.path.expanduser("~"), ".hfcourier.json")
+OLD_CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")   # 2.0.0: HFLink is now HF Courier
 DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
                 js8_channels=False, slow_pc=False, theme="Olive drab",
                 retries=3, partial_hours=48, wf_smooth="Medium", wf_marks=True, ask_long_min=8, show_tips=True,
@@ -7105,11 +7116,16 @@ DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto"
                 license_class="General", freq_unknown="block",
                 emergency_until=0,
                 network=False, max_hops=3, group=[], rc_list="Heard stations",
-                rx_dir=os.path.join(os.path.expanduser("~"), "HFLink", "received"))
+                rx_dir=os.path.join(os.path.expanduser("~"), "HFCourier", "received"))
 
 
 def load_cfg():
     cfg = dict(DEFAULTS)
+    if not os.path.exists(CFG_PATH) and os.path.exists(OLD_CFG_PATH):
+        try:                                # 2.0.0: keep the settings from the HFLink days (copied, not moved)
+            shutil.copyfile(OLD_CFG_PATH, CFG_PATH)
+        except Exception:
+            pass
     try:
         with open(CFG_PATH) as f:
             cfg.update(json.load(f))
@@ -7139,29 +7155,29 @@ def save_cfg(cfg):
 TIPS = {
     "Connect": ("Links to the station in the Call box for live keyboard chat. Messages and files don't need it. "
                 "Red while linked: press to disconnect.",
-                "HFLink's own signal: a live link needs HFLink's speed and error correction."),
-    "Abort": ("Stops what HFLink is transmitting or trying to send, right now.", ""),
-    "HFL? Roll Call": ("Asks which HFLink stations are on the air. Stations check in, and you get a list with "
+                "HF Courier's own signal: a live link needs HF Courier's speed and error correction."),
+    "Abort": ("Stops what HF Courier is transmitting or trying to send, right now.", ""),
+    "HFC? Roll Call": ("Asks which HF Courier stations are on the air. Stations check in, and you get a list with "
                        "their signals.",
-                       "Through JS8Call when it's open (HFL?, on the next JS8 period), since your group already "
-                       "holds roll calls on JS8 and it copies weak signals. Otherwise HFLink's own roll call: up "
+                       "Through JS8Call when it's open (HFC?, on the next JS8 period), since your group already "
+                       "holds roll calls on JS8 and it copies weak signals. Otherwise HF Courier's own roll call: up "
                        "to 7 check-ins at once, no clock timing."),
-    "Call Out": ("Tells HFLink stations you're on the air and which stations you hear. Sends once.",
-                 "Through JS8Call when it's open (HL20), so more stations copy it and learn the paths. "
-                 "Otherwise on HFLink's own signal."),
+    "Call Out": ("Tells HF Courier stations you're on the air and which stations you hear. Sends once.",
+                 "Through JS8Call when it's open (HC20), so more stations copy it and learn the paths. "
+                 "Otherwise on HF Courier's own signal."),
     "Find": ("Searches the network for a path to the station in the Call box. Only stations that can reach it "
              "answer.",
-             "Through JS8Call when it's open (HL30, answers HL31), so a weak station can still be found. "
-             "Otherwise on HFLink's own signal."),
-    "EMERGENCY": ("For real emergencies only. Lifts HFLink's band limits until you end it or restart HFLink. "
+             "Through JS8Call when it's open (HC30, answers HC31), so a weak station can still be found. "
+             "Otherwise on HF Courier's own signal."),
+    "EMERGENCY": ("For real emergencies only. Lifts HF Courier's band limits until you end it or restart HF Courier. "
                   "Nothing is saved.",
-                  "Applies to HFLink's own signals and to what HFLink sends through JS8Call."),
+                  "Applies to HF Courier's own signals and to what HF Courier sends through JS8Call."),
     "Forms": ("FLMSG forms you've received. Open one in FLMSG.", ""),
     "Network": ("ON: your station relays and answers for others automatically. OFF: nothing goes out unless "
                 "you press something.",
                 "Other stations aren't told your setting. With OFF, your station simply stays quiet."),
     "Settings": ("Your callsign, radio, frequencies, limits, folders and look.", ""),
-    "Freq": ("Pick a frequency. HFLink tunes the radio through flrig.", ""),
+    "Freq": ("Pick a frequency. HF Courier tunes the radio through flrig.", ""),
     "Radio": ("Opens the radio panel: a big frequency readout you can tune by scrolling over a digit, band "
               "buttons from your frequency table, the mode, and meters if your radio reports them.",
               "Everything goes through flrig. The frequency only changes when you scroll, type or click."),
@@ -7171,7 +7187,7 @@ TIPS = {
     "Low power": ("For slow computers: waterfall off, simpler pop-up windows, fewer screen updates. Everything on "
                   "the air still works.", ""),
     "TX drive": ("Audio level going to the radio, remembered per band. Set it so the ALC barely moves.", ""),
-    "Tune": ("Sends a steady tone so you can set your power. Press again to stop.", "HFLink's own tone."),
+    "Tune": ("Sends a steady tone so you can set your power. Press again to stop.", "HF Courier's own tone."),
     "Roll call list": ("Choose who's in the roll call: heard stations or your imported roster.", ""),
     "Import CSV": ("Load your group's roster file. It stays on your computer only.", ""),
     "Forget selected": ("Removes the selected station from this list.", ""),
@@ -7179,23 +7195,23 @@ TIPS = {
     "Move down": ("Changes the station's turn in the roll call.", ""),
     "Report a problem": ("Saves a zip of the log and settings where you choose. Send it to K7VDA on Telegram.", ""),
     "Message": ("Type a short message and press Send. It goes to the station in the Call box, connecting by "
-                "itself.", "HFLink's network: it needs HFLink's error correction."),
+                "itself.", "HF Courier's network: it needs HF Courier's error correction."),
     "Send": ("Type a short message and press Send. It goes to the station in the Call box, connecting by "
-             "itself.", "HFLink's network: it needs HFLink's error correction."),
-    "New Message / Attach": ("Write a message with files or forms. HFLink finds the station, through relays "
-                             "if needed.", "HFLink's network: JS8 is too slow for files."),
-    "Broadcast": ("A one-way message to one station or to ALL. Nobody answers.", "HFLink's own signal."),
+             "itself.", "HF Courier's network: it needs HF Courier's error correction."),
+    "New Message / Attach": ("Write a message with files or forms. HF Courier finds the station, through relays "
+                             "if needed.", "HF Courier's network: JS8 is too slow for files."),
+    "Broadcast": ("A one-way message to one station or to ALL. Nobody answers.", "HF Courier's own signal."),
     "JS8 relay": ("Sends a short text through JS8Call, passed from station to station.",
-                  "Always JS8Call (CALL>CALL>CALL MSG), so it reaches stations that don't run HFLink. "
+                  "Always JS8Call (CALL>CALL>CALL MSG), so it reaches stations that don't run HF Courier. "
                   "Texts only, 200 characters or less."),
     "QSY TO ?": ("Asks a station to change to another frequency with you.",
-                 "JS8Call only (HL40, reply HL41): a short request that gets through on a crowded or weak band."),
+                 "JS8Call only (HC40, reply HC41): a short request that gets through on a crowded or weak band."),
     "Received files": ("Files and messages that reached you.", ""),
     "Get file": ("Asks the network for a file. Up to 4 stations can send it to you at once (theoretically).",
-                 "HFLink's own signal, on up to 4 channels at once."),
+                 "HF Courier's own signal, on up to 4 channels at once."),
     "Outbox": ("Your messages still waiting to go out. Retry or delete them.", ""),
     "Forward": ("Traffic other stations sent through you, waiting to go on. Press to send it now.",
-                "HFLink's network."),
+                "HF Courier's network."),
     "Partial files": ("Files you've only got part of. Get just the missing blocks.", ""),
 }
 TIP_NOTE = "Everything sent through JS8Call is checked against your band privileges first."
@@ -7359,7 +7375,7 @@ try:
     import customtkinter as _ctk
     import themes as _kit_themes
     from ui_kit import Kit as _Kit
-except Exception:                      # not installed: HFLink still starts, with the plain/rounded look
+except Exception:                      # not installed: HF Courier still starts, with the plain/rounded look
     _ctk = _kit_themes = _Kit = None
 
 _CFG_MAP = {"bg": "fg_color", "background": "fg_color", "fg": "text_color", "foreground": "text_color"}
@@ -7670,11 +7686,11 @@ class App:
         if sys.platform.startswith("win"):
             try:                                   # own taskbar entry and icon (not Python's)
                 import ctypes
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MRVDA.HFLink")
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MRVDA.HFCourier")
             except Exception:
                 pass
         self.kit = None
-        if _ctk is not None and not os.environ.get("HFLINK_PLAIN"):
+        if _ctk is not None and not (os.environ.get("HFCOURIER_PLAIN") or os.environ.get("HFLINK_PLAIN")):
             try:
                 _ctk.set_appearance_mode("dark")
                 self.root = _ctk.CTk()
@@ -7723,7 +7739,7 @@ class App:
                 and self.cfg.get("lic_ok") != lic_key):
             self.root.after(1200, lambda: self._ask(
                 "lic", "Check your licence setting",
-                "Your callsign %s looks %s, but Settings > Country rules is '%s'.\n\nHFLink applies %s rules from "
+                "Your callsign %s looks %s, but Settings > Country rules is '%s'.\n\nHF Courier applies %s rules from "
                 "that setting. If you're operating under the other country's licence (for example under a "
                 "reciprocal agreement), this is fine; otherwise please correct it." % (
                     self.cfg.get("call"), "Canadian" if canadian_call(self.cfg.get("call")) else "US",
@@ -7733,7 +7749,7 @@ class App:
         if self.cfg.get("audio_mode") == "lan" and "--setup-ptt" not in sys.argv:
             self.root.after(800, lambda: self._ask(
                 "lan", "LAN test mode is on",
-                "HFLink is in LAN TEST MODE: everything goes over your computer network, NOT over the radio.\n\n"
+                "HF Courier is in LAN TEST MODE: everything goes over your computer network, NOT over the radio.\n\n"
                 "For real on-air operation, switch to Radio.",
                 [("Switch to Radio now", self._to_radio), ("Stay in LAN test", None)]))
         self.root.after(100, self._poll)
@@ -7745,20 +7761,20 @@ class App:
             self.root.after(300, self.settings)
 
     def _make_shortcut(self):
-        """1.9.9 (Windows): once, put an HFLink icon on the desktop if there isn't one."""
+        """1.9.9 (Windows): once, put an HF Courier icon on the desktop if there isn't one."""
         if not sys.platform.startswith("win") or self.cfg.get("shortcut_done") or sim_locked(self.cfg):
             return
         self.cfg["shortcut_done"] = True
         save_cfg(self.cfg)
         here = os.path.dirname(os.path.abspath(__file__))
-        bat = os.path.join(here, "Start HFLink (Windows).bat")
+        bat = os.path.join(here, "Start HF Courier (Windows).bat")
         if not os.path.exists(bat):
             return
-        ps = ("$d=[Environment]::GetFolderPath('Desktop'); $p=Join-Path $d 'HFLink.lnk'; if (-not (Test-Path $p)) {"
+        ps = ("$d=[Environment]::GetFolderPath('Desktop'); $p=Join-Path $d 'HF Courier.lnk'; if (-not (Test-Path $p)) {"
               "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); $s.TargetPath='%s'; "
-              "$s.WorkingDirectory='%s'; $s.IconLocation='%s'; $s.WindowStyle=7; $s.Description='HFLink'; "
+              "$s.WorkingDirectory='%s'; $s.IconLocation='%s'; $s.WindowStyle=7; $s.Description='HF Courier'; "
               "$s.Save(); 'made'}" % (bat.replace("'", "''"), here.replace("'", "''"),
-                                      os.path.join(here, "hflink.ico").replace("'", "''")))
+                                      os.path.join(here, "hfcourier.ico").replace("'", "''")))
         def run():                                 # in the background: never holds up the window
             try:
                 import subprocess
@@ -7766,22 +7782,22 @@ class App:
                                    capture_output=True, text=True, timeout=30,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if "made" in (r.stdout or ""):
-                    self.ui_q.put(("log", dict(text="Added an HFLink icon to your desktop")))
+                    self.ui_q.put(("log", dict(text="Added an HF Courier icon to your desktop")))
             except Exception:
                 pass
         threading.Thread(target=run, daemon=True).start()
 
     @staticmethod
     def _set_icon(win):
-        """1.9.9: the HFLink icon (globe) on the window and the taskbar."""
+        """1.9.9: the HF Courier icon (globe) on the window and the taskbar."""
         here = os.path.dirname(os.path.abspath(__file__))
         try:
-            png = os.path.join(here, "hflink_icon.png")
+            png = os.path.join(here, "hfcourier_icon.png")
             if os.path.exists(png):
                 import tkinter as tk
                 win._hfl_icon = tk.PhotoImage(file=png)
                 win.iconphoto(True, win._hfl_icon)
-            ico = os.path.join(here, "hflink.ico")
+            ico = os.path.join(here, "hfcourier.ico")
             if sys.platform.startswith("win") and os.path.exists(ico):
                 win.iconbitmap(default=ico)
         except Exception:
@@ -7849,7 +7865,7 @@ class App:
         self.conn_b = btn(top, "Connect", self.toggle_connect, "accent", wide=110)
         self.conn_b.pack(side="left", padx=(0, 6))
         btn(top, "Abort", lambda: self.cmd("abort", time.monotonic())).pack(side="left", padx=(0, 6))
-        btn(top, "HFL? Roll Call", self.rollcall).pack(side="left", padx=(14, 6))
+        btn(top, "HFC? Roll Call", self.rollcall).pack(side="left", padx=(14, 6))
         btn(top, "Call Out", self.callout).pack(side="left", padx=(0, 6))
         btn(top, "Find", self.find).pack(side="left", padx=(0, 6))
         self.emg_b = btn(top, "EMERGENCY", self.emergency)
@@ -8002,7 +8018,7 @@ class App:
                                 font=("Segoe UI", 10, "bold"), bg=GREEN, fg=BG, activebackground=PANEL)
         self.conn_b.pack(side="left", padx=2)
         ttk.Button(top, text="Abort", command=lambda: self.cmd("abort", time.monotonic())).pack(side="left", padx=2)
-        ttk.Button(top, text="HFL? Roll Call", command=self.rollcall).pack(side="left", padx=(14, 2))
+        ttk.Button(top, text="HFC? Roll Call", command=self.rollcall).pack(side="left", padx=(14, 2))
         ttk.Button(top, text="Call Out", command=self.callout).pack(side="left", padx=2)
         ttk.Button(top, text="Find", command=self.find).pack(side="left", padx=2)
         self.emg_b = tk.Button(top, text="EMERGENCY", command=self.emergency, relief="flat", bd=0, padx=10,
@@ -8164,8 +8180,8 @@ class App:
     NOFILE_PREFIX = ("NOT TRANSMITTING", "Transmit blocked", "Can't transmit")
 
     def _file_log(self, kind, text):
-        """What's shown is also saved: HFLink/logs/YYYY-MM-DD.txt (local time). Never saved: anything
-        while the EMERGENCY override is on, and HFLink's notes about transmissions it refused."""
+        """What's shown is also saved: HF Courier/logs/YYYY-MM-DD.txt (local time). Never saved: anything
+        while the EMERGENCY override is on, and HF Courier's notes about transmissions it refused."""
         if emergency_active(self.cfg) or str(text).startswith(self.NOFILE_PREFIX):
             return
         try:
@@ -8193,7 +8209,7 @@ class App:
         self.log_t.configure(state="disabled")
 
     def attended(self):
-        """HFLink never decides whether the operator is at the station (see tx_check)."""
+        """HF Courier never decides whether the operator is at the station (see tx_check)."""
         return True
 
     def _start(self):
@@ -8503,11 +8519,11 @@ class App:
         self.cfg["js8_channels"] = not self.cfg.get("js8_channels")
         save_cfg(self.cfg)
         self._ch34_look()
-        self.write("Channels 3-4 (1800 / 2400 Hz, the JS8 area) %s. HFLink still listens before it "
+        self.write("Channels 3-4 (1800 / 2400 Hz, the JS8 area) %s. HF Courier still listens before it "
                    "transmits on them." % ("ON" if self.cfg["js8_channels"] else "OFF"), "sys")
 
     def _cpu_tick(self):
-        """HFLink's real CPU and memory use, measured by the computer (psutil), not estimated."""
+        """HF Courier's real CPU and memory use, measured by the computer (psutil), not estimated."""
         try:
             import psutil
             p = getattr(self, "_proc", None)
@@ -8636,7 +8652,7 @@ class App:
         ttk.Button(bf, text="Open in FLMSG", command=lambda: [self.open_in_flmsg(os.path.join(d, i))
                                                              for i in t.selection()[:1]]).pack(side="left")
         ttk.Label(bf, text="Send a form: New Message > attach the form file FLMSG saved." if rows else
-                  "No forms yet. Forms arrive over HFLink.",
+                  "No forms yet. Forms arrive over HF Courier.",
                   style="Dim.TLabel").pack(side="left", padx=10)
 
     def _fill_outbox(self, rows):
@@ -8672,7 +8688,7 @@ class App:
         tk, ttk = self.tk, self.ttk
         c = c or country(self.cfg)
         win = tk.Toplevel(self.root)
-        win.title("Rules HFLink follows - %s" % COUNTRIES[c]["name"])
+        win.title("Rules HF Courier follows - %s" % COUNTRIES[c]["name"])
         win.configure(bg=BG)
         f = ttk.Frame(win, padding=14)
         f.pack(fill="both", expand=True)
@@ -8687,7 +8703,7 @@ class App:
 
     def _emergency_go(self, js8=False):
         """Yes to 'go into EMERGENCY mode?': on at once, until the operator ends it. In memory only.
-        HFLink's own waiting traffic goes by itself; a refused JS8Call command is sent now."""
+        HF Courier's own waiting traffic goes by itself; a refused JS8Call command is sent now."""
         self.cfg["emergency_until"] = -1
         self._emg_look()
         if js8:
@@ -8711,7 +8727,7 @@ class App:
         tk.Label(f, text="WARNING", bg=BG, fg=RED, font=("Segoe UI", 14, "bold")).pack(anchor="w")
         provs = "\n".join("  - " + EMERGENCY_BASES[k] for k in COUNTRIES[country(self.cfg)]["emergency"])
         ttk.Label(f, wraplength=640, justify="left", text=(
-            "This lifts HFLink's limits on band segments, license-class privileges and unattended operation. "
+            "This lifts HF Courier's limits on band segments, license-class privileges and unattended operation. "
             "Transmitting outside your privileges is against %s, the ITU Radio Regulations and other countries' "
             "rules, unless an emergency provision truly applies to you right now:\n\n%s\n\n"
             "These cover real emergencies only, not drills, nets or exercises. Use normal frequencies and "
@@ -9021,12 +9037,12 @@ class App:
             now = time.monotonic()
             mp = e.my_path(dst, now)
             if mp is None or mp[0]:
-                # short text that needs relays: JS8Call carries it (HFLink suggests the chain)
+                # short text that needs relays: JS8Call carries it (HF Courier suggests the chain)
                 self.js8_relay_dialog(dst, t)
                 return
         self.msg_e.delete(0, "end")
         self.cmd("send_msg", dst, "", t, [], time.monotonic())
-        self.write("%s > %s: %s   (queued; HFLink connects, delivers and disconnects by itself)"
+        self.write("%s > %s: %s   (queued; HF Courier connects, delivers and disconnects by itself)"
                    % (self.cfg["call"], dst, t), "me")
 
     def js8_relay_dialog(self, dst="", text=""):
@@ -9047,7 +9063,7 @@ class App:
         to_v = tk.StringVar(value=dst)
         rv = [tk.StringVar() for _ in range(3)]
         lab = lambda r: "%s  %+.0f dB  %s" % (r[0], r[1], fmt_age(r[2]))
-        SHOW = ("JS8Call heard stations", "JS8Call stations using HFLink")
+        SHOW = ("JS8Call heard stations", "JS8Call stations using HF Courier")
         show_v = tk.StringVar(value=SHOW[0])                       # 1.9.14
         ttk.Label(fr, text="Show:").grid(row=0, column=2, sticky="e", padx=(12, 4))
         ttk.Combobox(fr, textvariable=show_v, values=SHOW, width=28, state="readonly").grid(
@@ -9116,8 +9132,8 @@ class App:
             v.trace_add("write", refresh)
         txt.bind("<KeyRelease>", refresh)
         refresh()
-        ttk.Label(fr, text=("HFLink suggested this chain from what it has heard." if sug else
-                            "No path known yet - pick relays from the stations heard, or ask HFL? first."),
+        ttk.Label(fr, text=("HF Courier suggested this chain from what it has heard." if sug else
+                            "No path known yet - pick relays from the stations heard, or ask HFC? first."),
                   style="Dim.TLabel").grid(row=7, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         def go():
@@ -9127,15 +9143,15 @@ class App:
                 return
             if len(body) > e.JS8_RELAY_MAX:
                 self.write("Over %d characters: send it with New Message instead (it goes through the "
-                           "HFLink network)." % e.JS8_RELAY_MAX, "err")
+                           "HF Courier network)." % e.JS8_RELAY_MAX, "err")
                 return
             path = [call_of(v) for v in rv if call_of(v) and call_of(v) != "(none)"]
-            if e.hflink_only(d, time.monotonic()):            # 1.9.14: JS8 can't reach it
+            if e.courier_only(d, time.monotonic()):            # 1.9.14: JS8 can't reach it
                 from tkinter import messagebox
-                if messagebox.askyesno("HFLink only", "%s only uses HFLink. Send it as an HFLink message "
+                if messagebox.askyesno("HF Courier only", "%s only uses HF Courier. Send it as an HF Courier message "
                                        "instead?" % d, parent=win):
                     self.cmd("send_msg", d, "", body, [], time.monotonic())
-                    self.write("Message to %s queued (HFLink): %s" % (d, body[:60]), "me")
+                    self.write("Message to %s queued (HF Courier): %s" % (d, body[:60]), "me")
                     self.msg_e.delete(0, "end")
                     win.destroy()
                 return
@@ -9301,7 +9317,7 @@ class App:
             self.cmd("send_msg", dst, subj_v.get().strip(), text,
                      [(os.path.basename(n), d) for n, d in files], time.monotonic())
             names = ", ".join(os.path.basename(n) for n, _ in files)
-            self.write("Message to %s queued: %s%s%s   (HFLink connects, delivers and disconnects by itself)" % (
+            self.write("Message to %s queued: %s%s%s   (HF Courier connects, delivers and disconnects by itself)" % (
                 dst, subj_v.get().strip() or text[:40], "  [attached: %s]" % names if names else "",
                 ""), "me")
             win.destroy()
@@ -9678,7 +9694,7 @@ class App:
             self._dial_moved = None
             if self.cfg.get("ask_callout_qsy", True):
                 self._ask("qsy", "New frequency",
-                          "You're now on %.3f MHz. Call Out here so HFLink stations on this frequency know "
+                          "You're now on %.3f MHz. Call Out here so HF Courier stations on this frequency know "
                           "you're on and who you hear?" % (hz / 1e6),
                           [("Call Out", self.callout), ("Not now", None)])
 
@@ -9731,7 +9747,7 @@ class App:
             return
         self.cmd("callout", None, "")
         self._last_callout_ui = time.monotonic()
-        self.write("Call Out: telling HFLink stations you're on and who you hear%s." % (
+        self.write("Call Out: telling HF Courier stations you're on and who you hear%s." % (
             " (through JS8Call)" if self.engine.js8_ok() else ""), "me")
 
     def meet(self):
@@ -9747,11 +9763,11 @@ class App:
             return
         self._qsy_asked = dict(call=c, mhz=parse_freq_mhz(f), t=time.monotonic())
         self.cmd("meet", c, f.strip())
-        self.write("Asked %s to QSY to %s MHz (HL40)." % (c, f.strip()), "me")
+        self.write("Asked %s to QSY to %s MHz (HC40)." % (c, f.strip()), "me")
 
     def _meet_request(self, call, freq, via):
         """1.9.15: 'QSY TO ?' from another station. A small pop-up that closes by itself after 10 s and then
-        does nothing. Yes: the OK (HL41) goes out first on this frequency, and the radio is tuned only after
+        does nothing. Yes: the OK (HC41) goes out first on this frequency, and the radio is tuned only after
         JS8Call has sent it. The frequency never changes without the operator's Yes."""
         tk, ttk = self.tk, self.ttk
         mhz = parse_freq_mhz(freq)
@@ -10074,7 +10090,7 @@ class App:
                 self.root.bell()
             except Exception:
                 pass
-            self._ask("remind", "Call Out?", "Time for a Call Out, so HFLink stations know you're on and who you "
+            self._ask("remind", "Call Out?", "Time for a Call Out, so HF Courier stations know you're on and who you "
                                              "hear.", [("Call Out now", self.callout), ("Skip", None)])
 
     def rollcall(self):
@@ -10083,7 +10099,7 @@ class App:
             return
         if self.engine.js8_ok():
             self.cmd("hfl")
-            self.write("HFL? sent through JS8Call: every HFLink station will answer with the last 3 HFLink "
+            self.write("HFC? sent through JS8Call: every HF Courier station will answer with the last 3 HF Courier "
                        "stations it heard.", "me")
             return
         text = self.msg_e.get().strip() or self.cfg.get("rollcall_text", "")
@@ -10094,7 +10110,7 @@ class App:
         self._draw_roster()
         lst = self.current_list()
         self.cmd("rollcall", text, lst)
-        self.write("HFL? roll call (%s, %d stations): %s" % (self.list_v.get(), len(lst), text), "me")
+        self.write("HFC? roll call (%s, %d stations): %s" % (self.list_v.get(), len(lst), text), "me")
 
     # ---------------------------------------------------------- event pump
     def _poll(self):
@@ -10115,7 +10131,7 @@ class App:
                 elif ev == "tx_frame":
                     self.log("TX %-7s HF%d %d bytes" % (kw["type"], kw["lvl"], kw["plen"]))
                 elif ev == "station":
-                    self._heard(kw["call"], kw["snr"], "(%s)" % kw.get("src", "HFL"))
+                    self._heard(kw["call"], kw["snr"], "(%s)" % kw.get("src", "HFC"))
                 elif ev == "roster":
                     self.cfg["roster"] = kw["roster"]
                     save_cfg(self.cfg)
@@ -10178,7 +10194,7 @@ class App:
                                               "not reachable - is it running with XML-RPC on?"), "sys")
                 elif ev == "partial_waiting":
                     self.write("Part of %s is still missing. Partial files > Get missing blocks when you're "
-                               "ready (Network is OFF, so HFLink won't ask by itself)." % kw["name"], "sys")
+                               "ready (Network is OFF, so HF Courier won't ask by itself)." % kw["name"], "sys")
                 elif ev == "tx_blocked":
                     why = kw["why"]
                     if tx_block_is_band(why):
@@ -10191,7 +10207,7 @@ class App:
                                   [("Yes", lambda j=bool(kw.get("js8")): self._emergency_go(j)), ("No", None)])
                     else:
                         self._ask("blocked", "Can't transmit",
-                                  "HFLink has traffic to send but is not allowed to transmit:\n\n%s" % why,
+                                  "HF Courier has traffic to send but is not allowed to transmit:\n\n%s" % why,
                                   [("Open Settings", self.settings), ("EMERGENCY...", self.emergency),
                                    ("OK", None)])
                 elif ev == "busy_wait":
@@ -10258,7 +10274,7 @@ class App:
                 elif ev == "qsy_sent":
                     self._qsy_now(kw.get("confirmed", True))
                 elif ev == "meet_ok":
-                    self.write("%s said OK to the QSY (HL41)." % kw["call"], "ok")
+                    self.write("%s said OK to the QSY (HC41)." % kw["call"], "ok")
                     self._qsy_ok(kw["call"])
                 elif ev == "ask_send":
                     self._ask_send(kw)
@@ -10373,7 +10389,7 @@ class App:
                 pass
 
     def _wf_marks(self, w, h):
-        """1.9.14: frequency scale, channel labels, callsign tags (HFLink and JS8), TX arrow."""
+        """1.9.14: frequency scale, channel labels, callsign tags (HF Courier and JS8), TX arrow."""
         c, e = self.wf_c, self.engine
         x = lambda hz: (hz - WF_LO) / float(WF_HI - WF_LO) * w
         font = ("Segoe UI", 8)
@@ -10507,9 +10523,9 @@ class App:
             "flmsg_path": ("FLMSG program (blank = find it)", "entry", None),
             "flmsg_copy": ("Also copy received forms to FLMSG's folder (NBEMS.files/WRAP/recv)", "combo", yesno),
             "js8_enabled": ("Use JS8Call when it's running", "combo", yesno),
-            "js8_group": ("JS8 group for HFLink net commands (blank = @ALLCALL)", "entry", None),
+            "js8_group": ("JS8 group for HF Courier net commands (blank = @ALLCALL)", "entry", None),
             "js8_port": ("JS8Call TCP API port", "entry", None),
-            "auto_hfl": ("Answer HFL? automatically (Network ON only)", "combo", yesno),
+            "auto_hfl": ("Answer HFC? automatically (Network ON only)", "combo", yesno),
             "js8_timing": ("Start announcements on JS8 periods (15 s)", "combo", yesno),
             "callout_remind_min": ("Remind me to Call Out every (min, 0=off)", "entry", None),
             "callout_auto_min": ("Call Out automatically every (min, 0=off)", "entry", None),
@@ -10525,8 +10541,8 @@ class App:
             "start_level": ("Starting speed level", "combo", [str(i) for i in range(1, NLEVELS + 1)]),
             "resp_timeout": ("Response timeout (s)", "entry", None),
             "idle_disc_min": ("Idle disconnect (min, 0=off)", "entry", None),
-            "auto_checkin": ("Answer roll calls automatically (Network ON; with Network OFF HFLink asks)", "combo", yesno),
-            "rc_reports": ("My roll calls ask HFL? (heard lists)", "combo", yesno),
+            "auto_checkin": ("Answer roll calls automatically (Network ON; with Network OFF HF Courier asks)", "combo", yesno),
+            "rc_reports": ("My roll calls ask HFC? (heard lists)", "combo", yesno),
             "checkin_text": ("My check-in status (max 8)", "entry", None),
             "rollcall_text": ("My roll call message", "entry", None),
             "open_slots": ("Open positions for new stations", "combo", ["1", "2", "4", "7", "10", "14"]),
@@ -10592,10 +10608,10 @@ class App:
         if sim:
             fr = ttk.Frame(nb, padding=10)
             nb.add(fr, text="Radio (locked)")
-            ttk.Label(fr, text="SIMULATION - NOT ON THE AIR\n\nThis HFLink window was opened from the Virtual Net.\n"
+            ttk.Label(fr, text="SIMULATION - NOT ON THE AIR\n\nThis HF Courier window was opened from the Virtual Net.\n"
                       "Audio devices, PTT, flrig, serial port and JS8Call are switched off and can't be\n"
                       "changed here, so it can never key a radio.\n\n"
-                      "To operate on the air, start HFLink normally (not from the Virtual Net).",
+                      "To operate on the air, start HF Courier normally (not from the Virtual Net).",
                       justify="left").pack(anchor="w")
         vars_, combos = {}, {}
 
@@ -10795,7 +10811,7 @@ class App:
         txt = tk.Text(f, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", wrap="word", height=9,
                       font=("Segoe UI", 10))
         txt.pack(fill="both", expand=True)
-        ttk.Label(f, text="The zip holds your description, HFLink's log for today and yesterday, your version and "
+        ttk.Label(f, text="The zip holds your description, HF Courier's log for today and yesterday, your version and "
                           "settings. It leaves out your roster, message contents, passwords and keys.",
                   style="Dim.TLabel", wraplength=580, justify="left").pack(anchor="w", pady=(8, 0))
         st = ttk.Label(f, text="", wraplength=580, justify="left")
@@ -10809,7 +10825,7 @@ class App:
             if not desc:
                 st.configure(text="Please write a short description first.")
                 return
-            name = "HFLink-report-%s-%s.zip" % (re.sub(r"[^A-Za-z0-9]", "", self.cfg.get("call", "N0CALL")),
+            name = "HF Courier-report-%s-%s.zip" % (re.sub(r"[^A-Za-z0-9]", "", self.cfg.get("call", "N0CALL")),
                                                 time.strftime("%Y%m%d-%H%M"))
             desk = os.path.join(os.path.expanduser("~"), "Desktop")
             od = os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop")
@@ -10856,7 +10872,7 @@ class App:
         import platform
         logs = os.path.join(app_home(self.cfg), "logs")
         z = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
-        head = ["HFLink %s problem report" % VERSION, "Callsign: %s" % self.cfg.get("call"),
+        head = ["HF Courier %s problem report" % VERSION, "Callsign: %s" % self.cfg.get("call"),
                 "Made: %s (local), %s UTC" % (time.strftime("%Y-%m-%d %H:%M"),
                                               time.strftime("%Y-%m-%d %H:%M", time.gmtime())),
                 "Computer: %s %s, Python %s" % (platform.system(), platform.release(), platform.python_version()),
@@ -10896,34 +10912,34 @@ class App:
 
     # ---------------------------------------------------------- updates
     def install_update(self):
-        """Install a newer HFLink zip over this copy. Settings, roster and received files
+        """Install a newer HF Courier zip over this copy. Settings, roster and received files
         are kept (they live in your user folder, not in the program folder)."""
         from tkinter import filedialog, messagebox
         import zipfile
         import re
         dl = os.path.join(os.path.expanduser("~"), "Downloads")
-        p = filedialog.askopenfilename(title="Choose the HFLink update zip",
+        p = filedialog.askopenfilename(title="Choose the HF Courier update zip",
                                        initialdir=dl if os.path.isdir(dl) else None,
-                                       filetypes=[("HFLink zip", "*.zip"), ("All files", "*.*")])
+                                       filetypes=[("HF Courier zip", "*.zip"), ("All files", "*.*")])
         if not p:
             self._restart()
             return
         try:
             z = zipfile.ZipFile(p)
             names = [n for n in z.namelist() if not n.endswith("/")]
-            main = [n for n in names if n.split("/")[-1] == "hflink.py"]
+            main = [n for n in names if n.split("/")[-1] == "hfcourier.py"]
             if not main:
-                raise ValueError("this zip doesn't contain hflink.py")
-            prefix = main[0][:-len("hflink.py")]
+                raise ValueError("this zip doesn't contain hfcourier.py")
+            prefix = main[0][:-len("hfcourier.py")]
             m = re.search(r'^VERSION = "([^"]+)"', z.read(main[0]).decode("utf-8", "replace"), re.M)
             newv = m.group(1) if m else "?"
         except Exception as e:
-            self.write("Not a valid HFLink update: %s" % e, "err")
+            self.write("Not a valid HF Courier update: %s" % e, "err")
             self._restart()
             return
         vk = lambda v: [int(x) for x in re.findall(r"\d+", v)]
         older = newv != "?" and vk(newv) < vk(VERSION)
-        if not messagebox.askyesno("Install update", "%s HFLink %s  ->  %s ?\n\n%s"
+        if not messagebox.askyesno("Install update", "%s HF Courier %s  ->  %s ?\n\n%s"
                                    "Your settings, roster and received files are kept." % (
                                        "Go BACK to an older version:" if older else "Update", VERSION, newv,
                                        "%s is OLDER than the version you have.\n\n" % newv if older else "")):
@@ -10938,7 +10954,7 @@ class App:
             if not rel or rel.startswith(".venv") or rel == ".python.txt":
                 continue
             dst = safe_join(here, rel)
-            if dst is None:          # a path that would land outside the HFLink folder: refuse it all
+            if dst is None:          # a path that would land outside the HF Courier folder: refuse it all
                 self.write("Update refused: the zip contains an unsafe path (%s). Nothing was installed."
                            % name, "err")
                 self._restart()
@@ -10950,16 +10966,16 @@ class App:
             with open(dst, "wb") as f:
                 f.write(z.read(name))
             n += 1
-        self.write("Updated %d files to version %s. Restarting HFLink..." % (n, newv), "ok")
+        self.write("Updated %d files to version %s. Restarting HF Courier..." % (n, newv), "ok")
         self.root.update()
         self._stop_driver()
         import subprocess
-        subprocess.Popen([sys.executable, os.path.join(here, "hflink.py")], cwd=here)
+        subprocess.Popen([sys.executable, os.path.join(here, "hfcourier.py")], cwd=here)
         self.root.destroy()
 
     # ---------------------------------------------------------- PTT setup wizard
     def ptt_wizard(self):
-        """flrig check: like other digital-mode programs, HFLink keys every radio through flrig.
+        """flrig check: like other digital-mode programs, HF Courier keys every radio through flrig.
         Finds/starts flrig, shows the radio, frequency and mode, test-keys (no audio) and
         explains the flrig setting to change if the radio didn't key."""
         tk, ttk = self.tk, self.ttk
@@ -10990,7 +11006,7 @@ class App:
 
         def step_find():
             cur.configure(text="Looking for flrig ...")
-            msg.configure(text="HFLink keys your radio through flrig, like fldigi and other digital-mode programs.\n"
+            msg.configure(text="HF Courier keys your radio through flrig, like fldigi and other digital-mode programs.\n"
                                "Your radio, its COM port and its PTT method are set up once in flrig.")
             buttons()
             win.update()
@@ -11012,7 +11028,7 @@ class App:
             warn = mode_warning(info.get("mode"))
             cur.configure(text="flrig found: %s   %s   %s" % (info.get("rig") or "?", _fmt_freq(info.get("freq")),
                                                              info.get("mode") or ""))
-            text = ("Next, HFLink will ask flrig to key the transmitter for 1.5 seconds WITHOUT audio,\n"
+            text = ("Next, HF Courier will ask flrig to key the transmitter for 1.5 seconds WITHOUT audio,\n"
                     "so nothing is radiated (on SSB, no audio = no RF). Watch the radio's TX light or meter.")
             if warn:
                 text = "Warning: " + warn + ".\n\n" + text
@@ -11058,7 +11074,7 @@ class App:
                 self.cfg["ptt"] = "auto"
             self.cfg["ptt_ok"] = True
             save_cfg(self.cfg)
-            cur.configure(text="PTT through flrig works. HFLink is ready to transmit.")
+            cur.configure(text="PTT through flrig works. HF Courier is ready to transmit.")
             msg.configure(text="Run this check again any time from Settings > Check flrig / PTT...")
             buttons(("Done", done))
 

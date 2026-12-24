@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -6,7 +6,7 @@
 # This program is distributed in the hope that it will be useful, but WITHOUT ANY
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
-"""Channel-plan simulation for 1.9.7 (prototype test, nothing in HFLink changed).
+"""Channel-plan simulation for 1.9.7 (prototype test, nothing in HF Courier changed).
 Plan: 600 / 1200 / 1800 / 2400 Hz, 500 Hz each. Each receiver uses a steep bandpass for its
 channel, then shifts it to 1500 Hz for the normal modem.
 Scenarios per channel: alone; all four channels busy; FLAMP MFSK32 at 900 Hz; old radio
@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 from scipy.signal import butter, sosfilt
-import hflink as H
+import hfcourier as H
 
 FS = H.FS
 PLAN = [600, 1200, 1800, 2400]
@@ -37,7 +37,7 @@ def chan_filter(c):
 
 
 def frames_stream(c, n, rng, lvl):
-    """Back-to-back random HFLink frames on channel c, about n samples long."""
+    """Back-to-back random HF Courier frames on channel c, about n samples long."""
     out = []
     tot = 0
     while tot < n:
@@ -79,7 +79,7 @@ def trial(c, lvl, snr, rng, others=False, flamp=False, radio=RADIO_3K):
     if flamp:
         m = mfsk32(900, n, rng)
         sig += m * (p / rms(m))
-    # noise: SNR measured in 2500 Hz, as everywhere in the HFLink tests
+    # noise: SNR measured in 2500 Hz, as everywhere in the HF Courier tests
     sig += rng.normal(0, p / np.sqrt(10 ** (snr / 10) * 2500 / (FS / 2)), n)
     sig = sosfilt(radio, sig)
     y = sosfilt(chan_filter(c), sig)

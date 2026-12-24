@@ -1,4 +1,21 @@
-HFLink change log  (dev versions: install each one over the last; settings are kept)
+HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
+
+2.0.0-dev  (2026-12-23)  HFLink is now HF Courier
+  Same program, new name. "HFLink" was already the name of a long-standing HF/ALE organization,
+  so the program got a name of its own.
+  - Name everywhere: window title, desktop shortcut, README files, zips (HFCourier-2.0.0-dev.zip).
+  - New files: hfcourier.py, hfcourier_virtual_net.py, "Start HF Courier (Windows).bat" and the Mac/Linux
+    versions, update_hfcourier.ps1. GitHub: github.com/MRVDA/HFCourier (the old HFLink link still
+    takes you there).
+  - JS8 roll call is now HFC? (answer: HFC ...) and the commands are HC20, HC30, HC31, HC40, HC41, HC51.
+    HF Courier still understands the old HFL?, HFL and HL.. words from stations running an older HFLink
+    copy, but only sends the new ones. Stations on HFLink 1.9.17 or older won't understand HFC?: update
+    every station.
+  - Settings: the first time HF Courier starts it copies your HFLink settings (.hflink.json) to
+    .hfcourier.json, so nothing is lost. Your received files stay where they are.
+  - Coming from HFLink: unzip HFCourier-2.0.0-dev.zip to a new folder (e.g. C:\HFCourier) and run
+    Install once. The old HFLink folder and shortcut can be deleted after that.
+
 
 1.9.17-dev  (2026-12-23)  Radio panel, QSY on your side, on-air test checklist
   - Radio button (next to the Freq dropdown): a panel like flrig's. Big frequency readout - scroll over a

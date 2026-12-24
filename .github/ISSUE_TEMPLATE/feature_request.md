@@ -1,6 +1,6 @@
 ---
 name: Feature idea
-about: Suggest something for HFLink
+about: Suggest something for HF Courier
 title: ""
 labels: enhancement
 ---

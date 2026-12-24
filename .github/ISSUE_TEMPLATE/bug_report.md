@@ -1,11 +1,11 @@
 ---
 name: Problem report
-about: Something in HFLink didn't work
+about: Something in HF Courier didn't work
 title: ""
 labels: bug
 ---
 
-**HFLink version:** (e.g. 1.9.9-dev)
+**HF Courier version:** (e.g. 1.9.9-dev)
 **Operating system:** (Windows 11 / Linux / Mac)
 **Radio and band:**
 **Running with JS8Call?** yes / no
@@ -16,4 +16,4 @@ labels: bug
 
 **Steps to make it happen again:**
 
-Attach the zip from HFLink's **Report a problem** button if you can (check it first; it's public here).
+Attach the zip from HF Courier's **Report a problem** button if you can (check it first; it's public here).

@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -15,7 +15,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
-import hflink as H
+import hfcourier as H
 import sim_test as S
 
 RESULTS = []
@@ -193,7 +193,7 @@ def network_off_rollcall():
 
 
 def network_off_quiet():
-    """Network OFF station: hears a Find for someone else, a file request, an HFL? - sends nothing."""
+    """Network OFF station: hears a Find for someone else, a file request, an HFC? - sends nothing."""
     A, B = "W7QQQ", "W7OFF"
     ms = S.MultiSim([A, B], 8, cfgs={A: dict(network=True)}, seed=13)
     warm(ms)
@@ -209,9 +209,9 @@ def network_off_quiet():
         def send(self, t): self.sent.append(t)
     e = H.Engine(dict(call="W7OFF", network=False), lambda a, **k: None)
     e.js8 = FakeJS8()
-    e._js8_cmd("W7QQQ", "", "HFL?", [], 0.0, 10.0)
+    e._js8_cmd("W7QQQ", "", "HFC?", [], 0.0, 10.0)
     e._js8_tick(100.0)
-    check("Network OFF: no HFL? answer", not e.js8.sent, str(e.js8.sent))
+    check("Network OFF: no HFC? answer", not e.js8.sent, str(e.js8.sent))
 
 
 def callout_delivery():
@@ -247,12 +247,12 @@ def calling_channel():
     e.ch_last_busy[2] = now                              # noise / another mode on 1200 Hz
     e.peer = "W7KKK"
     c1 = e._call_channel(now)
-    e.ch_link_seen[2] = now - 5                           # another HFLink link on 1200 Hz
+    e.ch_link_seen[2] = now - 5                           # another HF Courier link on 1200 Hz
     c2 = e._call_channel(now)
     e.cfg["slow_pc"] = True
     c3 = e._call_channel(now)
     check("calls stay on 1200 Hz with only noise there", c1 == 2, "channel %s" % c1)
-    check("calls move to 600 Hz when an HFLink link is on 1200", c2 == 1, "channel %s" % c2)
+    check("calls move to 600 Hz when an HF Courier link is on 1200", c2 == 1, "channel %s" % c2)
     check("Slow PC station: calls only on 1200 Hz", c3 == 2, "channel %s" % c3)
 
 

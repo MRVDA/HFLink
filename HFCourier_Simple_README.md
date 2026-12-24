@@ -1,16 +1,18 @@
-# HFLink in plain words
+# HF Courier in plain words
+
+*HF Courier used to be called HFLink (up to 1.9.17). Same program, new name. Your settings come over by themselves.*
 
 *For version 1.9.9 (development). The full manual is README.md.*
 
-## What is HFLink?
+## What is HF Courier?
 
-HFLink is a program that lets ham radio stations send **messages, files and forms to each other over HF radio**, with no internet. It was made for your group's emergency communications.
+HF Courier is a program that lets ham radio stations send **messages, files and forms to each other over HF radio**, with no internet. It was made for your group's emergency communications.
 
 Think of it like email over the radio:
 
 * You type a message or attach a file and press **Send**.
-* HFLink finds the other station, connects, sends it, and checks that it arrived **exactly right**. Anything damaged is sent again automatically.
-* If the other station is too far away, HFLink can pass the message **through other HFLink stations** (relay) to get it there.
+* HF Courier finds the other station, connects, sends it, and checks that it arrived **exactly right**. Anything damaged is sent again automatically.
+* If the other station is too far away, HF Courier can pass the message **through other HF Courier stations** (relay) to get it there.
 * If nobody can reach that station right now, the message is **held, not lost**. It's delivered later, when the station is heard again.
 
 It uses a narrow signal (500 Hz), so it's friendly to the band and other operators.
@@ -24,9 +26,9 @@ It uses a narrow signal (500 Hz), so it's friendly to the band and other operato
 
 ## Install and start
 
-1. Unzip the HFLink folder somewhere, for example `C:\HFLink`.
+1. Unzip the HF Courier folder somewhere, for example `C:\HFCourier`.
 2. Double-click **Install (Windows).bat** (once). On Mac or Linux, use the matching installer in the folder.
-3. Double-click the **HFLink** icon on your desktop (or **Start HFLink (Windows).bat**) to run it.
+3. Double-click the **HF Courier** icon on your desktop (or **Start HF Courier (Windows).bat**) to run it.
 4. Put in your callsign and license class, pick your sound card and flrig, and you're set.
 
 To update later: **Settings > Install update**, and pick the new zip. Your settings are kept.
@@ -35,34 +37,34 @@ To update later: **Settings > Install update**, and pick the new zip. Your setti
 
 | Button | What it does |
 |---|---|
-| **Send / New Message** | Send a text, a file, or a form to a station. HFLink connects by itself. |
+| **Send / New Message** | Send a text, a file, or a form to a station. HF Courier connects by itself. |
 | **Call Out** | Says "I'm here" to the net. Nobody needs to answer. |
-| **HFL? Roll Call** | Net control asks everyone to check in. Stations answer 7 at a time. |
+| **HFC? Roll Call** | Net control asks everyone to check in. Stations answer 7 at a time. |
 | **Find** | Looks for a station and the best path to it. |
 | **Get file** | Asks the net for a file. Up to 4 stations can send it at once. |
 | **Connect** | Manual connection, if you want one. It turns into a red **Disconnect** while you're linked, and a green **CONNECTED** banner shows who you're connected to. |
 | **EMERGENCY** | Marks emergency traffic. It goes first. |
-| **Network ON / OFF** | ON: your station helps the net by itself (answers roll calls, relays, delivers). OFF: **nothing goes out unless you press something**; HFLink asks you with a small pop-up instead. |
+| **Network ON / OFF** | ON: your station helps the net by itself (answers roll calls, relays, delivers). OFF: **nothing goes out unless you press something**; HF Courier asks you with a small pop-up instead. |
 | **Forward (red number)** | Traffic other stations sent through you, waiting for you to click Forward (when Network is OFF). While file traffic is resting (cooldown), it counts down; click it to send now anyway. |
 | **Outbox** | Your messages: waiting, sending, or held. |
 | **Partial files** | Files you only got part of. **Get missing blocks** asks for the rest. |
 | **Forms** | FLMSG forms you received. **Open in FLMSG** opens them. |
 | **Ch 3-4** | Turns on two extra channels (see below). |
-| **Report a problem** | Write what happened; HFLink saves a zip with the log. Send it to K7VDA on Telegram. |
+| **Report a problem** | Write what happened; HF Courier saves a zip with the log. Send it to K7VDA on Telegram. |
 
 ## How it behaves on the air
 
 * **It listens before it talks.** It never transmits on top of another station.
 * **It's quick.** On a quiet channel it keys up right away when you press a button. If someone is talking, it waits for them, then a few seconds at most.
 * **It stays quiet.** It only transmits to move traffic someone asked for. A Call Out heard by ten stations doesn't make ten radios answer. If one of them holds traffic for you, it sends it within a few seconds.
-* **You decide.** HFLink listens first and waits for a clear channel, but it never stops you from transmitting. After 60 seconds of a busy channel, **Transmit anyway** lets you go.
-* **Through JS8Call:** HFLink checks that the frequency is inside your band privileges before sending anything to JS8Call. If it isn't, nothing is sent, and a pop-up asks whether to go into EMERGENCY mode (Yes sends it at once; No sends nothing).
+* **You decide.** HF Courier listens first and waits for a clear channel, but it never stops you from transmitting. After 60 seconds of a busy channel, **Transmit anyway** lets you go.
+* **Through JS8Call:** HF Courier checks that the frequency is inside your band privileges before sending anything to JS8Call. If it isn't, nothing is sent, and a pop-up asks whether to go into EMERGENCY mode (Yes sends it at once; No sends nothing).
 
 * **Colors:** Settings > Station > Theme has ten dark, low-glare color themes.
 
-## Network OFF: HFLink asks first
+## Network OFF: HF Courier asks first
 
-With Network OFF, HFLink never transmits on its own. When it would have, a small window asks you:
+With Network OFF, HF Courier never transmits on its own. When it would have, a small window asks you:
 
 * **Check in?** when a roll call starts (it closes when your turn has passed).
 * **Send now?** when a station you hold traffic for asks for it or is heard on the air.
@@ -84,12 +86,12 @@ Long data runs heat up a radio's final amplifier. **Settings > Limits** (also in
 
 Texts, Call Outs, check-ins and EMERGENCY are never held back. Only files wait.
 
-* **Already there?** Before sending a file, HFLink asks the other station if it already has it. If it does, the file isn't sent, and a pop-up tells you how much air time that saved.
+* **Already there?** Before sending a file, HF Courier asks the other station if it already has it. If it does, the file isn't sent, and a pop-up tells you how much air time that saved.
 * **Cut off?** A file stopped by the time limit (or a lost link) picks up where it stopped later, instead of starting over.
 
 ## Channels
 
-HFLink uses up to four 500 Hz channels inside a normal radio's 2.4 kHz receive filter:
+HF Courier uses up to four 500 Hz channels inside a normal radio's 2.4 kHz receive filter:
 
 | Channel | Audio | When |
 |---|---|---|
@@ -98,7 +100,7 @@ HFLink uses up to four 500 Hz channels inside a normal radio's 2.4 kHz receive f
 | 3 | 1800 Hz | only with **Ch 3-4** ON |
 | 4 | 2400 Hz | only with **Ch 3-4** ON |
 
-Two transfers can run at the same time on different channels. If your radio's filter can't hear a channel, HFLink notices and leaves that channel out.
+Two transfers can run at the same time on different channels. If your radio's filter can't hear a channel, HF Courier notices and leaves that channel out.
 
 ## Messages that can't be delivered yet
 
@@ -119,13 +121,13 @@ Two transfers can run at the same time on different channels. If your radio's fi
 
 ## Rules
 
-* HFLink checks your frequency and license class before every transmission and won't transmit outside the data segments. It works with **FCC** and **Canadian** rules.
+* HF Courier checks your frequency and license class before every transmission and won't transmit outside the data segments. It works with **FCC** and **Canadian** rules.
 * It sends your callsign in every transmission.
 * It never encrypts anything. **What you send is your responsibility**: don't send encrypted files.
 
 ## If something seems wrong
 
-* Read the log window. It usually says what HFLink is waiting for and why.
+* Read the log window. It usually says what HF Courier is waiting for and why.
 * Check that flrig is running and the radio is in USB-D/DATA mode.
 * Make sure your sound card is set for both input and output in Settings.
 * Click **Report a problem**, write a few lines, save the zip, and send it to K7VDA on Telegram.

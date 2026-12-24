@@ -1,9 +1,9 @@
-# HFLink on-air test checklist
+# HF Courier on-air test checklist
 
 A short, shared test so every tester tries the same things. Two stations are enough (call them **Station A** and **Station B**); a third station (**Station C**) is needed only for the relay test. Pick one band and time when it's open between you (for example 40 m in the daytime).
 
 **Before you start (both stations)**
-- [ ] Install the same HFLink version (title bar shows it).
+- [ ] Install the same HF Courier version (title bar shows it).
 - [ ] flrig running, radio in DATA/USB-D, ALC at 0, AGC as you normally run it.
 - [ ] Settings: your callsign, country and licence class. Frequency table has the test frequency (**Edit**).
 - [ ] Pick the frequency from the **Freq** dropdown. Log shows *"Tuned the radio to ..."*.
@@ -14,9 +14,9 @@ A short, shared test so every tester tries the same things. Two stations are eno
 
 | # | Who | Do this | Expect |
 |---|---|---|---|
-| 1 | A | **Call Out** | B's Stations heard shows A with an SNR (HFL) |
+| 1 | A | **Call Out** | B's Stations heard shows A with an SNR (HFC) |
 | 2 | B | **Call Out** | A's Stations heard shows B |
-| 3 | A | **HFL? Roll Call** | B checks in (Network ON) |
+| 3 | A | **HFC? Roll Call** | B checks in (Network ON) |
 | 4 | A | Type a short text to B, **Send** | B gets it; A sees delivered |
 | 5 | A | **New Message**: a 1-2 KB text file to B | The estimate line shows a time; B gets the file exact |
 | 6 | B | **Find** A | A answers; B sees the path |
@@ -30,4 +30,4 @@ A short, shared test so every tester tries the same things. Two stations are eno
 **Rules while testing**
 - Keep files to **2 KB or less**.
 - Listen first; don't test on top of a net or another QSO.
-- If anyone asks what you're doing: "HFLink, an HF emcomm file-sharing network, test".
+- If anyone asks what you're doing: "HF Courier, an HF emcomm file-sharing network, test".

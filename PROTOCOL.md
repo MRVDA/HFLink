@@ -1,6 +1,6 @@
-# HFLink protocol specification
+# HF Courier protocol specification
 
-Version: HFLink 1.9.5 (development). This document, together with the source code `hflink.py`, is the public documentation of the HFLink technique, as required for amateur data emissions by FCC 47 CFR 97.309(a)(4). Nothing in the protocol is secret or proprietary. **1.9.5 changed the frame format: it doesn't work with 1.9.4 or earlier.**
+Version: HF Courier 1.9.5 (development). This document, together with the source code `hfcourier.py`, is the public documentation of the HF Courier technique, as required for amateur data emissions by FCC 47 CFR 97.309(a)(4). Nothing in the protocol is secret or proprietary. **1.9.5 changed the frame format: it doesn't work with 1.9.4 or earlier.**
 
 ## 1. Signal
 
@@ -117,41 +117,41 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 * After a ROLLCALL ends, check-ins are sent in groups of 7, at the same time, on 7 channels 70 Hz apart: channel k has tone 0 at 1500 + (k − 3)·70 − 27.34 Hz.
 * Roster position p uses group ⌊p/7⌋ and channel p mod 7. Groups are 11.4 s + 1.6 s apart, timed from the end of the ROLLCALL frame, so no clock synchronization is used. Stations not on the roster pick a random free position.
 * Groups start every 15 s (one JS8 period); the ROLLCALL carries the gap to group 1 (`G`), so receivers need no clock.
-* Open positions: at least the setting (7 by default), and at least 1.5 × the HFLink stations the NCS heard in the last 2 h that aren't on its roster.
+* Open positions: at least the setting (7 by default), and at least 1.5 × the HF Courier stations the NCS heard in the last 2 h that aren't on its roster.
 * **Second chance:** if a roster station is missing or any newcomer checked in, the ROLLACK carries `R1,Nn,Gg`: n groups (2 if 5 or more newcomers, else 1) start g ms after the ROLLACK. Every station not in the list checks in again at a random position in those groups, and so does a station that hears the list but missed the ROLLCALL (once per NCS per 5 min). The NCS repeats this up to 3 rounds while each round logs someone new; the last ROLLACK has no `R`.
 * Each check-in: 8-FSK, 7.8125 baud, tone spacing 7.8125 Hz (62.5 Hz wide), Costas sync (7 symbols) at the start and at the end, 75 data symbols.
 * Data: callsign (10 chars) + status (8 chars), packed base-40 (alphabet ` 0-9A-Z/.-`) into 12 bytes, + CRC-16, + RS(28,14). Each station shifts its tones by the frequency offset it measured on the ROLLCALL, so that it lands on the net control station's channels.
 
-### 7a. HFL? answers, Call Out and the report signal
+### 7a. HFC? answers, Call Out and the report signal
 
-* A ROLLCALL payload has a 5th field of comma-separated flags: `S` = HFL? (every station also sends a report after its check-in); `Gnnnnn` = milliseconds from the end of the ROLLCALL frame to the start of group 1. Net control starts the ROLLCALL on a 15 s JS8 period of its own clock and chooses G so group 1 starts on the next period; groups are 15 s (one JS8 period). Receivers count from the received frame plus G, so their clocks don't matter.
+* A ROLLCALL payload has a 5th field of comma-separated flags: `S` = HFC? (every station also sends a report after its check-in); `Gnnnnn` = milliseconds from the end of the ROLLCALL frame to the start of group 1. Net control starts the ROLLCALL on a 15 s JS8 period of its own clock and chooses G so group 1 starts on the next period; groups are 15 s (one JS8 period). Receivers count from the received frame plus G, so their clocks don't matter.
 * With `S`, after the last check-in group the same number of groups follows again. Each station sends its report on the **same group and channel** as its own check-in, with the same frequency correction.
 * **Report signal:** identical to a check-in (8-FSK, RS(28,14), CRC-16). The 12 data bytes hold a number V at or above 40^18, which check-ins never use. V − 40^18 = `1` (marker, bit 91) · reporter hash (16 bits) · 3 × entry (25 bits). Entry = heard-station hash (16 bits) · SNR code (5 bits: SNR = 2·code − 30 dB) · age code (4 bits). Age codes 0–15 mean heard less than 1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 720 minutes ago, or longer (15). An all-zero entry is empty. (1.9.x reports without the marker: reporter hash · 3 × (hash 16 + SNR+30 6 bits); still decoded.)
-* **Entries:** the last 3 HFLink stations the reporter heard on this band (most recent first), not counting the station that asked.
+* **Entries:** the last 3 HF Courier stations the reporter heard on this band (most recent first), not counting the station that asked.
 * **Call Out:** two narrow signals sent at the same time on two random channels: a check-in with status `CO` (gives the caller's full callsign) and a report (its last 3 heard). It starts on a 15 s JS8 period if the operator kept JS8 timing on.
 * **Always listening:** besides roll-call windows, every station decodes the last 17 s of audio every 4 s, so Call Outs and roll calls whose start it missed are heard at any time. Decoding never depends on clock timing. A station that hears check-ins or reports of a roll call whose ROLLCALL frame it didn't hear sends a Call Out once that activity has been quiet for 30 s (at most once per 5 min).
 * Callsign hash: `CRC-32(callsign in upper case) & 0xFFFF`, with 0 replaced by 1. Receivers match hashes against every callsign they know (roster, roll-call list, stations heard, links). A hash that is unknown or ambiguous is ignored.
 * **Decoding:** after decoding all signals it finds, the receiver subtracts each one (least-squares fit of the known tone, amplitude and phase, per symbol) and decodes the remainder again, so a weak signal next to a much stronger one is found.
 * SNR measurement (for check-ins and reports): after decoding, the receiver rebuilds the tones that were sent and refines timing (to 2 samples) and frequency (parabolic peak, ±1.5 Hz). It then measures Hann-windowed power in each of the 8 tone bins per symbol. Signal = mean power of the sent tone. Noise = median power of tone bins at least 2 tones away, divided by ln 2. SNR(2500 Hz) = 4.8 × Ps / (1024 × Pn).
 
-### 7b. HFLink commands over JS8Call
+### 7b. HF Courier commands over JS8Call
 
-When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`), plus undirected messages, which arrive frame by frame as band activity (`RX.ACTIVITY`, put together per audio offset up to the end-of-message mark). JS8Call does its own transmitting and timing and puts the sender's callsign in front of every **addressed** message (`W7ABC: @ALLCALL HFL?`); bare free text goes out with no callsign. So net-wide commands always go to a group: the operator's setting, **@ALLCALL when blank** (1.9.16). Receivers accept the command after any station or group address. SNR is in dB (2500 Hz), times are UTC `HHMM`.
+When JS8Call is running, HF Courier sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`), plus undirected messages, which arrive frame by frame as band activity (`RX.ACTIVITY`, put together per audio offset up to the end-of-message mark). JS8Call does its own transmitting and timing and puts the sender's callsign in front of every **addressed** message (`W7ABC: @ALLCALL HFC?`); bare free text goes out with no callsign. So net-wide commands always go to a group: the operator's setting, **@ALLCALL when blank** (1.9.16). Receivers accept the command after any station or group address. SNR is in dB (2500 Hz), times are UTC `HHMM`.
 
 | Message | Sent by | Meaning |
 |---|---|---|
-| `GROUP HFL?` | anyone | HFLink stations: who are you hearing? |
-| `CALLER HFL C1 S1 T1 C2 S2 T2 C3 S3 T3` | every HFLink station that heard the HFL?, after 0–3 periods at random | the last 3 HFLink stations heard |
-| `GROUP HL20 C1 S1 T1 ...` | Call Out | I'm here; the last 3 HFLink stations I heard |
-| `GROUP HL30 TARGET` | Find | who can reach TARGET? |
-| `CALLER HL31 TARGET [H1 S1 H2 S2 ...]` | the target (no hops, within 1 period) or a station with a measured path (hops H with the SNR of each hop, ending at TARGET; after 1–4 periods, strongest path first) | path offer |
-| `CALL HL40 FREQ` | QSY TO ? | please QSY to FREQ MHz (the operator answers Yes/No; nothing happens after 10 s) |
-| `CALL HL41` | answer to HL40 | OK, going there |
+| `GROUP HFC?` | anyone | HF Courier stations: who are you hearing? |
+| `CALLER HFC C1 S1 T1 C2 S2 T2 C3 S3 T3` | every HF Courier station that heard the HFC?, after 0–3 periods at random | the last 3 HF Courier stations heard |
+| `GROUP HC20 C1 S1 T1 ...` | Call Out | I'm here; the last 3 HF Courier stations I heard |
+| `GROUP HC30 TARGET` | Find | who can reach TARGET? |
+| `CALLER HC31 TARGET [H1 S1 H2 S2 ...]` | the target (no hops, within 1 period) or a station with a measured path (hops H with the SNR of each hop, ending at TARGET; after 1–4 periods, strongest path first) | path offer |
+| `CALL HC40 FREQ` | QSY TO ? | please QSY to FREQ MHz (the operator answers Yes/No; nothing happens after 10 s) |
+| `CALL HC41` | answer to HC40 | OK, going there |
 
-* Only stations that send these commands are HFLink stations. Other JS8 traffic is ignored and never enters Stations heard or the routing map.
-* A station that hears `HFL` answers to a caller whose `HFL?` it didn't hear sends `HL20` once the answers have been quiet for 45 s.
-* A station that hears an `HL31` for the same caller and target that is at least as good as the one it was about to send drops its own.
-* Without JS8Call the same functions use HFLink's own frames: HFL? = ROLLCALL with `S`; HL20 = Call Out (7a); HL30/HL31 = FIND/FOUND (8); HL40/HL41 = UNPROTO text `HL40 FREQ` / `HL41`.
+* Only stations that send these commands are HF Courier stations. Other JS8 traffic is ignored and never enters Stations heard or the routing map.
+* A station that hears `HFC` answers to a caller whose `HFC?` it didn't hear sends `HC20` once the answers have been quiet for 45 s.
+* A station that hears an `HC31` for the same caller and target that is at least as good as the one it was about to send drops its own.
+* Without JS8Call the same functions use HF Courier's own frames: HFC? = ROLLCALL with `S`; HC20 = Call Out (7a); HC30/HC31 = FIND/FOUND (8); HC40/HC41 = UNPROTO text `HC40 FREQ` / `HC41`.
 
 ## 8. Network (relay) operation
 
@@ -163,7 +163,7 @@ When JS8Call is running, HFLink sends these as ordinary JS8 messages through JS8
 * The originator waits 20 s after the first FOUND (up to 45 s in total), then chooses the path with the shortest estimated delivery time for the waiting messages: for each hop, size × 8 / est_bps(SNR) + 20 s link setup. For the first hop it uses its own Stations heard value when it has one. With no answer it searches once more. If its own links then still give a path with every hop −9 dB or better, it uses that path; only otherwise does it report that no station had a path.
 * Hop SNR: each hop uses the weaker of its two directions, but a direction measured more than 10 minutes before the other is ignored. A hop measured in only one direction counts 3 dB weaker. Hops below −9 dB are never used. A decoded CONACK, DATA or ACK refreshes both directions (the link works both ways). A hop that didn't answer a full connect attempt is avoided for 30 minutes.
 * A destination heard directly within 2 h, with a hop SNR of +3 dB or better, is connected to directly without a FIND.
-* Paths known without a search (heard stations, HFL? answers, Call Outs, earlier answers) are used directly only if every hop is +3 dB or better. Otherwise a FIND is sent first, and the known path competes with the answers. It is used as the fallback if no answer comes.
+* Paths known without a search (heard stations, HFC? answers, Call Outs, earlier answers) are used directly only if every hop is +3 dB or better. Otherwise a FIND is sent first, and the known path competes with the answers. It is used as the fallback if no answer comes.
 * **Store-and-forward:** routed messages (`R`) are delivered over normal ARQ links, one hop at a time. Each relay stores the message, then connects to the next hop.
 
 ## 8d. HAVE?, resume and limits (1.9.9)
@@ -202,15 +202,15 @@ These ride inside a normal ARQ link as small application messages (the first byt
 ## 8b. Held traffic, D2D, missing link and pickup (1.9.6)
 
 * **Queue ID:** every message gets a 4-character ID (`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`) when it is created, kept in the routed header's `id` through every relay.
-* **Notes** ride along with a Call Out (native T_NOTE = 20, payload `CALL|notes`, or after `HL20` over JS8Call). Tokens:
+* **Notes** ride along with a Call Out (native T_NOTE = 20, payload `CALL|notes`, or after `HC20` over JS8Call). Tokens:
   * `TW:A,B` - traffic waiting: I hold messages for A and B.
   * `D2D:Q-D,...` - message Q was delivered to destination D (sent in Call Outs for 6 h after delivery).
   * `CC:D` - I can carry traffic for D (offer; valid 30 min).
 * **D2D:** a station that hears `Q-D` moves its own held copy of message Q for D to its Archive ("D2D D"). Other messages for D are kept.
 * **Missing link:** a Network ON station that hears `TW:D` and has a measured path to D (every hop -8 dB or better) and hears the holder at -8 dB or better sends `CC:D` after 2 s + up to 20 s (shorter for better paths) + random, unless it hears another station's `CC:D` first. The holder hands its held traffic for D to the first carrier it hears (own traffic always; traffic held for others only with Network ON).
-* **Pickup:** a station that hears `TW:` naming itself asks the holder for it (T_PICKUP = 21, `REQ|HOLDER`, or `HOLDER HL51` over JS8Call) - automatically with Network ON or *auto pickup*, otherwise from the Forward box button. At most once per 10 minutes per holder. The holder then sends it directly.
+* **Pickup:** a station that hears `TW:` naming itself asks the holder for it (T_PICKUP = 21, `REQ|HOLDER`, or `HOLDER HC51` over JS8Call) - automatically with Network ON or *auto pickup*, otherwise from the Forward box button. At most once per 10 minutes per holder. The holder then sends it directly.
 * **Network OFF relay:** routed traffic accepted by a Network OFF station is held in its Forward box until the operator clicks Forward.
-* **White list:** connects, relays, Get file and pickups from stations not allowed are ignored (no transmission). Roll call, HFL?, Call Out and Find are open.
+* **White list:** connects, relays, Get file and pickups from stations not allowed are ignored (no transmission). Roll call, HFC?, Call Out and Find are open.
 * **Storage:** Outbox, Forward box, Archive and D2D list in `state/outbox.json`; links per band in `state/network.json` (wall-clock times), written atomically.
 * **New data formats** (preamble patterns 15 and 16): HF1D (16-MFSK r1/2, 1x98) and HF2D (8-MFSK r1/2, 1x98) carry DATA/FDATA so light listeners can skip decoding them.
 * **Quieter net:** at most 5 data retries and 4 connect tries; 1 extra roll-call round; Get file offers stop at 2; a Network ON station stops its Find answer after hearing 2 others.
@@ -235,7 +235,7 @@ These ride inside a normal ARQ link as small application messages (the first byt
 ## 10. Operating rules built into the software
 
 * **Band segments:** transmission is blocked unless the whole signal (dial + 1250 to 1750 Hz) lies in a US RTTY/data segment for the operator's license class (97.305), and the radio is in USB / DATA-U. The dial frequency is read from flrig. If it can't be read, the default is not to transmit.
-* **Automatic control (97.221):** the software never decides whether the control operator is present. What the station does on its own (relaying with Network ON, answering roll calls and HFL?, auto-replies, the optional Call Out timer) is set by the operator, who is responsible for automatic-control rules. Bandwidth is 500 Hz.
+* **Automatic control (97.221):** the software never decides whether the control operator is present. What the station does on its own (relaying with Network ON, answering roll calls and HFC?, auto-replies, the optional Call Out timer) is set by the operator, who is responsible for automatic-control rules. Bandwidth is 500 Hz.
 * **No encryption (97.113(a)(4)):** the protocol itself only uses public zlib compression and never encrypts. Message and attachment content is the operator's responsibility. The software does not inspect it.
 * **Emergency override (operator invoked):** lifts the segment and license-class limits for a set time (15–120 min) or until the operator ends it, never across a restart of the program, after a warning that lists the provisions it is meant for (FCC 97.403 safety of life/property, 97.405 distress, MARS authority, or a foreign equivalent such as ITU RR No. 4.9). Kept in memory only: nothing is logged or saved. ID is unchanged.
 * **Listen before talk:** a station waits for a clear channel plus a random 1–4 s before starting a transmission of its own.

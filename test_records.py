@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -15,7 +15,7 @@ import time
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hflink as H
+import hfcourier as H
 
 RESULTS = []
 
@@ -39,7 +39,7 @@ class FakeApp:
 
 def main():
     d = tempfile.mkdtemp()
-    cfg = dict(H.DEFAULTS, call="W7QQQ", rx_dir=os.path.join(d, "HFLink", "received"))
+    cfg = dict(H.DEFAULTS, call="W7QQQ", rx_dir=os.path.join(d, "HFCourier", "received"))
     H.CFG_PATH = os.path.join(d, "settings.json")
     a = FakeApp(cfg)
     # EMERGENCY on: nothing goes to any file
@@ -48,7 +48,7 @@ def main():
     a._file_log("MSG", "*** Connected to W7BBB")
     H.save_cfg(cfg)
     saved = json.load(open(H.CFG_PATH))
-    logs = [f for f in files_under(d) if f.startswith(os.path.join("HFLink", "logs"))]
+    logs = [f for f in files_under(d) if f.startswith(os.path.join("HFCourier", "logs"))]
     check("EMERGENCY on: nothing written to the daily log", not logs, str(logs))
     check("EMERGENCY on: not in the settings file", "emergency_until" not in saved and "emergency_basis" not in saved)
     check("no emergency_log.txt anywhere", not any("emergency" in f.lower() for f in files_under(d)) and
@@ -60,7 +60,7 @@ def main():
     a._file_log("LOG", "TX CONREQ HF1 24 bytes")
     txt = ""
     for f in files_under(d):
-        if f.startswith(os.path.join("HFLink", "logs")):
+        if f.startswith(os.path.join("HFCourier", "logs")):
             txt += open(os.path.join(d, f)).read()
     check("refused-transmission notes stay out of the log file", "NOT TRANSMITTING" not in txt and "blocked" not in txt)
     check("ordinary log lines are still saved", "TX CONREQ" in txt)

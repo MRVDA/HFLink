@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -18,7 +18,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
-import hflink as H
+import hfcourier as H
 import sim_test as S
 from test_flmsg import FORM, damage
 
@@ -126,7 +126,7 @@ def fldigi_tests():
     files = [k for a, k in ev if a == "file"]
     check("clean FLMSG form copied from fldigi, checksum good", files and files[0]["data"].decode("latin-1") == FORM,
           files[0]["name"] if files else "")
-    # a second form, damaged twice; the third damaged copy lets HFLink rebuild it
+    # a second form, damaged twice; the third damaged copy lets HF Courier rebuild it
     rng = random.Random(9)
     name2 = "N0CALL-20261216-1900.213"
     form2 = FORM.replace("42 people", "57 people")

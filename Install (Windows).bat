@@ -1,8 +1,8 @@
 @echo off
-title HFLink - install
+title HF Courier - install
 cd /d "%~dp0"
 echo.
-echo  HFLink installer for Windows
+echo  HF Courier installer for Windows
 echo  ----------------------------
 echo.
 
@@ -33,7 +33,7 @@ if not defined PY (
 echo  Using: %PY%
 %PY% --version
 echo.
-echo  Installing the packages HFLink needs...
+echo  Installing the packages HF Courier needs...
 %PY% -m pip install --upgrade pip
 %PY% -m pip install -r requirements.txt
 if errorlevel 1 (
@@ -55,10 +55,10 @@ if errorlevel 1 (
 rem remember which Python to use for the start script
 > "%~dp0.python.txt" echo %PY%
 
-echo  Making the HFLink desktop shortcut...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'HFLink.lnk')); $s.TargetPath='%~dp0Start HFLink (Windows).bat'; $s.WorkingDirectory='%~dp0'; $s.IconLocation='%~dp0hflink.ico'; $s.WindowStyle=7; $s.Description='HFLink'; $s.Save()" >nul 2>&1
+echo  Making the HF Courier desktop shortcut...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'HF Courier.lnk')); $s.TargetPath='%~dp0Start HF Courier (Windows).bat'; $s.WorkingDirectory='%~dp0'; $s.IconLocation='%~dp0hfcourier.ico'; $s.WindowStyle=7; $s.Description='HF Courier'; $s.Save()" >nul 2>&1
 
 echo.
-echo  Done. Double-click the HFLink icon on your desktop (or "Start HFLink (Windows).bat") to run HFLink.
+echo  Done. Double-click the HF Courier icon on your desktop (or "Start HF Courier (Windows).bat") to run HF Courier.
 echo.
 pause

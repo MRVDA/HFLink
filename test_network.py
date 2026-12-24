@@ -1,4 +1,4 @@
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -16,7 +16,7 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
-import hflink as H
+import hfcourier as H
 import sim_test as S
 
 RESULTS = []
@@ -190,7 +190,7 @@ def freq_failure():
 def updater_paths():
     base = tempfile.mkdtemp()
     bad = ["../evil.txt", "/etc/x", "C:/x.txt", "sub/../../x", "..\\\\x"]
-    okp = ["hflink.py", "sub/file.txt", "./a.txt"]
+    okp = ["hfcourier.py", "sub/file.txt", "./a.txt"]
     check("updater refuses paths outside its folder", all(H.safe_join(base, p) is None for p in bad))
     check("updater accepts normal paths", all(H.safe_join(base, p) for p in okp))
 

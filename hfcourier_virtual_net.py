@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# HFLink - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFLink)
+# HF Courier - Copyright (C) 2026 MRVDA and contributors (github.com/MRVDA/HFCourier)
 #
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software Foundation,
@@ -8,21 +8,21 @@
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
 """
-HFLink Virtual Net - a simulated HF band with virtual operators, for testing HFLink
+HF Courier Virtual Net - a simulated HF band with virtual operators, for testing HF Courier
 without radios.
 
 How it works
-  * This program is "the band". Real HFLink PCs in LAN test mode send their audio here
+  * This program is "the band". Real HF Courier PCs in LAN test mode send their audio here
     (Settings > LAN test: send to IPs = this PC's address:47010). Every station - real
     or virtual - hears every other station at the SNR its map position, transmit power
     and receiver noise floor give, plus band noise. Stations out of range don't hear
     each other at all, so relaying can be tested.
-  * Virtual operators run the real HFLink protocol (hflink.py must be in the same folder):
+  * Virtual operators run the real HF Courier protocol (hfcourier.py must be in the same folder):
     they answer roll calls, accept messages and attachments, relay traffic (Network ON),
     answer Find searches and can reply to messages automatically.
   * Map outlines: Natural Earth (public domain), simplified.
 
-Run:  python hflink_virtual_net.py
+Run:  python hfcourier_virtual_net.py
 """
 import base64
 import json
@@ -41,28 +41,28 @@ from collections import deque
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hflink as H  # noqa: E402
+import hfcourier as H  # noqa: E402
 import subprocess  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SIM_HOME = os.path.join(os.path.expanduser("~"), "HFLink", "virtual_net", "stations")
+SIM_HOME = os.path.join(os.path.expanduser("~"), "HFCourier", "virtual_net", "stations")
 
 
 def _sim_home_of(call):
-    """True if this station has been opened in an HFLink window from the Virtual Net."""
-    return bool(call) and os.path.isfile(os.path.join(SIM_HOME, call, ".hflink.json"))
+    """True if this station has been opened in an HF Courier window from the Virtual Net."""
+    return bool(call) and os.path.isfile(os.path.join(SIM_HOME, call, ".hfcourier.json"))
 WF_ROWS, WF_FMAX = 90, 3000.0        # simulator waterfall: rows, top frequency (Hz)
 WF_BINS = int(WF_FMAX / (H.FS / 1024))
-MAX_WINDOWS = 6          # full HFLink windows at once (each is a whole HFLink: ~3-5% CPU)
+MAX_WINDOWS = 6          # full HF Courier windows at once (each is a whole HF Courier: ~3-5% CPU)
 
-# Starts the real hflink.py for one map station, with its own settings file. LAN test mode is
+# Starts the real hfcourier.py for one map station, with its own settings file. LAN test mode is
 # intended here, so its "switch to Radio?" startup question is skipped (the orange banner stays).
 _BOOT = """
 import sys
 d, p = sys.argv[1], sys.argv[2]
 sys.argv = [sys.argv[0]]
 sys.path.insert(0, d)
-import hflink as H
+import hfcourier as H
 H.CFG_PATH = p
 H.SIM_LOCK = True            # simulation only: this window can never reach a radio
 _ask = H.App._ask
@@ -74,7 +74,7 @@ H.App._ask = ask
 H.main()
 """
 
-APP = "HFLink Virtual Net"
+APP = "HF Courier Virtual Net"
 BAND_PORT = 47010
 POWER_REF = 35.0                    # W: band strength is the SNR at this power
 POWER_MIN, POWER_MAX = 25, 45       # random power for new virtual stations (realistic for digital)
@@ -83,7 +83,7 @@ PS = H.AMP_FSK ** 2 / 2
 SIGMA_REF = math.sqrt(PS / (10 ** (SNR_TOP / 10) * 2500 / 4000))
 MAX_VIRTUAL = 40
 DEFAULT_VIRTUAL = 24
-LAYOUT = os.path.join(os.path.expanduser("~"), ".hflink_vnet.json")
+LAYOUT = os.path.join(os.path.expanduser("~"), ".hfcourier_vnet.json")
 
 # ------------------------------------------------------------------ map data (Natural Earth, public domain)
 MAP_DATA = (
@@ -499,7 +499,7 @@ def fetch_live():
         # plain http is fine for public solar data; it also works where Python can't check
         # the site's certificate (common on Windows: "certificate verify failed")
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "HFLink Virtual Net (amateur radio simulator)"})
+            req = urllib.request.Request(url, headers={"User-Agent": "HF Courier Virtual Net (amateur radio simulator)"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 raw = r.read()
             break
@@ -682,7 +682,7 @@ class Band(threading.Thread):
         self.fade = {}               # (a, b, preset) -> LinkFading
         # simulation clock: engines run on it, so the net can run faster than real time
         self.speed = 1               # 1, 2, 5, 10, or 0 = as fast as this PC can go
-        self.force1 = False          # HFLink windows open: real time only
+        self.force1 = False          # HF Courier windows open: real time only
         self.eff_speed = 1           # speed actually running
         self.simt = time.monotonic()
         self._wall0 = (time.time(), self.simt)
@@ -715,7 +715,7 @@ class Band(threading.Thread):
 
     def seed_for(self, call, now=0.0, rng=None):
         """What station `call` would know after being on the air a while: Stations heard (every
-        station it can hear, heard 1-60 min ago) and, from its neighbours' HFL? answers, the
+        station it can hear, heard 1-60 min ago) and, from its neighbours' HFC? answers, the
         stations they hear. Returns dict(heard=[[call, snr, age]], links=[[a, b, snr, age]])."""
         rng = rng or random.Random(hash(call) & 0xFFFF)
         me = self.stations.get(call)
@@ -741,7 +741,7 @@ class Band(threading.Thread):
                 if y is not None and y >= -12:
                     theirs.append((o.call, round(y, 1), rng.uniform(60, 3600)))
             theirs.sort(key=lambda e: e[2])
-            for c, y, age in theirs[:3]:                 # the last 3 they heard (their HFL? answer)
+            for c, y, age in theirs[:3]:                 # the last 3 they heard (their HFC? answer)
                 links.append([c, n, y, age])
         return dict(heard=[[c, v[0], v[1]] for c, v in heard.items()], links=links)
 
@@ -761,7 +761,7 @@ class Band(threading.Thread):
             self.model.preset if self.model.preset in CONDITIONS else "custom band"))
 
     def release_real(self, call):
-        """An HFLink window for a map station was closed: the station goes back to being virtual."""
+        """An HF Courier window for a map station was closed: the station goes back to being virtual."""
         with self.lock:
             st = self.stations.get(call)
             if st is None or not st.real:
@@ -769,7 +769,7 @@ class Band(threading.Thread):
             st.real, st.addr = False, None
             st.rxbuf.clear()
             self._make_engine(st)
-        self.log(call, "HFLink window closed: %s is a virtual station again" % call)
+        self.log(call, "HF Courier window closed: %s is a virtual station again" % call)
 
     @staticmethod
     def _policy(st):
@@ -894,7 +894,7 @@ class Band(threading.Thread):
                 self._make_engine(st)
                 self.stations[newcall] = st
 
-    # ---------------------------------------------------------- network (real HFLink PCs)
+    # ---------------------------------------------------------- network (real HF Courier PCs)
     def _net_rx(self):
         while self.running:
             try:
@@ -914,13 +914,13 @@ class Band(threading.Thread):
                     if st is not None and not st.real:
                         # a virtual station has this callsign (e.g. from the roster): the real PC takes its place
                         st.real, st.engine, st.tx = True, None, None
-                        self.log(call, "real HFLink station joined from %s:%d and took over the virtual %s on the map"
+                        self.log(call, "real HF Courier station joined from %s:%d and took over the virtual %s on the map"
                                  % (addr[0], addr[1], call))
                     if st is None:
                         st = Station(call, real=True)
                         self.stations[call] = st
                         self.ui_q.put(("new_real", call))
-                        self.log(call, "real HFLink station joined from %s:%d (drag it to its place on the map)" % addr)
+                        self.log(call, "real HF Courier station joined from %s:%d (drag it to its place on the map)" % addr)
                     if st.real:
                         st.addr = addr
                         st.last_seen = time.monotonic()
@@ -935,7 +935,7 @@ class Band(threading.Thread):
                     if len(st.rxbuf) > 8 * H.FS:       # far behind (PC too busy): drop, and say so
                         for _ in range(len(st.rxbuf) - 2 * H.FS):
                             st.rxbuf.popleft()
-                        self.ui_q.put(("error", "The simulator can't keep up with %s's HFLink window "
+                        self.ui_q.put(("error", "The simulator can't keep up with %s's HF Courier window "
                                                 "(PC too busy): some of its audio was dropped." % st.call))
 
     def _send(self, st, x):
@@ -1027,7 +1027,7 @@ class Band(threading.Thread):
                 self.warm_up(now)
             elif k == "hfl" and st and st.engine:
                 st.engine.cmd_hfl(now)
-                self.log(st.call, "HFL? roll call")
+                self.log(st.call, "HFC? roll call")
             elif k == "callout" and st and st.engine:
                 st.engine.cmd_callout(now)
             elif k == "getfile" and st and st.engine:
@@ -1129,7 +1129,7 @@ class Band(threading.Thread):
 # ------------------------------------------------------------------ GUI
 BG, PANEL, FG, DIM, ACC, ENTRY = H.BG, H.PANEL, H.FG, H.DIM, H.ACC, H.ENTRY
 GREEN, RED, BLUE, YELLOW = H.GREEN, H.RED, H.BLUE, "#c8b04a"
-AMBER = "#d9822b"                   # link: usable but slow (down to HFLink's Find limit)
+AMBER = "#d9822b"                   # link: usable but slow (down to HF Courier's Find limit)
 LON0, LON1, LAT0, LAT1 = -170.0, -50.0, 22.0, 75.0
 FIRST = ["W7", "K7", "N7", "KE7", "KF7", "W6", "K6", "W0", "K0", "W9", "K9", "W8", "K8", "W5", "K5", "W4", "K4",
          "W1", "K1", "W2", "K2", "W3", "K3", "VE3", "VE7", "VA6", "VE5", "VE2", "VO1", "VE9"]
@@ -1152,14 +1152,14 @@ class App:
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
         self.root = tk.Tk()
-        self.root.title(APP + "  (HFLink " + H.VERSION + ")")
+        self.root.title(APP + "  (HF Courier " + H.VERSION + ")")
         self.root.configure(bg=BG)
         self.root.geometry("1420x880")
         self.ui_q = queue.Queue()
         self.band = Band(self.ui_q)
         self.map = load_map()
         self.sel = None
-        self.procs = {}          # call -> (Popen, udp port, settings path) for open HFLink windows
+        self.procs = {}          # call -> (Popen, udp port, settings path) for open HF Courier windows
         self.drag = None
         self.add_mode = False
         self._style()
@@ -1209,7 +1209,7 @@ class App:
         info = ttk.Frame(self.root, padding=(6, 0))
         info.pack(fill="x")
         ttk.Label(info, style="Dim.TLabel", text=(
-            "Real HFLink PCs: Settings > Audio goes to: LAN test, noise: blank, send to IPs: %s:%d  "
+            "Real HF Courier PCs: Settings > Audio goes to: LAN test, noise: blank, send to IPs: %s:%d  "
             "(on this PC use 127.0.0.1:%d)" % (local_ip(), BAND_PORT, BAND_PORT))).pack(anchor="w")
 
         main = ttk.Frame(self.root)
@@ -1306,7 +1306,7 @@ class App:
 
         bb3 = ttk.Frame(se)
         bb3.grid(row=8, column=0, columnspan=3, sticky="w", pady=(3, 0))
-        self._op_b = ttk.Button(bb3, text="Operate in HFLink...", command=self._operate)
+        self._op_b = ttk.Button(bb3, text="Operate in HF Courier...", command=self._operate)
         self._op_b.pack(side="left")
         self.mkv_b = ttk.Button(bb3, text="Make virtual", command=self._make_virtual)
         self._op_l = ttk.Label(bb3, text="", style="Dim.TLabel")
@@ -1463,7 +1463,7 @@ class App:
                 ("line", AMBER, "%+.0f to 0 dB: slow, Find uses it" % H.REACH_SNR),
                 ("dash", RED, "below %+.0f dB: marginal, Find skips it" % H.REACH_SNR),
                 ("dot", BLUE, "virtual station"),
-                ("dot", ACC, "HFLink window / real PC"),
+                ("dot", ACC, "HF Courier window / real PC"),
                 ("dot", DIM, "offline (Make virtual)"),
                 ("dot", RED, "transmitting now")]
         x0, y0 = 8, h - 8 - 16 * len(rows) - 22
@@ -1743,9 +1743,9 @@ class App:
         if st.real:
             age = time.monotonic() - st.last_seen
             if st.call in self.procs:
-                txt = "Operated in an HFLink window on this PC (%s)" % ("online" if age < 15 else "starting...")
+                txt = "Operated in an HF Courier window on this PC (%s)" % ("online" if age < 15 else "starting...")
             else:
-                txt = "REAL HFLink station at %s  (%s)" % ("%s:%d" % st.addr if st.addr else "?",
+                txt = "REAL HF Courier station at %s  (%s)" % ("%s:%d" % st.addr if st.addr else "?",
                                                             "online" if age < 15 else "not heard for %.0f s" % age)
             if self._offline(st):
                 txt += "\nOffline: click 'Make virtual' to have the simulator run it again."
@@ -1835,7 +1835,7 @@ class App:
             return
         self.band.cmd_q.put(("send", st.call, dst, size))
 
-    # ---------------------------------------------------------- full HFLink windows
+    # ---------------------------------------------------------- full HF Courier windows
     def _free_port(self):
         used = {v[1] for v in self.procs.values()}
         for port in range(47100, 47300):
@@ -1852,7 +1852,7 @@ class App:
         return None
 
     def _operate(self):
-        """Open the real HFLink program as the selected map station: every HFLink function
+        """Open the real HF Courier program as the selected map station: every HF Courier function
         (Connect, compose with attachments, Find, Roll Call, Outbox, EMERGENCY, Network, roster,
         Settings...) works on the simulated band. Closing the window makes it virtual again."""
         from tkinter import messagebox
@@ -1861,23 +1861,23 @@ class App:
             self.write("Select a station on the map first.")
             return
         if st.call in self.procs:
-            messagebox.showinfo("Already open", "%s already has an HFLink window open (check the taskbar)."
+            messagebox.showinfo("Already open", "%s already has an HF Courier window open (check the taskbar)."
                                 % st.call, parent=self.root)
             return
         if st.real:
-            self.write("%s is a real HFLink PC; operate it from that PC." % st.call)
+            self.write("%s is a real HF Courier PC; operate it from that PC." % st.call)
             return
         if len(self.procs) >= MAX_WINDOWS:
-            messagebox.showwarning("Too many windows", "%d HFLink windows are already open. Close one first "
-                                   "(each is a full HFLink and uses CPU)." % MAX_WINDOWS, parent=self.root)
+            messagebox.showwarning("Too many windows", "%d HF Courier windows are already open. Close one first "
+                                   "(each is a full HF Courier and uses CPU)." % MAX_WINDOWS, parent=self.root)
             return
         port = self._free_port()
         if port is None:
-            self.write("No free UDP port (47100-47299) for another HFLink window.")
+            self.write("No free UDP port (47100-47299) for another HF Courier window.")
             return
         home = os.path.join(SIM_HOME, st.call)
         os.makedirs(home, exist_ok=True)
-        path = os.path.join(home, ".hflink.json")
+        path = os.path.join(home, ".hfcourier.json")
         cfg = {}
         try:
             with open(path) as f:
@@ -1902,10 +1902,10 @@ class App:
         try:
             proc = subprocess.Popen([sys.executable, "-c", _BOOT, HERE, path], cwd=home)
         except OSError as e:
-            self.write("Could not start HFLink: %s" % e)
+            self.write("Could not start HF Courier: %s" % e)
             return
         self.procs[st.call] = (proc, port, path)
-        self.write("Opening HFLink as %s (settings and received files in %s). It takes over %s on the map; "
+        self.write("Opening HF Courier as %s (settings and received files in %s). It takes over %s on the map; "
                    "close the window to make it virtual again." % (st.call, home, st.call))
 
     def _check_procs(self):
@@ -1915,7 +1915,7 @@ class App:
             del self.procs[call]
             st = self.band.stations.get(call)
             if st is not None:
-                try:                    # keep what was changed in the HFLink window
+                try:                    # keep what was changed in the HF Courier window
                     with open(path) as f:
                         cfg = json.load(f)
                     st.network = bool(cfg.get("network", st.network))
@@ -2065,7 +2065,7 @@ class App:
         from tkinter import simpledialog
         st = self.band.stations.get(self.sel) if self.sel else None
         if st is None or st.real:
-            self.write("Select a virtual station (or use Get file in its HFLink window).")
+            self.write("Select a virtual station (or use Get file in its HF Courier window).")
             return
         name = simpledialog.askstring("Get file", "File name to ask the net for:", parent=self.root)
         if name and name.strip():
@@ -2089,7 +2089,7 @@ class App:
                 k, v = self.ui_q.get_nowait()
                 if k == "log":
                     try:
-                        d = os.path.join(os.path.expanduser("~"), "HFLink", "virtual_net", "logs")
+                        d = os.path.join(os.path.expanduser("~"), "HFCourier", "virtual_net", "logs")
                         os.makedirs(d, exist_ok=True)
                         with open(os.path.join(d, time.strftime("%Y-%m-%d") + ".txt"), "a", encoding="utf-8") as f:
                             f.write(v + "\n")
@@ -2113,7 +2113,7 @@ class App:
         b.force1 = bool(self.procs)
         want = b.speed
         if b.eff_speed != want and (b.force1 or b.eff_speed == 1) and want != 1:
-            self.speed_l.configure(text="1x: real HFLink station on the air")
+            self.speed_l.configure(text="1x: real HF Courier station on the air")
         elif want == 0:
             self.speed_l.configure(text="running %dx" % getattr(b, "achieved", 1))
         elif want > 1 and getattr(b, "achieved", want) < want:
@@ -2210,7 +2210,7 @@ class App:
         n = 0
         for s in d.get("stations", []):
             if s.get("real") and _sim_home_of(s.get("call", "")):
-                s = dict(s, real=False)      # was opened in an HFLink window here: virtual again
+                s = dict(s, real=False)      # was opened in an HF Courier window here: virtual again
             st = Station(**s)
             if st.real:
                 self.band.stations[st.call] = st       # position remembered; goes online when it says hello
@@ -2223,7 +2223,7 @@ class App:
     def _quit(self):
         self.listen.set(False)
         self._listen_toggle()
-        self._save_layout()                 # (stations open in HFLink windows are saved as virtual)
+        self._save_layout()                 # (stations open in HF Courier windows are saved as virtual)
         for proc, port, path in self.procs.values():
             try:
                 proc.terminate()
