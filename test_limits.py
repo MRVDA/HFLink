@@ -179,7 +179,7 @@ def network_off_rollcall():
     ms = S.MultiSim([N, B1, B2, C], 6, cfgs={N: dict(roster=[B1, B2, C], network=True), C: dict(network=True)},
                     seed=7)
     ms.st[N].cmd_rollcall("net")
-    ms.run(60, stop=lambda: "checkin" in ms.st[B1].asks)
+    ms.run(90, stop=lambda: "checkin" in ms.st[B1].asks and "checkin" in ms.st[B2].asks)
     ok_ask = "checkin" in ms.st[B1].asks and "checkin" in ms.st[B2].asks
     ms.st[B1].cmd_answer("checkin", True, ms.t)         # B1's operator clicks Check in; B2's doesn't
     ms.run(300, stop=lambda: ms.events(N, "rollcall_done") and not any(ms.tx.values()))

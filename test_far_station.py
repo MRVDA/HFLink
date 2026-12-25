@@ -7,7 +7,7 @@
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
 """Far-station routing test (no radio, runs faster than real time): random 24-station map,
-roll call with SNR reports, then a 3 KB message to the farthest station.
+roll call with SNR reports, then a 2 KB message to the farthest station (never over 2,000 bytes).
 Usage: python test_far_station.py SEED   (try seeds 1-7; each should print DELIVERED)"""
 import sys, random, queue, math, time, itertools
 import os; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +55,11 @@ def run(sec, stop=None):
         if stop and stop(): return
 band.cmd_q.put(("rollcall", src.call))
 run(240, stop=lambda: False)
-band.cmd_q.put(("send", src.call, far.call, 3000))
+# A station too far to hear the roll call has never been heard by anyone, so nobody can find it.
+# Its operator does what a real one would: one Call Out, so the stations near it learn it's there.
+if far.call not in src.engine.heard:
+    band.cmd_q.put(("callout", far.call))
+    run(90, stop=lambda: False)
+band.cmd_q.put(("send", src.call, far.call, 2000))
 run(900, stop=lambda: far.inbox > 0)
 print("DELIVERED" if far.inbox else "NOT DELIVERED", "t=%.0f" % (now - 1000))

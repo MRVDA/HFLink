@@ -1,5 +1,86 @@
 HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
 
+2.0.3-dev  (2026-12-25)  steady waterfall, no tuner buttons
+  - ATU Tune and Tuner removed. There's no tuner command that works on every radio (the raw one hung
+    flrig on an FT-991A), and ATU Tune without a way to switch the tuner back off isn't safe with a
+    resonant antenna. Use the radio's own tuner buttons.
+  - The waterfall no longer turns bright yellow and fades back to blue around a transmission: rows taken
+    while transmitting (ours, or another program's when the radio mutes its audio) don't set the colours
+    and show as a dark band.
+  - Waterfall frequency marks: small every 25 Hz, medium every 100 Hz, numbers every 500 Hz.
+  - No "Waterfall" heading (same size picture).
+  Testing on the air
+  - On-air test log (Settings > Station, off by default; a red TEST LOG tag shows while it's on).
+    logs/testlog-YYYY-MM-DD.txt, UTC times: every frame heard (level, SNR, offset, decoded or failed,
+    from whom) and sent (level, size), link up, a link summary (time, frames, failed decodes, "are you
+    there?" checks, levels used, average and lowest SNR, why it ended), files in and deliveries.
+    No message or file contents, nothing during EMERGENCY. Goes into the problem report.
+  Tests
+  - test_testlog.py: on-air test log.
+  - test_waterfall.py: colours stay steady through a transmission (ours, or another program's).
+
+2.0.2-dev  (2026-12-24)  flrig fixes, JS8 groups
+  Radio
+  - Auto ALC adjust works with flrig versions that don't report ALC: on newer Yaesus (FT-991A, FT-891,
+    FTDX, FT-710) it reads the radio's own ALC meter. One test reading first, before anything keys up;
+    if flrig doesn't answer within 1.5 s HF Courier says so, sends nothing, and stops asking flrig for raw
+    readings until it's restarted.
+  - ATU Tune uses flrig's own Tune command instead of a raw tuner command (that command got no reply on an
+    FT-991A, hung flrig and caused an INTERNAL ERROR).
+  - Tuner no longer switches the tuner (same reason): use the radio's TUNER button. It sends nothing to flrig.
+  - The waterfall no longer stalls when flrig is slow: the frequency and mode are read in the background.
+    The check right before keying up still reads the dial directly.
+  - Auto ALC adjust, ATU Tune and Tuner moved to the radio column; Tune stays next to TX drive.
+  - If flrig fails during Tune, Auto ALC adjust or ATU Tune, HF Courier unkeys and says so in plain words.
+  Sending
+  - "Do you already have it?" for files sent over a live link no longer waits for an answer: a tiny HAVE
+    code frame rides with the file's first pieces, and the other station answers "have it, stop" only if
+    it already has the file. Weak links are faster again (-5 dB test: 236 s, was 271 s in 2.0.1).
+  - Relayed files still ask first, with the shorter code "?" (older versions read it the same).
+  - A file that arrives again whole is not saved a second time.
+  Tests
+  - Far-station test: 2,000 bytes (never over 2,000), and the far station makes one Call Out first.
+  - Network OFF roll-call test waits for both stations to be asked (it failed now and then).
+  JS8Call
+  - JS8 groups: Settings > JS8Call > JS8 groups (separate with commas) and a group dropdown on the main
+    window. HFC?, Call Out and Find go to the chosen group, never @ALLCALL. With no group set they don't
+    go out through JS8Call. HF Courier only answers HFC?, Call Out and Find sent to one of your groups.
+
+2.0.1-dev  (2026-12-23)  Radio column, Auto ALC adjust, the Arbiter, safer sending, shared files
+  Radio
+  - Radio column beside the waterfall (the window is that much wider, the waterfall keeps its size):
+    TX/RX (TX shows who you're sending to, JS8Call, another program, Tune / Auto ALC / ATU, or WAIT for the
+    Arbiter), frequency (click the top / bottom half of a digit, scroll, arrow keys - like flrig), mode,
+    band, power setting (scroll, click, or double-click to type; through flrig) and S / PWR / SWR / ALC
+    meters with warning colors. The radio only changes when you change it.
+  - Next to TX drive: Tune, Auto ALC adjust, ATU Tune and Tuner ON/OFF.
+  - Auto ALC adjust: a steady tone with TX drive from 0 up until the radio's ALC moves, then back to ALC 0,
+    kept per band. Only HF Courier's own TX drive changes, nothing in the radio.
+  - ATU Tune / Tuner: the radio's built-in tuner through flrig (Yaesu radios with a built-in tuner).
+  - OFDM levels (HF4-HF8): peaks clipped and filtered back into the channel, and set to the Tune tone's
+    peak, so a drive set with Tune / Auto ALC adjust keeps them out of the ALC and clean (WM8Q's point:
+    16 carriers at once had peaks ~12 dB over average, 3 dB above the tone).
+  The Arbiter (optional, off by default)
+  - Settings > Arbiter: take turns with the other programs on one radio through WM8Q's Arbiter
+    (XML-RPC on 127.0.0.1:7390, ask_state / grant). Every key-up of HF Courier's own signal waits for the
+    go while the Arbiter is polling; WAIT + Send now in the radio column; at most 2 s during a link and
+    1.5 s in EMERGENCY; the Arbiter going away = transmit as usual. JS8Call sends are JS8Call's to ask for.
+  Safer sending
+  - "Are you there?" (POLL): on links of 0 dB or better, the first unanswered data frame gets a short
+    question instead of a full resend.
+  - BUSY: a station calling you during a link is told you're busy; it tries again later, no failure counted.
+  - "Do you already have it?" also for files sent over a live link (one short exchange first).
+  - Stand by: more files waiting behind the cooldown -> the other station shows "Stand by for m:ss".
+  Shared files
+  - Settings > Shared files: Browse for your HF Courier, FLAMP and FLMSG folders (nothing is looked for by
+    itself). Shared files window: nothing shared until you add it, files too big for your limit marked,
+    short content ID per file, View buttons for the folders, Browse for any other file. Shared files are
+    offered for Get file.
+  - New Message / Attach: pick a file from those folders, or Browse.
+  - Get file asks first: "You already have it. Get it again?" / "Get only the missing blocks?"
+  Tests: test_arbiter, test_alc, test_safer, test_shared, test_weak (a -5 dB station next to +5..+10 dB
+  ones: Get file and roll call both fine).
+
 2.0.0-dev  (2026-12-23)  HFLink is now HF Courier
   Same program, new name. "HFLink" was already the name of a long-standing HF/ALE organization,
   so the program got a name of its own.

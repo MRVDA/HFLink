@@ -183,7 +183,7 @@ Rest the mouse on any main-window button for a moment and a small box says what 
 ## HFC? roll call, Call Out and JS8Call
 **HFC?** asks "which HF Courier stations are out there, and who do you hear?". Every HF Courier station that decodes it answers with **the last 3 HF Courier stations it heard, with their SNR and the time**. Every machine on frequency learns from all the answers, so the whole network knows who can reach whom.
 
-* **With JS8Call running** (Settings: *Use JS8Call when it's running*; in JS8Call enable the TCP Server API under Settings > Reporting), the **HFC? Roll Call** button sends just `HFC?` through JS8Call. It goes to a JS8 group so JS8Call puts your callsign in front: `W7ABC: @ALLCALL HFC?`. (JS8Call adds the callsign only to addressed messages; bare text would go out with no callsign. Settings > JS8Call > JS8 group: blank = @ALLCALL, or your group's own name.) HF Courier stations answer as ordinary JS8 messages, spread over the next minute, e.g. `W7MID: W7ABC HFC W7XYZ +08 1830 K7AAA -02 1822` (call, SNR, UTC time). JS8Call does the transmitting and timing. HF Courier reads JS8 signals anywhere on the waterfall; its own signals use the 600 and 1200 Hz channels (and 1800 / 2400 Hz only if you turn on Ch 3-4).
+* **With JS8Call running** (Settings: *Use JS8Call when it's running*; in JS8Call enable the TCP Server API under Settings > Reporting), the **HFC? Roll Call** button sends just `HFC?` through JS8Call. It goes to your JS8 group so JS8Call puts your callsign in front: `W7ABC: @MYNET HFC?`. (JS8Call adds the callsign only to addressed messages.) Add your groups in Settings > JS8Call > JS8 groups (separate with commas) and pick one from the group dropdown on the main window. HF Courier never uses @ALLCALL, and it only answers HFC?, Call Out and Find sent to a group on your list. Until you add a group, HFC?, Call Out and Find don't go out through JS8Call. HF Courier stations answer as ordinary JS8 messages, spread over the next minute, e.g. `W7MID: W7ABC HFC W7XYZ +08 1830 K7AAA -02 1822` (call, SNR, UTC time). JS8Call does the transmitting and timing. HF Courier reads JS8 signals anywhere on the waterfall; its own signals use the 600 and 1200 Hz channels (and 1800 / 2400 Hz only if you turn on Ch 3-4).
 * **Without JS8Call**, the same button runs HF Courier's own roll call (below), with the same answers sent on the narrow channels.
 * **Only HF Courier stations count.** Stations heard and the routing map only include stations that send HF Courier commands or HF Courier signals. Plain JS8 traffic is ignored, so every path HF Courier knows can carry HF Courier traffic.
 * **Missed the HFC? itself?** A station that hears the answers but never heard the HFC? waits until they're over, then sends a **Call Out** so it's heard too (Settings: *Call Out after hearing a roll call I missed*).
@@ -284,7 +284,7 @@ The optional automatic Call Out timer becomes a reminder pop-up.
 * A file bigger than the receiving station's limit is refused: the receiver says so in its disconnect, and the sender holds it with the reason (no retries).
 * Relays use their own limits.
 
-**HAVE? before any file goes out.** When HF Courier connects to deliver a file, it first asks `HAVE? 7KQ9 3MXP` (queue IDs). The other station answers each one: **HV** (already has it), **DL** (already delivered to its destination) or **NE** (needs it), or tells which part it already holds. Only what's needed is sent, and a pop-up shows what was skipped and about how much airtime that saved (it closes by itself after 30 s). Short text messages skip the question (asking would take longer than sending).
+**HAVE? before any file goes out.** When HF Courier connects to deliver a file through the network, it first asks `? 7KQ9 3MXP` (queue IDs). The other station answers each one: **HV** (already has it), **DL** (already delivered to its destination) or **NE** (needs it), or tells which part it already holds. Only what's needed is sent, and a pop-up shows what was skipped and about how much airtime that saved (it closes by itself after 30 s). Short text messages skip the question (asking would take longer than sending).
 
 **Resume.** When a file is cut off (the max time per file, or a link that drops), the receiving station keeps what arrived for 48 hours. After the cooldown a pop-up asks **Resume sending R4T2 to W7XYZ? 60% already sent.** With Network ON it continues by itself after 15 s if you don't answer; with Network OFF it waits for your Yes. Only the missing part is sent. **Retry** in the Outbox resumes too.
 
@@ -337,6 +337,36 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * A file fill that stops short keeps its blocks. **Partial files** (bottom bar) shows each one with a block map and **Get missing blocks**, which asks the net only for the blocks still missing.
 * Your own file fills: with **Network ON** HF Courier asks for the rest by itself once, 10 minutes after the transfer stopped; with Network OFF it tells you and waits for you.
 * Partial files are kept 48 hours (Settings > Network) and survive a restart.
+
+## Radio column (2.0.1)
+Beside the waterfall (the window is wider by that much, so the waterfall keeps its size):
+* **TX/RX:** RX, TX (with who you're sending to), TX · JS8Call, TX · other program (when flrig reports it), TX · Tune / Auto ALC, and WAIT while the Arbiter hasn't said go.
+* **Frequency** read from flrig. Click the top half of a digit to go up, the bottom half to go down, or scroll over it; click a digit and use the arrow keys. The radio only changes when you do this.
+* **Mode** (amber if it isn't a data mode), band and the description from your frequency table.
+* **Power** setting: scroll for 1 W steps, click the top or bottom half for 5 W, double-click to type it. Through flrig, if your radio lets flrig set power.
+* **Meters:** S-meter on receive; power out, SWR and ALC while transmitting (SWR amber above 2:1, red above 3:1; ALC amber above 0). Off in Low power.
+
+**Tune** sits next to **TX drive**. **Auto ALC adjust** sits in the radio column under the power (2.0.2).
+* **Auto ALC adjust** sends a steady tone with HF Courier's TX drive starting at 0 and raises it step by step while it reads the radio's ALC through flrig. At the first sign of ALC it backs off to ALC 0 and keeps that drive (saved per band). Only HF Courier's own TX drive changes, never anything in the radio or in Windows. It reads the ALC through flrig, or on newer Yaesu radios (FT-991A, FT-891, FTDX, FT-710) straight from the radio's meter. HF Courier tries one reading before anything keys up; if flrig doesn't answer within 1.5 s, it says so, sends nothing, and doesn't ask flrig again until you restart HF Courier. Then set TX drive by hand with Tune.
+* **Your antenna tuner:** use your radio's own tuner buttons. HF Courier doesn't control the tuner, because every radio does it differently (and with a resonant antenna you may not want it at all) (2.0.2).
+
+## Safer sending (2.0.1)
+* **Are you there?** When a data frame gets no answer on a decent link (0 dB or better), HF Courier first sends a short question instead of the whole frame again. If only the answer was lost, nothing is resent. On a weak link the frame itself is the likely loss, so it's resent right away.
+* **Busy:** a station calling you while you're in a link (one that can't hear your link) is told you're busy. It stops calling and tries again a few minutes later.
+* **Do you already have it?** is asked before every file. For a file you send to the station you're connected to, the question (a tiny code frame) goes out together with the start of the file, so there's no extra wait; if the other station already has it, it says so and the rest isn't sent (2.0.2).
+* **Stand by:** when more files for a station wait behind your cooldown, that station shows "Stand by for m:ss" until they come.
+* **OFDM peaks** (HF4-HF8) are now kept at the Tune tone's level and filtered, so a drive set with Tune or Auto ALC adjust keeps them out of the ALC and clean. Thanks to WM8Q for pointing out the OFDM peaks.
+
+## Shared files (2.0.1)
+* **Settings > Shared files:** Browse for your **HF Courier folder** (your own files; blank = HFCourier/files), your **FLAMP folder** (where FLAMP saves what it receives) and your **FLMSG messages folder**. HF Courier never looks for these by itself.
+* **Shared files** (bottom row) lists the files in those folders. **Nothing is shared until you add it:** Share selected, Stop sharing selected, Browse... for any other file. The first time a folder already has files, HF Courier asks once whether to share them all. Files over your file size limit show as "too big to send". **View HF Courier / View FLAMP / View FLMSG** open the folders. Only the file names are saved in your settings.
+* Each file shows a short **ID** made from its contents, so the same file has the same ID at every station.
+* Shared files are offered when someone uses **Get file** (as Received files are, if Settings > Network says so).
+* **New Message / Attach** has a folder and file dropdown for those folders, plus **Browse...** for any other file.
+* **Get file** asks first if you already have the file ("Get it again?") or part of it ("Get only the missing blocks?").
+
+## Taking turns with the Arbiter (2.0.1, optional)
+For stations that run several programs on one radio, WM8Q's **Arbiter** lets them take turns instead of keying on top of each other. Settings > Arbiter > *Coordinate with the Arbiter* (off by default; port 7390). While the Arbiter is running, HF Courier asks before each key-up of its own signal and keys when the Arbiter says go, usually within a fraction of a second. If something you pressed is held, the radio column shows **WAIT** and a **Send now** button that transmits right away. During a link HF Courier never waits more than 2 s, and in EMERGENCY 1.5 s. If the Arbiter stops answering, HF Courier transmits as usual within about 3 s. What HF Courier sends through JS8Call is JS8Call's to ask for: the Arbiter only holds JS8Call if it's the Subspace build of JS8Call. Details in PROTOCOL.md §8f. Thanks to WM8Q.
 
 ## Get file: up to four stations send one file at once
 **Get file...** (bottom bar) asks the net for a file by name, for example a bulletin or form other stations already received. Any station with **Network ON** that has a file with that name in its **Received files** (within its file size limit, and not cooling down), and has *Send my Received files when someone asks* on (Settings > Speed & Links, on by default), offers it.
@@ -403,6 +433,20 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * **sim_test.py** has offline tests, faster than real time: `python sim_test.py modem | arq | speed | rollcall | relay`.
 * Dependencies: numpy, scipy, sounddevice, reedsolo, pyserial (see requirements.txt). Python 3.9 or newer.
 * Map outlines in the simulator: Natural Earth (public domain).
+
+## On-air test log
+
+Turn on **Settings > Station > On-air test log** when you test on the air. A red **TEST LOG** tag shows in the status bar while it's on. HF Courier writes one line per event to `logs/testlog-YYYY-MM-DD.txt` (UTC times, tab-separated, so two stations' logs line up):
+
+* **RX:** every frame heard: type, speed level, SNR, frequency offset, decoded or FAILED, and which station.
+* **TX:** every frame sent: type, level, size.
+* **LINK-UP / LINK-DOWN:** each link, with a summary: seconds, frames, failed decodes, "are you there?" checks, levels used, average and lowest SNR, and why it ended.
+* **FILE-IN / DELIVERED:** files received (size, hops) and messages delivered, with the link time.
+
+It never records message or file contents or names, and nothing is written during EMERGENCY. **Report a problem** puts today's and yesterday's test logs in the zip. Turn it off when you're done testing.
+
+## Credits
+* **WM8Q**: the Arbiter (taking turns with other programs on one radio) and the advice on OFDM peaks.
 
 ## License
 Copyright (C) 2026 MRVDA and contributors. HF Courier is free software under the **GNU General Public License v3.0** (see `LICENSE`). You may use, copy, share and change it. If you share a changed version, you must keep this copyright notice, publish your source code, and release it under the same license. HF Courier comes with no warranty.

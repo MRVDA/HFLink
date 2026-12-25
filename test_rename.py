@@ -22,7 +22,7 @@ def chk(name, c):
     global ok; ok &= bool(c); print(("OK   " if c else "FAIL ") + name)
 
 chk("name is HF Courier", H.APP == "HF Courier")
-chk("version 2.0.0-dev", H.VERSION == "2.0.0-dev")
+chk("version 2.x", H.VERSION.startswith("2."))
 cfg = H.load_cfg()
 chk("HFLink settings copied over", cfg.get("call") == "W7AAA" and os.path.exists(os.path.join(home, ".hfcourier.json")))
 chk("old settings file left in place", os.path.exists(os.path.join(home, ".hflink.json")))
@@ -34,7 +34,7 @@ class FakeJ:
     def __init__(s): s.sent = []
     def send(s, t): s.sent.append(t)
 logs = []
-c2 = dict(call="W7QQQ", license_class="General", country="US", js8_group="")
+c2 = dict(call="W7QQQ", license_class="General", country="US", js8_groups="@TESTNET")
 e = H.Engine(c2, lambda a, **k: logs.append(k.get("text")))
 e.js8 = FakeJ()
 e.policy = lambda now, span=None: H.tx_check(c2, 7.078e6, "USB", True, span=span)
@@ -46,9 +46,9 @@ e.cmd_callout(0.0)
 sent = " ".join(e.js8.sent)
 chk("Call Out goes out as HC20", "HC20" in sent and "HL20" not in sent)
 # an old HFLink station asks HFL? through JS8Call
-e._js8_msg({"text": "W7BBB: @ALLCALL HFL?", "frm": "W7BBB", "snr": -5, "dial": 7078000}, 100.0)
+e._js8_msg({"text": "W7BBB: @TESTNET HFL?", "frm": "W7BBB", "snr": -5, "dial": 7078000}, 100.0)
 chk("old HFL? from an HFLink station heard", "W7BBB" in e.js8_queries)
-e._js8_msg({"text": "W7XYZ: @ALLCALL HL20 W7BBB -05 1830", "frm": "W7XYZ", "snr": 3, "dial": 7078000}, 120.0)
+e._js8_msg({"text": "W7XYZ: @TESTNET HL20 W7BBB -05 1830", "frm": "W7XYZ", "snr": 3, "dial": 7078000}, 120.0)
 chk("old HL20 Call Out heard", "W7XYZ" in getattr(e, "js8_hfl", {}))
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hfcourier.py"), encoding="utf-8").read()
 outgoing = [l for l in src.splitlines() if ("js8_send" in l or "cmd_unproto" in l) and ("HL" in l or "HFL?" in l)]

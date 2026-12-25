@@ -111,6 +111,10 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 | 22 | FNEXT | header only: session id = query id & 255, `aux` = the turn being called (0-99 = place in the request's list, 100+ = open turn) (1.9.11) |
 | 18 | FILL | `REQUESTER|query id|HOLDER,level,blocks|HOLDER,level,blocks` or `REQUESTER|query id|DONE` |
 | 19 | FDATA | chunks: block number (3 bytes), length (1 byte), up to 93 file bytes |
+| 23 | POLL | header only, sent in a link: `seq` = the DATA frame that got no answer (2.0.1). The other station repeats its ACK for that frame, or sends NAK if it never got it |
+| 24 | BUSY | `FROM>CALLER|PEER` (2.0.1): FROM is in a link with PEER and can't take CALLER's connect now. CALLER stops calling and tries again later (not counted as a failure) |
+| 25 | HAVE | `sha8` (2.0.2): "have it?" for a file sent over a live link. Sent in the same transmission as the file's first DATA frame, at the same level. No answer = need it (the file is already coming) |
+| 26 | HAVEA | `sha8` (2.0.2): "have it, stop". The receiver already got exactly this file over a link; it says so in its next two turns. The sender stops sending that file |
 
 ## 7. Roll call check-ins (narrow parallel channels)
 
@@ -136,7 +140,7 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 
 ### 7b. HF Courier commands over JS8Call
 
-When JS8Call is running, HF Courier sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`), plus undirected messages, which arrive frame by frame as band activity (`RX.ACTIVITY`, put together per audio offset up to the end-of-message mark). JS8Call does its own transmitting and timing and puts the sender's callsign in front of every **addressed** message (`W7ABC: @ALLCALL HFC?`); bare free text goes out with no callsign. So net-wide commands always go to a group: the operator's setting, **@ALLCALL when blank** (1.9.16). Receivers accept the command after any station or group address. SNR is in dB (2500 Hz), times are UTC `HHMM`.
+When JS8Call is running, HF Courier sends these as ordinary JS8 messages through JS8Call's TCP API (`TX.SEND_MESSAGE`) and reads every directed message JS8Call decodes (`RX.DIRECTED`), plus undirected messages, which arrive frame by frame as band activity (`RX.ACTIVITY`, put together per audio offset up to the end-of-message mark). JS8Call does its own transmitting and timing and puts the sender's callsign in front of every **addressed** message (`W7ABC: @MYNET HFC?`); bare free text goes out with no callsign. So net-wide commands always go to one of the operator's JS8 groups, never @ALLCALL (2.0.2); with no group set they aren't sent through JS8Call. Receivers act on HFC?, HC20 and HC30 only when they're addressed to one of their own groups (or bare); replies addressed to a station are always accepted. SNR is in dB (2500 Hz), times are UTC `HHMM`.
 
 | Message | Sent by | Meaning |
 |---|---|---|
@@ -169,9 +173,12 @@ When JS8Call is running, HF Courier sends these as ordinary JS8 messages through
 ## 8d. HAVE?, resume and limits (1.9.9)
 These ride inside a normal ARQ link as small application messages (the first byte of the message body says which):
 
-* **H** `HAVE? QID:sha8 QID:sha8 ...` - sent by the delivering station right after the link is up, for every message that is a file (has an attachment, or is over 300 bytes). `sha8` = first 8 hex digits of the SHA-1 of the routed message body.
+* **H** `? QID:sha8 QID:sha8 ...` (2.0.2; older versions send `HAVE? ...`, and both are read the same: the first word is skipped) - sent by the delivering station right after the link is up, for every message that is a file (has an attachment, or is over 300 bytes). `sha8` = first 8 hex digits of the SHA-1 of the routed message body.
 * **h** `QID ST QID ST ...` - the answer. ST = `HV` (has it), `DL` (delivered to its destination: a D2D in the archive), `NE` (needs it) or `P<ranges>` (holds part of it: byte ranges of the coded message, e.g. `P0-4096,5000-6143`, end exclusive). Only NE and P items are sent; P items start with those bytes marked as already acknowledged. No answer within 60 s (an older station): everything is sent.
 * After the answer, the files it needs (NE or P) follow in the order they were asked about, so the receiver knows which file each incoming message is (no extra frame). If the link drops it keeps the part that arrived (48 h) and answers `P...` next time. (A `K` message `QID|sha8` naming the next file is also understood.)
+* **Files over a live link (2.0.2):** no question first. A HAVE frame (type 25, `sha8` of the file message) goes out in the same transmission as the file's first DATA frame. If the receiver already got exactly that file over a link, it answers HAVEA (type 26) in its next two turns and the sender stops. If either frame is lost the file simply goes through, and the receiver doesn't save a second copy. (2.0.1 asked `HAVE? F-sha8:sha8` first and waited; 2.0.2 still answers that from older senders.)
+* **Stand by (2.0.1):** when more files for the same station wait behind the cooldown, the sender's DISC carries `|SB:<seconds>` after the callsigns. The receiver shows "Stand by for m:ss". Older versions ignore it.
+* **Are you there? (2.0.1):** the first time a DATA frame gets no answer on a link of 0 dB or better, the sender sends POLL (header only, HF1) instead of the whole frame again. Lost ACK: the receiver repeats it and nothing is resent. Lost DATA: the receiver answers NAK and the frame is sent again. No answer to POLL: the normal retries follow.
 * **Size refusal:** a receiver that gets more than its file size limit (+1 KB) sends DISC with `|BIG:<KB>` after the callsigns. The sender holds the message with that reason and doesn't retry.
 * **Limits (sender side):** a file message waits while the cooldown or the TX duty limit is active, or while the first hop's SNR is under the minimum (held in the Outbox after 30 min). One file per link. A file still sending after the max time per file is stopped (DISC) and resumes later.
 * **Calling channel:** CONREQ goes on channel 2 unless session frames of another link were decoded there in the last 20 s; then the next channel in the order 1, 3, 4.
@@ -225,6 +232,15 @@ These ride inside a normal ARQ link as small application messages (the first byt
 * A holder that misses 3 rounds is dropped; the other continues alone. With only one holder, everything goes on the normal channel.
 * **End:** when every block is in and the SHA-1 matches, the requester saves the file and sends `FILL …|DONE`.
 * **Rules:** each holder sends one 500 Hz signal; the second channel's RF range (dial + 600 to dial + 1100 Hz) is checked against the data segments like any other transmission.
+
+## 8e. OFDM peaks (2.0.1)
+HF4-HF8 send 16 carriers at once, so their peaks run well above their average. From 2.0.1 every OFDM frame is lightly clipped and filtered back into its 500 Hz channel twice (to about 10 dB peak-to-average, from about 12), and its peak is set to the Tune tone's peak. Before, the peaks ran 3 dB above the tone and were hard-clipped in software. The clipping is kept light so the receiver's SNR reading still lets a clean link climb to HF8. A TX drive set with Tune (or Auto ALC adjust) at ALC 0 therefore also keeps the OFDM levels out of the ALC. The filtering leaves nothing outside the channel.
+
+## 8f. Taking turns with the Arbiter (2.0.1, optional)
+For stations that run several programs on one radio. Off by default (Settings > Arbiter). When on, HF Courier listens for XML-RPC on 127.0.0.1 (port 7390 by default) and offers two calls:
+* `ask_state(lease_ms)` returns `{state: "TX" or "RX", waiting: id, granted: id, who: "HF Courier CALL"}`. `waiting` is the id (a whole number, 0 = none) of a key-up HF Courier is holding for a go. Each call renews the lease for `lease_ms`.
+* `grant(id)` clears that key-up; only then does HF Courier key the radio.
+While the lease is alive, every key-up of HF Courier's own modem waits for `grant`: messages, files, ACKs, block fills, check-ins, HFC? answers, Call Outs, station ID, Tune and Auto ALC adjust. Commands HF Courier sends through JS8Call are not asked for here (JS8Call asks for its own transmissions). A key-up waits at most 2 s during a running link (so the link doesn't time out) and 1.5 s in EMERGENCY; anything the operator started waits for the go, with a **Send now** button. When the polls stop, the lease runs out and HF Courier transmits as usual. The Arbiter never keys or blocks the radio.
 
 ## 9. Station identification (97.119)
 

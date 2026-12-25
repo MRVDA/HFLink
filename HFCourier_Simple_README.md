@@ -2,7 +2,29 @@
 
 *HF Courier used to be called HFLink (up to 1.9.17). Same program, new name. Your settings come over by themselves.*
 
-*For version 1.9.9 (development). The full manual is README.md.*
+*For version 2.0.1 (development). The full manual is README.md.*
+
+## New in 2.0.3, in plain words
+
+* **Steady waterfall.** It no longer turns bright yellow and fades back to blue before and after a transmission. Transmissions show as a dark band.
+* **Frequency marks** along the top of the waterfall: every 25, 100 and 500 Hz. The "Waterfall" heading is gone.
+* **On-air test log.** Turn it on in Settings > Station when you test on the air. While it's on, a red TEST LOG tag shows. It records signal reports and timing only, never message contents, and goes into your problem report.
+* **No tuner buttons.** ATU Tune and Tuner are gone: every radio switches its tuner differently, and with a resonant antenna you may not want it at all. Use your radio's own tuner buttons.
+
+## New in 2.0.2, in plain words
+
+* **JS8 groups.** Add your groups in Settings > JS8Call > JS8 groups, then pick one from the dropdown on the main window. HFC?, Call Out and Find go to that group. HF Courier never uses @ALLCALL.
+* **Safer with flrig.** Auto ALC adjust and ATU Tune can't freeze flrig any more. If HF Courier can't read your radio's ALC, it tells you and sends nothing.
+* **Tuner:** use your radio's own TUNER button.
+* **The buttons moved:** Auto ALC adjust, ATU Tune and Tuner are now in the radio column, under the power.
+
+## New in 2.0.1, in plain words
+
+* **Radio column** next to the waterfall: TX or RX, your frequency (click a digit's top half to go up, bottom half to go down), mode, power and meters.
+* **Auto ALC adjust** (next to TX drive): sets HF Courier's TX drive for you so the ALC stays at 0. It never changes anything in the radio.
+* **ATU Tune** and **Tuner ON/OFF** for radios with a built-in tuner (removed in 2.0.2).
+* **Shared files:** choose which files other stations can ask you for. Nothing is shared until you add it.
+* **The Arbiter** (optional): if you run several programs on one radio, they take turns instead of talking over each other.
 
 ## What is HF Courier?
 
