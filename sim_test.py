@@ -117,7 +117,15 @@ if __name__=='__main__':
 class MultiSim:
     """Several stations on one frequency. Each radio's dial is off by its own amount,
     so station b hears station a shifted by (dial_a - dial_b) Hz."""
-    def __init__(self, calls, snr, cfgs=None, dial_err=25.0, seed=7, links=None):
+    def __init__(self, calls, snr, cfgs=None, dial_err=25.0, seed=7, links=None, real=None):
+        """real (2.0.4): make it like real equipment instead of perfect. A dict, all optional:
+          delay   (lo, hi) s   each station's audio delay (sound card buffers, key-up, network)
+          drop    p            chance per 0.1 s that a station loses 0.1-0.4 s of received audio
+                               (Wi-Fi bursts, a busy CPU) - frames get cut up
+          clicks  p            chance per 0.1 s of a loud click (static crash, a sound card pop)
+          burst   p            chance per 0.1 s of a 0.5-2 s noise burst 6-12 dB above the band
+        The old perfect simulator (real=None) missed tonight's late-answer bug; this one must not."""
+        self.real = real or {}
         self.links = links   # None = everyone hears everyone; else set of frozenset pairs
         self.ev = {c: [] for c in calls}
         self.st = {}
@@ -129,6 +137,10 @@ class MultiSim:
             self.st[c] = H.Engine(cfg, lambda e, _c=c, **k: self.ev[_c].append((e, k)))
         self.snr = snr; self.t = 0.0; self.tx = {c: None for c in calls}
         self.collisions = 0
+        lo, hi = self.real.get("delay", (0.0, 0.0))
+        self.lag = {c: (int(self.rng.uniform(lo, hi) * H.FS) if self.real else 0) for c in calls}   # no draws when perfect
+        self.lost = {c: 0 for c in calls}       # ticks of received audio still to lose
+        self.burst = {c: 0 for c in calls}      # ticks of noise burst left
     def run(self, seconds, stop=None):
         n = 800; sig = noise_sigma(self.snr); end = self.t + seconds
         while self.t < end:
@@ -142,13 +154,30 @@ class MultiSim:
                 p += n
                 if p >= len(per[c]): self.tx[c] = None; self.st[c].tx_done(self.t + 0.1)
                 else: self.tx[c] = (per, p)
+            if self.real:
+                for c in self.st:
+                    if self.tx[c] is not None:
+                        continue
+                    if self.lost[c] == 0 and self.rng.random() < self.real.get("drop", 0.0):
+                        self.lost[c] = int(self.rng.integers(1, 5))
+                    if self.lost[c]:                        # audio lost: only fresh noise gets through
+                        self.lost[c] -= 1
+                        air[c] = self.rng.normal(0, sig, n)
+                    if self.burst[c] == 0 and self.rng.random() < self.real.get("burst", 0.0):
+                        self.burst[c] = int(self.rng.integers(5, 21))
+                    if self.burst[c]:
+                        self.burst[c] -= 1
+                        air[c] = air[c] + self.rng.normal(0, sig * 10 ** (self.rng.uniform(6, 12) / 20), n)
+                    if self.rng.random() < self.real.get("clicks", 0.0):
+                        k = int(self.rng.integers(0, n - 8))
+                        air[c][k:k + 8] += self.rng.choice([-1, 1]) * self.rng.uniform(0.5, 1.5)
             for c, e in self.st.items():
                 if self.tx[c] is None: e.feed(air[c], self.t)
             for c, e in self.st.items():
                 if self.tx[c] is None:
                     a = e.poll_tx(self.t)
                     if a is not None:
-                        a = np.concatenate([np.zeros(int(0.15*H.FS)), a])
+                        a = np.concatenate([np.zeros(int(0.15*H.FS) + self.lag[c]), a])
                         per = {r: (channel(a, 0, self.dial[c] - self.dial[r]) if r != c else a) for r in self.st}
                         self.tx[c] = (per, 0)
             self.t += 0.1

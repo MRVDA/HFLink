@@ -1,5 +1,32 @@
 HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
 
+2.0.5-dev  (2026-12-26)  LAN test over Wi-Fi
+  LAN test over Wi-Fi (the cause of the slow and failed LAN connects)
+  - Each LAN packet carries 0.1 s of audio. A lost packet used to disappear, so the rest of the frame
+    slid 0.1 s early and couldn't be decoded; a packet that arrived twice (PC on cable and Wi-Fi) played
+    twice. Wi-Fi loses broadcast packets often (it never resends them) and delivers them in bunches.
+    Seen on two PCs on Wi-Fi: calls retried for 30-50 s, answers held, links stalled.
+  - Packets are numbered: a copy is ignored, and a lost packet is replaced by the same length of silence,
+    so the frame stays in time and the modem's error correction can usually fill the hole.
+  - Each received transmission waits 0.4 s before it plays, so late or bunched packets are already there.
+    A PC that falls behind catches up by reading faster instead of throwing audio away.
+  - Packets are half the size (812 bytes), so the network never splits them in two.
+  - With "send to IPs" blank, HF Courier now sends straight to each HF Courier PC it hears (Wi-Fi resends
+    lost packets sent to one PC). It still broadcasts until it hears one, and while a Virtual Net is on.
+  - The log says how many packets were lost or arrived twice.
+  - Put 2.0.5 on every PC: a 2.0.4 PC still has the old problem with what it receives.
+  Speed on slower PCs
+  - Stations heard no longer rebuilds every row each time a station is heard (once per frame): rows are
+    updated in place. 22 rows took ~0.1 s per redraw on a fast PC and 60 rows ~0.3 s; now under 1 ms.
+    On slower PCs those redraws could hold up the audio loop while a link was starting.
+  - Radio audio: when the loop falls behind, it takes all the waiting audio at once instead of one block
+    per pass, and the log says how much had piled up.
+  Diagnostics
+  - LAN test: the log says when this PC fell behind (received audio dropped, or the audio loop stalled).
+  - If an answer waits more than 5 s, the log says why (what the receiver thinks is arriving).
+  Simulator
+  - sim_test.MultiSim(real=...) adds audio delay, dropouts, clicks and noise bursts, like real equipment.
+
 2.0.4-dev  (2026-12-25)  fixes from the first on-air and LAN tests
   Links
   - A called station answers right away. Turn-taking used to wait for any "maybe a frame" on the

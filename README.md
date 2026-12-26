@@ -131,7 +131,8 @@ Each release is a zip with its version in the name, e.g. `HF Courier-1.4.0-dev.z
 **Settings → Audio goes to → LAN test (no radio)** on each PC, then Save. HF Courier sends its transmit audio over your home network instead of to the radio. Every other HF Courier in LAN test mode on the network hears it, so you can test connecting, messages, attachments, roll call and relaying with 2 or more PCs. **No radio is keyed.**
 
 * **Noise (SNR dB):** adds band noise so you can watch the speed levels change. Try 20 (strong), 8 (typical), 0 or −5 (weak). Leave it blank for no noise.
-* **Send to IPs:** leave it blank to reach every PC on your network. Or list the other PC's IP, e.g. `192.168.1.50`, if broadcast doesn't get through your router.
+* **Send to IPs:** leave it blank: HF Courier finds the other HF Courier PCs on your network and sends straight to them. Or list the other PC's IP, e.g. `192.168.1.50`, if they don't find each other (some routers block broadcasts).
+* **Wi-Fi works**, but a cable is steadier. Use the same HF Courier version on every PC. The log says if packets were lost on the way.
 * The first time, Windows asks whether Python may use the network. Click **Allow** (Private networks).
 * Switch back with **Audio goes to → Radio (sound card)**.
 

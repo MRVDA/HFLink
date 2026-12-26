@@ -55,7 +55,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HF Courier"
-VERSION = "2.0.4-dev"
+VERSION = "2.0.5-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -5833,9 +5833,19 @@ class Engine:
             # While two stations are connecting (our CONACK), no waiting at all: just answer.
             connecting = any(c[0] == T_CONACK for c in self.pending_ctrl)
             if not connecting and getattr(self.rx, "busy_real", rx_busy):
+                if getattr(self, "_hold_t0", None) is None:
+                    self._hold_t0 = now
+                elif now - self._hold_t0 > 5.0 and not getattr(self, "_hold_said", False):
+                    self._hold_said = True        # 2.0.4: a held answer explains itself in the log
+                    r = self.rx
+                    self.emit("log", text="Our answer to %s is waiting: the receiver thinks a frame is arriving "
+                                          "(%d possible, the longest needs %.0f s more)" % (
+                                              self.peer, len(r.cands),
+                                              max([(c.get("need", 0) - r.end) / FS for c in r.cands] or [0])))
                 self.reply_at = now + 0.3
             else:
                 self.reply_at = None
+                self._hold_t0, self._hold_said = None, False
                 frames = self._session_turn(now, after_peer=True)
         # 2) peer never answered
         elif self.await_until is not None and now >= self.await_until:
@@ -7424,6 +7434,19 @@ class AudioDriver(threading.Thread):
                     self.log("command %s failed: %s" % (cmd, e))
             try:
                 x = self.rxq.get(timeout=0.05)
+                q = self.rxq.qsize()
+                if q:                            # 2.0.4: behind? take everything waiting at once
+                    more = [x]
+                    for _ in range(q):
+                        try:
+                            more.append(self.rxq.get_nowait())
+                        except queue.Empty:
+                            break
+                    x = np.concatenate(more)
+                    if q >= 10 and now - getattr(self, "_lag_said", 0.0) > 10.0:
+                        self._lag_said = now
+                        self.log("This PC fell behind: %.1f s of radio audio had piled up (caught up now)"
+                                 % (q / 10.0))
                 y = dec(x)
                 self.engine.feed(y, now)
                 if not self.cfg.get("low_power"):
@@ -7605,6 +7628,9 @@ class AudioDriver(threading.Thread):
 
 # ------------------------------------------------------------------ LAN test audio
 NET_MAGIC = b"HFLA"
+LAN_PKT = 400           # 2.0.5: samples per LAN packet (812 bytes): small enough that the network never splits it
+LAN_JB_S = 0.4          # 2.0.5: wait this long at the start of each transmission so Wi-Fi bunching doesn't cut holes
+LAN_GAP_MAX = 40        # 2.0.5: fill up to this many lost packets in a row with silence (keeps the timing)
 
 
 class NetAudioDriver(AudioDriver):
@@ -7628,6 +7654,15 @@ class NetAudioDriver(AudioDriver):
             self.sigma = math.sqrt(ps / (10 ** (float(snr) / 10) * 2500 / 4000))
         self.rng = np.random.default_rng()
         self.ptt = None
+        self.fixed = bool(peers)        # the operator typed the addresses: use only those
+        self.heard_at = {}              # 2.0.5: (ip, port) of other HF Courier PCs -> last time heard
+        self.hello_ids = set()          # senders that said hello (HF Courier windows)
+        self.anon_at = -1e9             # last audio from a sender that never said hello (the Virtual Net)
+        self.last_seq = {}              # sender id -> last packet number we kept
+        self.t_first = {}               # sender id -> when its current transmission started arriving
+        self.playing = set()            # senders whose audio we are playing out now
+        self._lost = self._dups = 0
+        self._direct_said = None
 
     def _rx_thread(self, sock):
         while self.running:
@@ -7635,11 +7670,53 @@ class NetAudioDriver(AudioDriver):
                 data, addr = sock.recvfrom(4096)
             except OSError:
                 continue
-            if len(data) < 12 or data[:4] != NET_MAGIC or data[4:8] == self.me:
+            if len(data) < 8 or data[4:8] == self.me:
                 continue
-            x = np.frombuffer(data[12:], dtype="<i2").astype(np.float32) / 32767.0
-            with self.blk:
-                self.bufs.setdefault(data[4:8], deque()).extend(x.tolist())
+            if data[:4] == b"HFLH":       # 2.0.5: another HF Courier PC: send our audio straight to it
+                with self.blk:
+                    self.heard_at[addr] = time.monotonic()
+                    self.hello_ids.add(data[4:8])
+                continue
+            if len(data) < 12 or data[:4] != NET_MAGIC:
+                continue
+            if data[4:8] not in self.hello_ids:   # audio from something that never says hello: the Virtual Net
+                self.anon_at = time.monotonic()
+            self._take(data[4:8], struct.unpack("<I", data[8:12])[0],
+                       np.frombuffer(data[12:], dtype="<i2").astype(np.float32) / 32767.0)
+
+    def _take(self, k, seq, x):
+        """2.0.5: one packet of audio. Packets are numbered, so a copy that arrives twice (PC on cable
+        and Wi-Fi) is ignored, and a packet lost on the way is replaced by the same length of silence,
+        so the rest of the frame stays in time and the modem can still decode it."""
+        with self.blk:
+            last = self.last_seq.get(k)
+            if last is not None:
+                if seq <= last and last - seq < 1000000:
+                    self._dups += 1
+                    return
+                gap = seq - last - 1
+            else:
+                gap = 0
+            self.last_seq[k] = seq
+            b = self.bufs.setdefault(k, deque())
+            if not b and k not in self.playing:
+                self.t_first[k] = time.monotonic()
+            if 0 < gap <= LAN_GAP_MAX:
+                self._lost += gap
+                b.extend([0.0] * (gap * len(x)))
+            b.extend(x.tolist())
+
+    def _audio_dests(self):
+        """2.0.5: where our audio goes. Typed addresses always win. Otherwise send straight to each
+        HF Courier PC heard in the last 10 s (Wi-Fi resends lost packets that are sent to one PC, but
+        never resends broadcasts); with none heard yet, or a Virtual Net on the network (it needs to
+        hear everyone, and may share a PC and port with HF Courier windows), broadcast as before."""
+        now = time.monotonic()
+        if self.fixed or sim_locked(self.cfg) or now - self.anon_at < 30.0:
+            return self.dests
+        with self.blk:
+            got = [a for a, t in self.heard_at.items() if now - t < 10.0]
+        return got or self.dests
 
     def _mix(self, n):
         if sim_locked(self.cfg) and not self.sigma:
@@ -7662,22 +7739,45 @@ class NetAudioDriver(AudioDriver):
             for p in parts:
                 out[:len(p)] += p
             return out
-        out = self.rng.normal(0, self.sigma, n).astype(np.float32) if self.sigma else np.zeros(n, np.float32)
+        # 2.0.5: each transmission waits LAN_JB_S before it plays, so packets that Wi-Fi delivers late or
+        # in bunches are already here when they're needed. If we fall behind, catch up by reading faster
+        # (nothing is thrown away unless we are more than 10 s behind).
+        now = time.monotonic()
+        parts = []
         with self.blk:
             for k in list(self.bufs):
                 b = self.bufs[k]
-                m = min(n, len(b))
-                if m:
-                    out[:m] += np.array([b.popleft() for _ in range(m)], np.float32)
-                if len(b) > FS:              # sender's clock runs a bit fast: drop the excess
-                    for _ in range(len(b) - FS // 4):
+                if not b:
+                    self.playing.discard(k)
+                    continue
+                if k not in self.playing:
+                    if len(b) >= LAN_JB_S * FS or now - self.t_first.get(k, now) >= LAN_JB_S:
+                        self.playing.add(k)
+                    else:
+                        continue
+                m = min(len(b), n if len(b) <= (LAN_JB_S + 0.3) * FS else 3 * n)
+                parts.append(np.array([b.popleft() for _ in range(m)], np.float32))
+                if len(b) > 10 * FS:
+                    k_ = len(b) - 2 * FS
+                    for _ in range(k_):
                         b.popleft()
+                    self._dropped = getattr(self, "_dropped", 0) + k_
+                if not b:
+                    self.playing.discard(k)
+        L = max([n] + [len(p) for p in parts])
+        out = self.rng.normal(0, self.sigma, L).astype(np.float32) if self.sigma else np.zeros(L, np.float32)
+        for p in parts:
+            out[:len(p)] += p
         return out
 
     def _send(self, sock, x, seq):
         pkt = NET_MAGIC + self.me + struct.pack("<I", seq) + \
             (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
-        for d in self.dests:
+        dests = self._audio_dests()
+        if dests is not self.dests and dests != self._direct_said:
+            self._direct_said = list(dests)
+            self.log("LAN: sending straight to %s (heard it on the network)" % ", ".join(a[0] for a in dests))
+        for d in dests:
             try:
                 sock.sendto(pkt, d)
             except OSError as e:
@@ -7699,7 +7799,8 @@ class NetAudioDriver(AudioDriver):
         threading.Thread(target=self._rx_thread, args=(sock,), daemon=True).start()
         self.log("%s: no radio is used. Sending to %s, port %d, noise %s." % (
             "SIMULATION" if sim_locked(self.cfg) else "LAN TEST MODE",
-            "the whole network" if self.dests[0][0] == "255.255.255.255" else ", ".join(d[0] for d in self.dests),
+            "the whole network (then straight to each HF Courier PC it hears)" if self.dests[0][0] == "255.255.255.255"
+            else ", ".join(d[0] for d in self.dests),
             self.port, ("SNR %s dB" % self.cfg.get("net_snr")) if self.sigma else "off"))
         self.log("If Windows asks about network access for Python, click Allow (Private networks).")
         n = FS // 10
@@ -7722,8 +7823,25 @@ class NetAudioDriver(AudioDriver):
             if d > 0:
                 time.sleep(d)
             elif d < -1.0:
+                self._stalled = getattr(self, "_stalled", 0.0) - d
                 t_next = time.monotonic()      # fell behind (PC busy): resync
             now = time.monotonic()
+            if now - getattr(self, "_lag_said", 0.0) > 10.0 and (getattr(self, "_dropped", 0) or
+                                                                 getattr(self, "_stalled", 0.0)):
+                self._lag_said = now           # 2.0.4: say it, so a slow PC shows in the log
+                self.log("LAN: this PC fell behind - %s%s" % (
+                    ("dropped %.1f s of received audio" % (self._dropped / FS)) if getattr(self, "_dropped", 0) else "",
+                    ("%sthe audio loop stalled %.1f s" % ("; " if getattr(self, "_dropped", 0) else "", self._stalled))
+                    if getattr(self, "_stalled", 0.0) else ""))
+                self._dropped, self._stalled = 0, 0.0
+            if now - getattr(self, "_net_said", 0.0) > 10.0 and (self._lost or self._dups):
+                self._net_said = now           # 2.0.5: say what the network did, so Wi-Fi trouble shows
+                self.log("LAN: %s%s" % (
+                    ("%d packets from the other PC were lost on the way and filled with silence (Wi-Fi?)" % self._lost)
+                    if self._lost else "",
+                    ("%s%d packets arrived twice and the copies were ignored (is this PC on cable and Wi-Fi?)"
+                     % ("; " if self._lost else "", self._dups)) if self._dups else ""))
+                self._lost = self._dups = 0
             if now - last_hello > 2.0:         # let a band simulator know we're here
                 last_hello = now
                 hello = json.dumps(dict(call=self.cfg.get("call", "N0CALL"), port=self.port,
@@ -7751,13 +7869,16 @@ class NetAudioDriver(AudioDriver):
                     tx = [np.concatenate([lead, a]), 0]
             if tx is not None:                 # stream our transmission in real time
                 a, p = tx
-                self._send(sock, a[p:p + n], seq)
-                seq += 1
+                chunk = a[p:p + n]
+                for q in range(0, len(chunk), LAN_PKT):     # 2.0.5: two small packets, never split
+                    self._send(sock, chunk[q:q + LAN_PKT], seq)
+                    seq += 1
                 p += n
                 if p >= len(a):
                     tx = None
                     with self.blk:              # half duplex: forget what arrived while we sent
                         self.bufs.clear()
+                        self.playing.clear()
                     self.engine.tx_done(time.monotonic())
                 else:
                     tx[1] = p
@@ -8222,6 +8343,20 @@ class KitList:
 
     def refresh(self):
         k = self.kit
+        items = self.items[:self.MAX]
+        if self.rows and len(self.rows) == len(items):
+            # 2.0.4: same rows, new text (a station heard again): change only what changed. Rebuilding
+            # every rounded row took ~0.1 s per 22 rows on a fast PC, on every frame heard, and starved
+            # the audio loop on slower PCs.
+            for i, (r, t) in enumerate(zip(self.rows, items)):
+                if r._hfc_text != t:
+                    r._hfc_lab.configure(text=t)
+                    r._hfc_text = t
+                want = k.P["rx"] if i == self.sel else k.P["panel2"]
+                if r._hfc_sel != (i == self.sel):
+                    r.configure(fg_color=want)
+                    r._hfc_sel = i == self.sel
+            return
         for r in self.rows:
             r.destroy()
         self.rows = []
@@ -8229,6 +8364,7 @@ class KitList:
             r = k.row(self.box, k.P["rx"] if i == self.sel else None)
             lab = k.label(r, t, 12, anchor="w")
             lab.pack(fill="x", padx=8, pady=3)
+            r._hfc_lab, r._hfc_text, r._hfc_sel = lab, t, i == self.sel
             for w in (r, lab):
                 w.bind("<Button-1>", lambda e, i=i: self._pick(i))
                 w.bind("<Double-Button-1>", lambda e, i=i: (self._pick(i), self._cb and self._cb(e)))
@@ -8238,6 +8374,7 @@ class KitList:
         self.sel = i
         for j, r in enumerate(self.rows):
             r.configure(fg_color=self.kit.P["rx"] if j == i else self.kit.P["panel2"])
+            r._hfc_sel = j == i
 
 
 # ------------------------------------------------------------------ rounded look (1.9.13)

@@ -931,6 +931,13 @@ class Band(threading.Thread):
                 st = self.stations.get(call) if call else None
                 if st is not None and st.real:
                     x = np.frombuffer(data[12:], dtype="<i2").astype(np.float32) / 32767.0
+                    seq = struct.unpack("<I", data[8:12])[0]       # 2.0.5: skip copies, fill lost packets
+                    last = getattr(st, "last_seq", None)
+                    if last is not None and seq <= last and last - seq < 1000000:
+                        continue
+                    if last is not None and 0 < seq - last - 1 <= H.LAN_GAP_MAX:
+                        st.rxbuf.extend([0.0] * ((seq - last - 1) * len(x)))
+                    st.last_seq = seq
                     st.rxbuf.extend(x.tolist())
                     if len(st.rxbuf) > 8 * H.FS:       # far behind (PC too busy): drop, and say so
                         for _ in range(len(st.rxbuf) - 2 * H.FS):

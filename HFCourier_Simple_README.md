@@ -2,7 +2,14 @@
 
 *HF Courier used to be called HFLink (up to 1.9.17). Same program, new name. Your settings come over by themselves.*
 
-*For version 2.0.1 (development). The full manual is README.md.*
+*For version 2.0.5 (development). The full manual is README.md.*
+
+## New in 2.0.5, in plain words
+
+* **LAN test works over Wi-Fi.** Wi-Fi loses some packets and sometimes delivers them twice or in bunches. That used to garble the sound, so calls retried for a long time and links stalled. HF Courier now fills lost bits with silence, ignores copies, and waits a moment before playing each transmission. With "send to IPs" blank, it now sends straight to the other HF Courier PCs it hears.
+* **Put 2.0.5 on every PC** you test with.
+* **The log explains delays:** it says when packets were lost, when the PC fell behind, and why an answer is waiting.
+* **Faster Stations heard list** on slower PCs.
 
 ## New in 2.0.4, in plain words
 
