@@ -55,7 +55,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HF Courier"
-VERSION = "2.0.3-dev"
+VERSION = "2.0.4-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -189,7 +189,9 @@ REACH_SNR = -8.0            # a hop at least this good counts as a usable path (
 TARGET_WINDOW_S = 0.5       # after a FIND, the target answers first (relays from 0.5 s on, best path first)
 MAX_WAIT_S = 4.0            # 1.9.8: no wait before transmitting is longer than this
 TARGET_REPEAT_S = 4.0       # the target repeats its answer once (listen-before-talk keeps it apart)
-FIND_WAIT_S = 45.0          # how long a search waits for answers
+FRAME_MAX_S = 16.0          # 2.0.4: longest real frame (HF1 data, 14.3 s) plus margin
+FIND_WAIT_S = 45.0          # how long a search waits for answers (2.0.4: through JS8Call, counted from
+JS8_AIR_MAX_S = 75.0        # when JS8Call finishes sending it; at most this long for it to get on the air)
 FIND_DECIDE_S = 4.5         # after the last Find answer, this long with nothing more heard: decide
 JS8_DECIDE_S = 20.0         # the same through JS8Call (its answers come on 15 s periods)
 ROUTE_FRESH = 3600
@@ -1566,6 +1568,14 @@ class Receiver:
         return bool(self.cands)          # a frame may be arriving (used for turn-taking in a link)
 
     @property
+    def busy_real(self):
+        """2.0.4: a frame may be arriving that a real HF Courier frame could be: its expected end is
+        no more than FRAME_MAX_S away. A 'maybe a frame' claiming more (a false header, a frame cut up
+        by network delays) never finishes and is ignored for turn-taking."""
+        lim = self.end + int(FRAME_MAX_S * FS)
+        return any(c.get("need", 0) <= lim for c in self.cands)
+
+    @property
     def busy_strong(self):
         # for listen-before-talk when idle: a preamble well above what noise produces (noise peaks
         # at ~2.6, real frames score 3.8+ at -6 dB), so starting a transmission isn't held up by noise
@@ -2401,6 +2411,10 @@ class Engine:
         if self.js8_ok():
             self.js8_send(self.js8_net("HC30 %s" % target), now)
             self.js8_find[target] = qid
+            j = self.js8
+            fp = self.find_pending[target]
+            fp["air"] = (getattr(j, "tx_starts", 0), getattr(j, "tx_ends", 0))   # 2.0.4: wait from on-air
+            fp["until"] = now + JS8_AIR_MAX_S + FIND_WAIT_S
             self.emit("log", text="Searching the network for %s through JS8Call..." % target)
             return
         p = "%s|%s|%s|%d|" % (self.mycall, target, qid, hops)
@@ -2895,6 +2909,15 @@ class Engine:
             self.timed.append([now + random.uniform(0.3, 2.0), (T_FOUND, 1, p.encode()), None, None])
 
     def _net_tick(self, now):
+        j = getattr(self, "js8", None)
+        for target, fp in list(self.find_pending.items()):
+            air = fp.get("air")
+            if air and j is not None:
+                if getattr(j, "tx_starts", 0) > air[0] and getattr(j, "tx_ends", 0) > air[1] and not j.ptt:
+                    fp["air"] = None             # JS8Call has sent our Find: answers come from now on
+                    fp["until"] = now + FIND_WAIT_S
+                    if fp.get("decide") is not None:
+                        fp["decide"] = max(fp["decide"], now + FIND_DECIDE_S)
         for target, fp in list(self.find_pending.items()):
             nbytes = max(500, sum(len(i["inner"]) for i in self.waiting.get(target, [])))
             if fp["answers"] and ((now >= fp["decide"] and not self.channel_busy()) or now > fp["until"]):
@@ -3163,7 +3186,7 @@ class Engine:
     def learn(self, call):
         call = valid_call(call or "")
         if call and call != self.mycall and call not in self.roster:
-            self.roster.append(call)
+            self.roster.insert(0, call)          # 2.0.4: newly heard stations go to the top, where you see them
             self.emit("roster", roster=list(self.roster))
 
     def forget(self, call):
@@ -4398,11 +4421,11 @@ class Engine:
     # ---------------------------------------------------------- white list
     def allowed(self, call):
         """Who may use our station (connect, send through us, Get file, pickup). Roll calls,
-        HFC?, Call Outs and Find answers stay open to everyone."""
-        mode = self.cfg.get("wl_mode", "auto")
-        group = self.cfg.get("group") or []
-        if mode == "everyone" or (mode == "auto" and not group) or emergency_active(self.cfg):
+        HFC?, Call Outs and Find answers stay open to everyone. 2.0.4: a checkbox (wl_on), off by default;
+        importing a roster never turns it on."""
+        if not self.cfg.get("wl_on", False) or emergency_active(self.cfg):
             return True
+        group = self.cfg.get("group") or []
         call = valid_call(call or "")
         base = lambda c: c.split("/")[0] if "/" in c and len(c.split("/")[0]) >= 3 else c
         ok = {base(valid_call(d.get("call", "")) or "") for d in group}
@@ -4511,7 +4534,7 @@ class Engine:
                 if now - self._wl_logged.get(src, -1e9) > 60:
                     self._wl_logged[src] = now
                     self.emit("log", text="Ignored a connect from %s: not on your white list "
-                                          "(Settings > Network)" % src)
+                                          "(Settings > Network > White list)" % src)
                 return
             if self.state != "idle" and src != self.peer:
                 # 2.0.1: tell a station that can't hear our link that we're busy (once a minute),
@@ -5075,7 +5098,14 @@ class Engine:
             self.js8_last_hfl = now
             self.emit("log", text="%s asked HFC? (JS8, %+.0f dB)" % (frm, snr))
             if not self.network_on:
-                self.emit("log", text="Not answering HFC? - Network is OFF")
+                # 2.0.4: same as HF Courier's own roll call - ask, and check in (marked NET:OFF, no heard
+                # list) only if the operator says Yes. Before, a Network OFF station just stayed silent.
+                txt = "%s HFC NET:OFF" % frm
+                self._ask_op("js8ci:" + frm, "%s asked HFC? through JS8Call. Check in? (Network is OFF, so "
+                                             "HF Courier only checks in when you say so.)" % frm,
+                             lambda t_, txt=txt: self.js8_out.append((t_ + random.uniform(0, 2), txt, None)),
+                             title="Check in?", expires=now + 90)
+                self.emit("log", text="%s asked HFC?: Network is OFF - waiting for you to click Check in" % frm)
             elif self.cfg.get("auto_hfl", True):
                 txt = "%s HFC %s" % (frm, js8_entries(self.last_heard(now, exclude=(frm,))))
                 self.js8_out.append((now + random.randint(0, 3) * P + random.uniform(0, 2), txt.strip(), None))
@@ -5083,6 +5113,12 @@ class Engine:
             if valid_call(to) == self.mycall:
                 self._on_pickup(frm, now)
         elif cmd in ("HFC", "HC20"):
+            off = any(a.upper() == "NET:OFF" for a in args)
+            if off:                                   # 2.0.4: checked in with Network OFF
+                self.net_off = getattr(self, "net_off", {})
+                self.net_off[frm] = now
+            else:
+                getattr(self, "net_off", {}).pop(frm, None)
             notes = parse_notes([a for a in args if ":" in a])
             args = [a for a in args if ":" not in a]
             if notes["tw"] or notes["d2d"] or notes["cc"]:
@@ -5092,9 +5128,9 @@ class Engine:
                 if c != frm:
                     self._link(c, frm, s_, now - age)
             self.emit("report", call=frm, text=", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents))
-            self.emit("log", text="%s %s %s" % (frm, "Call Out:" if cmd == "HC20" else "hears",
-                                                ", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents)
-                                                or "(nobody yet)"))
+            self.emit("log", text="%s %s %s%s" % (frm, "Call Out:" if cmd == "HC20" else "hears",
+                                                  ", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents)
+                                                  or "(nobody yet)", "  [Network OFF]" if off else ""))
             if cmd == "HC20":
                 self.emit("callout", call=frm, snr=snr)
                 self._heard_callout(frm, snr, now)
@@ -5791,14 +5827,21 @@ class Engine:
         busy_block = self._busy_wait(now)
         # 1) our reply turn after the peer finished
         if self.reply_at is not None and now >= self.reply_at:
-            if rx_busy:
+            # 2.0.4: wait only for something a real frame could be (busy_real): a never-finishing
+            # "maybe a frame" (noise, a false header, a frame cut up by network delays) used to hold
+            # the answer until the caller had given up
+            # While two stations are connecting (our CONACK), no waiting at all: just answer.
+            connecting = any(c[0] == T_CONACK for c in self.pending_ctrl)
+            if not connecting and getattr(self.rx, "busy_real", rx_busy):
                 self.reply_at = now + 0.3
             else:
                 self.reply_at = None
                 frames = self._session_turn(now, after_peer=True)
         # 2) peer never answered
         elif self.await_until is not None and now >= self.await_until:
-            if rx_busy:
+            # 2.0.4: wait only for something that could be a real frame arriving (an answer coming in);
+            # a stuck "maybe a frame" that no real frame could be no longer holds a retry
+            if getattr(self.rx, "busy_real", rx_busy):
                 self.await_until = now + 1.0
             else:
                 self.await_until = None
@@ -6007,7 +6050,7 @@ def new_cmds(words):
     return [OLD_CMDS.get(w, w) for w in words]
 
 
-YESNO_KEYS = ("show_tips", "wf_marks", "test_log", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
+YESNO_KEYS = ("show_tips", "wf_marks", "test_log", "wl_on", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
               "ask_callout_qsy", "callout_after_missed", "share_files", "auto_pickup",
               "js8_channels", "slow_pc", "fldigi_on", "flmsg_copy", "arbiter_on")
 
@@ -6187,6 +6230,7 @@ class JS8Link:
         self.connected = False
         self.callsign = None
         self.ptt = False
+        self.tx_starts = self.tx_ends = 0   # 2.0.4: JS8Call's key-ups, so HF Courier knows when a message aired
         self.inbox = deque()
         self.spots = deque()               # 1.9.14: RX.SPOT (heard stations)
         self.act = {}                 # band activity being put together, per audio offset
@@ -6252,7 +6296,12 @@ class JS8Link:
         p = o.get("params") or {}
         if t == "RIG.PTT":
             v = o.get("value")
+            was = self.ptt
             self.ptt = bool(p.get("PTT")) if "PTT" in p else str(v).lower() in ("on", "true", "1")
+            if self.ptt and not was:
+                self.tx_starts += 1
+            elif was and not self.ptt:
+                self.tx_ends += 1
         elif t == "STATION.CALLSIGN":
             self.callsign = str(o.get("value") or "").upper()
             mine = str(self.cfg.get("call", "")).upper()
@@ -7778,7 +7827,7 @@ DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto"
                 id_interval_min=10, id_at_end=True, freqs="", js8_enabled=True, js8_group="", js8_groups="", share_files=True,
                 js8_host="127.0.0.1", js8_port=2442, auto_hfl=True, js8_timing=False, callout_remind_min=0,
                 callout_auto_min=0, ask_callout_qsy=True, callout_after_missed=False, hold_hours=24,
-                auto_pickup=False, wl_mode="auto", wl_extra="",
+                auto_pickup=False, wl_on=False, wl_extra="",
                 rollcall_text="Stations please check in", open_slots=7, roster=[],
                 audio_mode="card", net_snr="10", net_peers="", net_port=47011,
                 license_class="General", freq_unknown="block",
@@ -7810,6 +7859,7 @@ def load_cfg():
     if cfg.get("levels_version") != 2:      # settings from the old 5-level version
         cfg["max_level"] = NLEVELS
         cfg["levels_version"] = 2
+    _wl_migrate(cfg)
     return cfg
 
 
@@ -7823,6 +7873,16 @@ def js8_group_list(cfg):
         if g and g != "ALLCALL" and re.fullmatch(r"[A-Z0-9/]{1,12}", g) and "@" + g not in out:
             out.append("@" + g)
     return out
+
+
+def _wl_migrate(cfg):
+    """2.0.4: the white list is a checkbox. An old explicit 'roster' choice keeps it on; the old
+    'auto' (which switched on by itself when a roster was imported) and 'everyone' leave it off."""
+    if "wl_mode" in cfg:
+        if "wl_on" not in cfg:
+            cfg["wl_on"] = cfg.get("wl_mode") == "roster"
+        cfg.pop("wl_mode", None)
+    return cfg
 
 
 def save_cfg(cfg):
@@ -8137,6 +8197,9 @@ class KitList:
     def pack(self, **kw):
         self.box.pack(**kw)
 
+    def pack_forget(self):
+        self.box.pack_forget()
+
     def bind(self, seq, fn):
         if "Double" in seq:
             self._cb = fn
@@ -8415,9 +8478,12 @@ class App:
         base = 1340 if sw >= 1400 else 1290 if sw >= 1340 else 1220
         if not sim_locked(self.cfg):        # 2.0.1: wider by the radio column, so the waterfall keeps its width
             base = min(base + RADIO_COL_W + 8, max(base, sw - 40))
-        self.root.geometry("%dx760" % base)
+        sh = self.root.winfo_screenheight()          # 2.0.4: fit smaller screens (taskbar included)
+        hh = max(560, min(760, sh - 90))
+        self._short = sh < 860                     # short screen: shorter Stations heard, so the log shows
+        self.root.geometry("%dx%d+%d+0" % (min(base, sw), hh, max(0, (sw - min(base, sw)) // 2)))
         self._style()
-        self.root.minsize(900, 620)
+        self.root.minsize(min(900, sw - 20), min(620, hh))
         (self._build_ctk if self.kit is not None else self._build)()
         if self.kit is None and _ctk is None:
             self.log("The UVLink look needs CustomTkinter: run  pip install customtkinter==5.2.2  (or the Install file) and restart.")
@@ -8698,7 +8764,7 @@ class App:
         btn(lf, "Import CSV", self.import_csv).pack(side="right")
         self._list_values()
         self.heard = KitList(k, right)
-        self.heard.box.configure(height=200)
+        self.heard.box.configure(height=110 if getattr(self, "_short", False) else 200)
         self.heard.pack(fill="x", padx=14, pady=(0, 6))
         self.heard.bind("<Double-Button-1>", self._pick_heard)
         rb = k.clear(right)
@@ -8712,7 +8778,18 @@ class App:
         btn(lh, "Report a problem", self.report_problem).pack(side="right")
         self.log_t = k.textbox(right, 120)
         self.log_t.configure(state="disabled", text_color=P["muted"])
-        self.log_t.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        if getattr(self, "_short", False):
+            # 2.0.4: short screen - the log is packed first (from the bottom) so it always has room,
+            # and Stations heard gets what's left
+            self.log_t.pack(side="bottom", fill="x", padx=14, pady=(0, 14), before=lf)
+            lh.pack_forget()
+            lh.pack(side="bottom", fill="x", padx=14, pady=(6, 4), before=lf)
+            rb.pack_forget()
+            rb.pack(side="bottom", fill="x", padx=14, before=lf)
+            self.heard.pack_forget()
+            self.heard.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        else:
+            self.log_t.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.heard_calls = getattr(self, "heard_calls", {})
         self._draw_roster()
 
@@ -8890,7 +8967,8 @@ class App:
         self._list_values()
         _po, _pi = self._panel(right, "PANEL", 14, 8)
         self.heard = tk.Listbox(_pi, bg=PANEL, fg=FG, selectbackground=_cur_pal["SEL"], relief="flat",
-                                width=48, height=13, font=("Consolas", 10), highlightthickness=0)
+                                width=48, height=7 if getattr(self, "_short", False) else 13,
+                                font=("Consolas", 10), highlightthickness=0)
         self.heard.pack(fill="x")
         _po.pack(fill="x")
         self.heard.bind("<Double-Button-1>", self._pick_heard)
@@ -11952,9 +12030,8 @@ class App:
             "open_slots": ("Open positions for new stations", "combo", ["1", "2", "4", "7", "10", "14"]),
             "max_hops": ("Max relays for Find (1-4)", "combo", ["1", "2", "3", "4"]),
             "share_files": ("Send my Received files when someone asks (Get file)", "combo", yesno),
-            "wl_mode": ("Who can use my station (auto = everyone until a roster is imported)", "combo",
-                        ["auto", "everyone", "roster"]),
-            "wl_extra": ("Also allow these callsigns (white list)", "entry", None),
+            "wl_on": ("White list: only roster stations and the callsigns below can use my station", "check", None),
+            "wl_extra": ("White list: also allow these callsigns", "entry", None),
             "hold_hours": ("Keep held traffic for (hours, 0 = until delivered)", "entry", None),
             "lim_snr": ("Minimum SNR for sending files", "combo", [lim_label("lim_snr", v) for v in LIM_CHOICES["lim_snr"]]),
             "lim_time_min": ("Max time per file (per connection)", "combo",
@@ -11995,7 +12072,7 @@ class App:
             ("Station ID", ["id_interval_min", "id_at_end"]),
             ("Speed & Links", ["max_level", "start_level", "resp_timeout", "idle_disc_min", "max_hops", "retries"]),
             ("Channels", ["js8_channels", "slow_pc"]),
-            ("Network", ["wl_mode", "wl_extra", "share_files", "hold_hours", "partial_hours"]),
+            ("Network", ["wl_on", "wl_extra", "share_files", "hold_hours", "partial_hours"]),
             ("Limits", ["lim_snr", "lim_time_min", "lim_size_kb", "lim_cool_min", "lim_duty", "ask_long_min"]),
             ("FLMSG", ["flmsg_path", "flmsg_copy"]),
             ("LAN test", ["net_snr", "net_peers", "net_port"]),
@@ -12007,7 +12084,13 @@ class App:
         if sim:            # opened from the Virtual Net: nothing here can reach a radio
             tabs = [(t, [k for k in ks if k not in SIM_LOCKED_KEYS]) for t, ks in tabs]
             tabs = [(t, ks) for t, ks in tabs if ks]
-        nb = ttk.Notebook(win)
+        try:                                   # 2.0.4: tabs down the left side, so all of them always show
+            st_ = ttk.Style(win)
+            st_.configure("Side.TNotebook", tabposition="wn")
+            st_.configure("Side.TNotebook.Tab", width=18, anchor="w")
+            nb = ttk.Notebook(win, style="Side.TNotebook")
+        except tk.TclError:
+            nb = ttk.Notebook(win)
         nb.pack(fill="both", expand=True, padx=8, pady=(8, 0))
         rows = []
         for title, keys in tabs:

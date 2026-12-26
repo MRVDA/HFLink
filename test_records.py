@@ -37,7 +37,18 @@ class FakeApp:
         self.cfg = cfg
 
 
+def list_order():
+    """2.0.4: a newly heard station goes to the top of Stations heard; known ones stay put."""
+    e = H.Engine(dict(call="W7QQQ"), lambda a, **k: None)
+    for c in ("W7AAA", "W7BBB", "N7CCC"):
+        e.learn(c)
+    e.learn("W7AAA")
+    check("newly heard stations go to the top, known ones stay where they are",
+          e.roster == ["N7CCC", "W7BBB", "W7AAA"], str(e.roster))
+
+
 def main():
+    list_order()
     d = tempfile.mkdtemp()
     cfg = dict(H.DEFAULTS, call="W7QQQ", rx_dir=os.path.join(d, "HFCourier", "received"))
     H.CFG_PATH = os.path.join(d, "settings.json")

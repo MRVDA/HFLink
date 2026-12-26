@@ -1,5 +1,35 @@
 HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
 
+2.0.4-dev  (2026-12-25)  fixes from the first on-air and LAN tests
+  Links
+  - A called station answers right away. Turn-taking used to wait for any "maybe a frame" on the
+    receiver to finish; one that never finishes (noise, a false header, a frame cut up by network
+    delays) held the answer until the caller had given up (seen between two PCs over the home network).
+    Now it only waits for something a real frame could be (no real frame is longer than 16 s).
+  - While two stations are connecting, no waiting for the frequency to clear: the called station answers
+    (CONACK) right away, and the caller's retries only wait while an answer is actually coming in.
+    Only the very first call still listens first, so HF Courier never starts on top of someone else.
+  Network
+  - White list is now a checkbox (Settings > Network), off by default. On: only roster stations plus
+    your Also-allow callsigns. The old "auto" setting, which switched to roster-only by itself when a
+    roster was imported, is gone: saved "auto" or "everyone" = off, saved "roster" = on.
+  JS8Call
+  - A Network OFF station that hears HFC? through JS8Call now asks "Check in?" (like HF Courier's own roll
+    call) and, on Yes, checks in marked NET:OFF. Before, it stayed silent. The asking station marks it
+    [Network OFF] in the log.
+  - Find through JS8Call waits 45 s from when JS8Call actually transmits the Find (it reads JS8Call's
+    key-up), not from when it was queued. JS8Call's timing slots and the Arbiter could hold it 40 s, so
+    the search ended before any answer could come back, and the caller then called the station while it
+    was still transmitting its answer. If JS8Call never reports keying up, the search ends after 2 minutes.
+  Window
+  - A newly heard station goes to the top of Stations heard (it was added at the bottom, out of sight).
+    Stations already on the list stay where they are, so Move up / Move down still work.
+  - Settings tabs go down the left side, so all of them show on any screen (the Network tab was cut off).
+  - The window fits smaller screens (it opened 760 pixels tall on any screen). On short screens the
+    log keeps its room and Stations heard gets what's left.
+  Tests
+  - test_whitelist.py (white list checkbox), test_answer.py (answering with a stuck weak signal).
+
 2.0.3-dev  (2026-12-25)  steady waterfall, no tuner buttons
   - ATU Tune and Tuner removed. There's no tuner command that works on every radio (the raw one hung
     flrig on an FT-991A), and ATU Tune without a way to switch the tuner back off isn't safe with a

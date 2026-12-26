@@ -76,4 +76,51 @@ chk("no group set: HFC?, Call Out, Find send nothing", not e7.js8.sent)
 chk("no group set: says to add one", any("JS8 group" in (l or "") for l in logs7))
 e8 = H.Engine(dict(call="W7QQQ", js8_groups="@TESTNET, @COUNTYNET", js8_group="@COUNTYNET"), lambda a, **k: None)
 chk("main-window pick is used", e8.js8_net("HFC?") == "@COUNTYNET HFC?")
+
+# 2.0.4: Network OFF station hears HFC? through JS8Call -> asks, checks in marked NET:OFF only on Yes
+class FakeJ2(FakeJ):
+    ptt = False
+    tx_starts = tx_ends = 0
+    def __init__(s):
+        FakeJ.__init__(s); s.inbox = H.deque(); s.spots = H.deque()
+ev9 = []
+e9 = H.Engine(dict(call="W7BBB", js8_groups="@TESTNET"), lambda a, **k: ev9.append((a, k)))
+e9.js8 = FakeJ2(); e9.policy = lambda now, span=None: ("ok", "")
+e9.cfg["network"] = False
+e9._js8_msg(dict(frm="W7QQQ", text="W7QQQ: @TESTNET HFC?", snr=-3), 100.0)
+e9._js8_tick(100.5)
+chk("Network OFF: nothing sent before the operator answers", not e9.js8.sent)
+chk("Network OFF: asks 'Check in?'", "js8ci:W7QQQ" in e9.asks)
+e9.cmd_answer("js8ci:W7QQQ", True, 101.0)
+e9._js8_tick(110.0)
+chk("Network OFF, Yes: checks in marked NET:OFF, no heard list", e9.js8.sent == ["W7QQQ HFC NET:OFF"])
+e10 = H.Engine(dict(call="W7QQQ", js8_groups="@TESTNET"), lambda a, **k: None)
+e10._js8_msg(dict(frm="W7BBB", text="W7BBB: W7QQQ HFC NET:OFF", snr=-3), 120.0)
+chk("the asking station sees it as Network OFF", "W7BBB" in getattr(e10, "net_off", {}))
+e11 = H.Engine(dict(call="W7BBB", js8_groups="@TESTNET"), lambda a, **k: None)
+e11.js8 = FakeJ2(); e11.cfg["network"] = False
+e11._js8_msg(dict(frm="W7QQQ", text="W7QQQ: @TESTNET HFC?", snr=-3), 100.0)
+e11._asks_tick(200.0)
+e11._js8_tick(200.0)
+chk("Network OFF, no answer: the question closes and nothing is sent", not e11.js8.sent and not e11.asks)
+
+# 2.0.4: Find through JS8Call waits from when JS8Call actually transmits, not from when it was queued
+e12 = H.Engine(dict(call="W7QQQ", js8_groups="@TESTNET"), lambda a, **k: None)
+j = e12.js8 = FakeJ2(); e12.policy = lambda now, span=None: ("ok", "")
+e12.cmd_find("W7XYZ", 0.0)
+chk("Find sent through JS8Call", any("HC30 W7XYZ" in s for s in j.sent))
+e12._net_tick(44.0)
+chk("still waiting at 44 s while JS8Call hasn't sent it yet", "W7XYZ" in e12.find_pending)
+j.tx_starts += 1; j.ptt = True; e12._net_tick(40.0)        # JS8Call keys up 40 s later (its slot, the Arbiter)
+j.tx_ends += 1; j.ptt = False; e12._net_tick(53.0)         # ...and finishes at 53 s
+e12._net_tick(95.0)
+chk("still waiting 42 s after it aired", "W7XYZ" in e12.find_pending)
+e12._js8_msg(dict(frm="W7XYZ", text="W7XYZ: W7QQQ HC31 W7XYZ", snr=-6), 95.0)
+chk("a late answer (42 s after it aired) still counts", e12.find_pending.get("W7XYZ", {}).get("answers"))
+e13 = H.Engine(dict(call="W7QQQ", js8_groups="@TESTNET"), lambda a, **k: None)
+e13.js8 = FakeJ2(); e13.policy = lambda now, span=None: ("ok", "")
+e13.cmd_find("W7XYZ", 0.0)
+e13._net_tick(H.JS8_AIR_MAX_S + H.FIND_WAIT_S + 1)
+chk("if JS8Call never reports keying up, the search still ends", "W7XYZ" not in e13.find_pending)
+
 print("ALL OK" if ok else "SOME FAILED")

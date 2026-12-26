@@ -4,6 +4,15 @@
 
 *For version 2.0.1 (development). The full manual is README.md.*
 
+## New in 2.0.4, in plain words
+
+* **White list is a checkbox** (Settings > Network), off by default. Importing a roster no longer turns it on by itself.
+* **Network OFF check-in through JS8Call:** when someone sends HFC?, HF Courier asks you "Check in?" and checks in marked Network OFF if you say Yes.
+* **Find through JS8Call waits for the answers,** counted from when JS8Call actually sends it. Before, it could give up before anyone had a chance to answer.
+* **Fits smaller screens:** the log always shows, and the Settings tabs run down the left side.
+* **Answers calls right away.** While two stations are connecting there's no waiting for the frequency to clear; before, a called station could wait until the caller had given up.
+* **Newly heard stations go to the top** of Stations heard.
+
 ## New in 2.0.3, in plain words
 
 * **Steady waterfall.** It no longer turns bright yellow and fades back to blue before and after a transmission. Transmissions show as a dark band.
