@@ -41,6 +41,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import xmlrpc.client
 import random
@@ -51,11 +52,12 @@ import time
 import zlib
 from collections import deque
 
+import updater
 import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HF Courier"
-VERSION = "2.0.6-dev"
+VERSION = "2.0.8-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -174,6 +176,7 @@ NB_CHARS = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/.-"
 # Messages for a station we can't reach directly are wrapped in a routed envelope
 # (b"R" + JSON header + b"\n" + message) and sent over normal ARQ links, one hop at
 # a time; each relay stores the message and forwards it (store-and-forward).
+HAVE_SCAN_MAX = 200 * 1024  # 2.0.8: files bigger than this in Received files aren't fingerprinted
 HEARD_FRESH = 2 * 3600      # a station heard directly in the last 2 h counts as reachable
 NB_REPORT_N = 3             # stations listed in one SNR report / HFC? answer / Call Out
 # how long ago a station was heard, in a report (4 bits): upper edges in minutes
@@ -768,6 +771,24 @@ REPORT_TYPES = frozenset((T_CONREQ, T_CONACK, T_DATA, T_NAK, T_DISC, T_DISCACK, 
 ACK_REP_SHIFT = 18
 
 
+def ver_num(v):
+    """'2.0.8-dev' -> '2.0.8'."""
+    m = re.match(r"\d+(\.\d+)*", str(v or ""))
+    return m.group(0) if m else "?"
+
+
+def ver_key(v):
+    return [int(x) for x in re.findall(r"\d+", ver_num(v))]
+
+
+VER_TAG = "|V" + ver_num(VERSION)      # 2.0.8: at the end of CONACK and DISC; older versions ignore it
+
+
+def ver_of_payload(p):
+    m = re.search(rb"\|V(\d+(?:\.\d+){1,3})", p or b"")
+    return m.group(1).decode() if m else None
+
+
 def snr_byte(snr):
     return 0 if snr is None else max(1, min(255, int(round(snr)) + 128))
 
@@ -991,18 +1012,17 @@ CA_CLASSES = ["Basic with Honours", "Basic + Morse", "Basic + Advanced", "Basic 
 # checked before transmitting and which rules are cited in prompts. The modem, protocol and
 # network are identical for every country, so stations under different rules interoperate.
 COUNTRIES = {
-    "US": dict(name="United States (FCC Part 97)", short="FCC", classes=US_CLASSES, default="General",
-               emergency=["97.403", "97.405", "MARS", "INTL"]),
+    "US": dict(name="United States (FCC Part 97)", short="FCC", classes=US_CLASSES, default="General"),
     "CA": dict(name="Canada (ISED: Radiocommunication Regulations, RBR-4)", short="ISED", classes=CA_CLASSES,
-               default="Basic with Honours", emergency=["CA48", "INTL"]),
+               default="Basic with Honours"),
 }
 
 # What each country's rules say and what HF Courier does about it (shown in Settings > Rules...).
 RULES_TEXT = {
     "US": [
         ("Bandwidth - 97.307(f)", "HF data up to 2.8 kHz. HF Courier is 500 Hz wide."),
-        ("Data segments - 97.305", "Checked against your licence class before every transmission, using the "
-                                   "dial frequency and mode from flrig."),
+        ("Data segments - 97.305", "Outside your licence class's data segments, a reminder shows before "
+                                   "sending (Send anyway / Cancel)."),
         ("Automatic control - 97.221", "HF Courier doesn't guess whether you're at the station. What it does on its "
                                        "own (relaying, answering roll calls, Call Out timer) is set by you in "
                                        "Settings; automatic-control rules are the operator's responsibility."),
@@ -1010,7 +1030,7 @@ RULES_TEXT = {
                                 "separate ID (default every 10 min and at the end) is set in Settings."),
         ("No encryption - 97.113(a)(4)", "HF Courier never encrypts. What you send is your responsibility."),
         ("Public technique - 97.309(a)(4)", "PROTOCOL.md and the source code are included."),
-        ("Emergencies - 97.403 / 97.405", "EMERGENCY button, with a warning."),
+        ("EMERGENCY button", "Puts your station first in line to transmit."),
     ],
     "CA": [
         ("Bands and bandwidth - RBR-4 Schedule I", "No legal data sub-bands: any part of a band within its "
@@ -1025,7 +1045,7 @@ RULES_TEXT = {
         ("Codes and ciphers - Regs s.47", "Only codes that are not secret. HF Courier's codes are public "
                                           "(PROTOCOL.md)."),
         ("Emergencies - Regs s.48", "Emergency messages for a person, government or relief organization, "
-                                    "amateur stations only. EMERGENCY button, with a warning."),
+                                    "amateur stations only."),
     ],
 }
 
@@ -1101,8 +1121,21 @@ def ca_band_ok(cfg, lo, hi):
     for c in CA_60M_CHANNELS:
         if c - 0.0014 <= lo and hi <= c + 0.0014:
             return True, ""
-    return False, ("signal would be at %.4f-%.4f MHz, outside the Canadian amateur bands (RBR-4 Schedule I). "
-                   "Move the dial." % (lo, hi))
+    return False, ("signal would be at %.4f-%.4f MHz, outside the Canadian amateur bands" % (lo, hi))
+
+
+SEND_OK_HZ = 500.0      # a dial that moved less than this is still the same frequency
+
+
+def send_ok(cfg, dial_hz):
+    """2.0.8: did the operator answer Send anyway on this frequency? cfg["send_ok"] is the dial (Hz) it was
+    said on, or "unknown" when the dial couldn't be read. Never saved, never logged."""
+    v = cfg.get("send_ok")
+    if v is None:
+        return False
+    if v == "unknown" or dial_hz is None:
+        return v == "unknown" and dial_hz is None
+    return abs(float(v) - float(dial_hz)) < SEND_OK_HZ
 
 
 def rf_span(dial_hz, span=None):
@@ -1118,14 +1151,14 @@ def in_segments(lo, hi, segs):
 def tx_check(cfg, dial_hz, mode, attended=True, span=None):
     """Decide whether we may transmit. Returns (policy, reason):
        'ok'    - anything may be sent
-       'block' - nothing may be sent (wrong band/segment/mode for the licence)
+       'block' - wait for the operator: the friendly reminder shows, with Send anyway / Cancel
+    2.0.8: "Send anyway" (cfg["send_ok"], memory only) holds until the frequency changes. EMERGENCY has
+    nothing to do with it any more: it only puts the station first in line.
     HF Courier never decides whether the operator is at the station: what the station does on its
     own is set by the operator in Settings, and the operator is responsible for it."""
     if cfg.get("audio_mode") == "lan":
         return "ok", ""
-    if emergency_active(cfg):
-        # operator invoked an emergency provision (see EMERGENCY_BASES); band/segment and
-        # automatic-control limits are lifted. Station ID is still sent.
+    if send_ok(cfg, dial_hz):               # the operator said Send anyway on this frequency
         return "ok", ""
     if dial_hz is None:
         if cfg.get("freq_unknown") == "allow":
@@ -1143,8 +1176,8 @@ def tx_check(cfg, dial_hz, mode, attended=True, span=None):
         return "ok", ""
     cls = cfg.get("license_class", "General")
     if not in_segments(lo, hi, DATA_SEGMENTS.get(cls, DATA_SEGMENTS["General"])):
-        return "block", ("signal would be at %.4f-%.4f MHz, outside the RTTY/data segments for %s %s licensee "
-                         "(97.305). Move the dial." % (lo, hi, "an" if cls[0] in "AEIOU" else "a", cls))
+        return "block", ("signal would be at %.4f-%.4f MHz, outside the data segments for %s %s licensee"
+                          % (lo, hi, "an" if cls[0] in "AEIOU" else "a", cls))
     return "ok", ""
 
 
@@ -1155,26 +1188,10 @@ def plain_where(why):
 
 
 def tx_block_is_band(why):
-    """True when tx_check blocked for band/segment/licence privileges (not for the radio's mode
-    or an unknown frequency): then the operator is asked whether to go into EMERGENCY."""
+    """True when tx_check stopped for band/segment/licence privileges (not for the radio's mode
+    or an unknown frequency)."""
     w = str(why or "")
     return bool(w) and "mode; HF Courier needs" not in w and "can't read the dial frequency" not in w
-
-
-# Emergency provisions (shown in the EMERGENCY warning; nothing is chosen, recorded or saved).
-EMERGENCY_BASES = {
-    "97.403": ("FCC 47 CFR 97.403 - essential communication for the immediate safety of human life and "
-               "immediate protection of property, when normal communication systems are not available."),
-    "97.405": ("FCC 47 CFR 97.405 - this station is in distress (any means to attract attention, make known "
-               "its condition and location and obtain assistance), or is assisting a station in distress."),
-    "MARS": ("MARS - I hold a Military Auxiliary Radio System license and am operating on an assigned MARS "
-             "frequency under MARS (DoD) authority, not Part 97."),
-    "CA48": ("Canada: Radiocommunication Regulations s. 48 - I am passing messages about a real emergency on "
-             "behalf of a person, government or relief organization, to amateur stations only. (s. 48 permits "
-             "the traffic; it does not extend the RBR-4 bands - leaving the bands needs the distress basis.)"),
-    "INTL": ("Station in distress / safety of life, any country: ITU Radio Regulations No. 4.9 and the "
-             "equivalent provision of my country's rules (any means to attract attention and obtain help)."),
-}
 
 
 SHARE_FOLDERS = (("courier_dir", "HF Courier"), ("flamp_dir", "FLAMP"), ("flmsg_dir", "FLMSG"))
@@ -2244,7 +2261,7 @@ class Engine:
         if self.state == "connected":
             # 2.0.2: "have it?" no longer waits for an answer: a tiny HAVE frame goes out in the same
             # transmission as the file's first pieces. The peer answers only if it already has it.
-            sha = self._sha8(body)
+            sha = self._sha8(data)              # 2.0.8: the contents only, so a new name doesn't matter
             self._queue_msg(body)
             self.have_direct.append([sha, self.msgq[-1][0], os.path.basename(name), len(data), False])
             return
@@ -2787,6 +2804,10 @@ class Engine:
         return bool(self.msgq or self.cur or self.fwdq or self.ctrlq or self.state == "connecting"
                     or self.want_disc)
 
+    def cmd_prompt_again(self):
+        """2.0.8: the operator pressed something: if it can't go out yet, show the reminder again."""
+        self._prompted = {k for k in self._prompted if not k.startswith("block:")}
+
     def _prompt_once(self, key, ev, **kw):
         if key not in self._prompted:
             self._prompted.add(key)
@@ -3119,7 +3140,7 @@ class Engine:
             else:
                 self._queue_msg(self._routed_body(item), item)
         if big:
-            q = " ".join("%s:%s" % (i["oid"], self._sha8(self._routed_body(i))) for i in big)
+            q = " ".join(self._have_tok(i) for i in big)
             self._queue_msg(b"H" + ("? " + q).encode())     # 2.0.2: "?" (older versions read "HAVE?" the same)
             self.have_wait = dict(items=big, until=self.now_hint + HAVE_WAIT_S)
             self.emit("log", text="Asking %s HAVE? %s" % (self.peer, " ".join(i["oid"] for i in big)))
@@ -3348,15 +3369,18 @@ class Engine:
             try:
                 hj, rest = body[1:].split(b"\n", 1)
                 meta = json.loads(hj)
-                files, p = [], 0
+                files, p, had = [], 0, []
                 for f in meta.get("files", []):
+                    if f.get("have"):                     # 2.0.8: left out, because we have it already
+                        had.append((f["name"], self.have_contents(str(f["have"])) or f["name"]))
+                        continue
                     files.append((f["name"], rest[p:p + f["size"]]))
                     p += f["size"]
             except Exception:
                 self.emit("log", text="Received a damaged message")
                 return
             self.emit("message", src=src, via=via, subject=meta.get("subj", ""), text=meta.get("text", ""),
-                      files=files)
+                      files=files, had=had)
             return
         if body[:1] == b"T":
             self.emit("chat", src=src, text=body[1:].decode("utf-8", "replace"), via=via)
@@ -3365,11 +3389,14 @@ class Engine:
             name = body[2:2 + nl].decode("utf-8", "replace")
             if not via:                             # 2.0.1: remembered for HAVE? (contents only, not saved)
                 self.rx_fsha = getattr(self, "rx_fsha", set())
-                sha = self._sha8(body)
-                if sha in self.rx_fsha:             # 2.0.2: a small file can arrive whole before "have it" did
-                    self.emit("log", text="%s sent %s again - we already have it" % (src, name))
+                sha, old = self._sha8(body[2 + nl:]), self._sha8(body)     # old: what versions before 2.0.8 ask with
+                was = self.have_contents(sha)
+                if was is not None:                 # 2.0.2: a small file can arrive whole before "have it" did
+                    self.emit("log", text="%s sent %s - we already have it%s" % (
+                        src, name, "" if was in ("", name) else " (as %s)" % was))
+                    self.rx_fsha.add(old)
                     return
-                self.rx_fsha.add(sha)
+                self.rx_fsha |= {sha, old}
             self.emit("file", src=src, name=name, data=body[2 + nl:], via=via)
 
     # ---------------------------------------------------------- roll call
@@ -4417,9 +4444,82 @@ class Engine:
         self._resume_tick(now)
 
     # ---------------------------------------------------------- 1.9.9: HAVE? before files go out
+    def have_contents(self, sha):
+        """2.0.8: do we already have a file with exactly these contents, whatever its name? Returns its name
+        ("" = received this session), or None. Looks in the Received files folder, so it still knows after a
+        restart, and a file you deleted there can be sent to you again."""
+        d = str(self.cfg.get("rx_dir") or "")
+        cache = self._rx_sha = getattr(self, "_rx_sha", {})
+        try:
+            if d and os.path.isdir(d):
+                seen = set()
+                for e in os.scandir(d):
+                    if not e.is_file():
+                        continue
+                    st = e.stat()
+                    if st.st_size > HAVE_SCAN_MAX:
+                        continue
+                    k = (e.name, st.st_size, st.st_mtime)
+                    seen.add(k)
+                    if k not in cache:
+                        with open(e.path, "rb") as f:
+                            cache[k] = self._sha8(f.read())
+                for k in [k for k in cache if k not in seen]:
+                    del cache[k]
+                for k, v in cache.items():
+                    if v == sha:
+                        return k[0]
+        except OSError:
+            pass
+        return "" if sha in getattr(self, "rx_fsha", set()) else None
+
+    @staticmethod
+    def _file_parts(inner):
+        """[(name, contents)] of the files in a message body (M or F), [] if none."""
+        try:
+            if inner[:1] == b"F":
+                nl = inner[1]
+                return [(inner[2:2 + nl].decode("utf-8", "replace"), inner[2 + nl:])]
+            if inner[:1] == b"M":
+                hj, rest = inner[1:].split(b"\n", 1)
+                out, p = [], 0
+                for f in json.loads(hj).get("files", []):
+                    out.append((f["name"], rest[p:p + f["size"]]))
+                    p += f["size"]
+                return out
+        except Exception:
+            pass
+        return []
+
+    def _have_tok(self, it):
+        """One item of the HAVE? question: QID:sha8, and to its destination also the sha8 of each file's
+        contents (QID:sha8:c1+c2), so files it already has under another name can stay behind."""
+        t = "%s:%s" % (it["oid"], self._sha8(self._routed_body(it)))
+        if it["hdr"].get("dst") == self.peer:
+            fs = self._file_parts(it.get("inner", b""))[:8]
+            if fs:
+                t += ":" + "+".join(self._sha8(d) for _, d in fs)
+        return t
+
+    def _without_files(self, it, have):
+        """The routed body of a message with the files the destination already has left out. have = their
+        positions. The message, its text and its other files still go."""
+        inner = it["inner"]
+        hj, rest = inner[1:].split(b"\n", 1)
+        meta, keep, p = json.loads(hj), [], 0
+        for i, f in enumerate(meta.get("files", [])):
+            d = rest[p:p + f["size"]]
+            p += f["size"]
+            if i in have:
+                f["have"], f["size"] = self._sha8(d), 0
+            else:
+                keep.append(d)
+        slim = b"M" + json.dumps(meta, separators=(",", ":")).encode() + b"\n" + b"".join(keep)
+        return self._routed_body(dict(it, inner=slim))
+
     def _have_status(self, oid, sha):
         if oid.startswith("F-"):                    # 2.0.1: a file sent over a live link (by its contents)
-            return "HV" if sha in getattr(self, "rx_fsha", set()) else "NE"
+            return "HV" if self.have_contents(sha) is not None else "NE"
         if any(a.get("oid") == oid and str(a.get("status", "")).startswith("D2D") for a in self.archive):
             return "DL"
         if oid in self.rx_qids or any(i["oid"] == oid for i in self._all_items()):
@@ -4437,9 +4537,16 @@ class Engine:
         self.rx_expect = deque()
         for t in toks[:20]:
             oid, _, sha = t.partition(":")
+            sha, _, cont = sha.partition(":")
             st = self._have_status(oid, sha)
+            if st == "NE" and cont:                       # 2.0.8: some of its files are here already
+                have = [i for i, c in enumerate(cont.split("+")) if self.have_contents(c) is not None]
+                if have:
+                    st = "F" + "+".join(str(i) for i in have)
             out.append("%s %s" % (oid, st))
-            if (st == "NE" or st.startswith("P")) and not oid.startswith("F-"):
+            if st[0] == "F":
+                self.rx_expect.append("")                 # comes without those files: nothing to resume
+            elif (st == "NE" or st.startswith("P")) and not oid.startswith("F-"):
                 self.rx_expect.append("%s|%s" % (oid, sha))   # they come next, in this order
         if out:
             self._queue_msg(b"h" + " ".join(out).encode())
@@ -4453,6 +4560,22 @@ class Engine:
         if have:
             it["_have"] = have
         self._queue_msg(self._routed_body(it), it)
+
+    def _queue_slim(self, it, have, src):
+        """2.0.8: send a message without the files its destination already has."""
+        fs = self._file_parts(it["inner"])
+        have = {i for i in have if i < len(fs)}
+        if not have:
+            self._queue_item(it)
+            return
+        names = ", ".join(fs[i][0] for i in sorted(have))
+        self.emit("log", text="%s already has %s - not sending %s again" % (src, names, "it" if len(have) == 1 else "them"))
+        if it["inner"][:1] == b"F":                       # a file on its own: nothing else to deliver
+            body = b"M" + json.dumps(dict(subj="", text="", files=[dict(name=fs[0][0], size=0, have=self._sha8(fs[0][1]))]),
+                                     separators=(",", ":")).encode() + b"\n"
+            self._queue_msg(self._routed_body(dict(it, inner=body)), it)
+            return
+        self._queue_msg(self._without_files(it, have), it)
 
     def _on_havea(self, sha):
         """2.0.2: the peer already has a file we're sending it directly: stop sending it."""
@@ -4490,6 +4613,8 @@ class Engine:
                 saved += secs
                 skipped.append(dict(oid=it["oid"], desc=it["desc"], size=len(it.get("inner", b"")),
                                     why="%s %s" % (src, what)))
+            elif re.fullmatch(r"F\d+(\+\d+)*", a) and it.get("_direct") is None:
+                self._queue_slim(it, {int(x) for x in a[1:].split("+")}, src)
             elif a.startswith("P"):
                 have = _parse_byte_ranges(a[1:])
                 self.emit("log", text="%s already has part of %s - sending only the rest" % (src, it["oid"]))
@@ -4794,7 +4919,7 @@ class Engine:
                     self.links[(self.mycall, src)] = (rp, now)
                 self._peer_last = now
                 self.link_snr = f.snr
-                self.pending_ctrl = [(T_CONACK, ("%s>%s" % (self.mycall, src)).encode())]
+                self.pending_ctrl = [(T_CONACK, ("%s>%s%s" % (self.mycall, src, VER_TAG)).encode())]
                 self.reply_at = now + self.REPLY_DELAY
             return
         if t == T_BUSY and ok:
@@ -4838,6 +4963,8 @@ class Engine:
             self.oneway.pop(self.peer, None)
             self.dead.pop(tuple(sorted((self.mycall, self.peer))), None)
         self.await_until = None   # the peer took its turn
+        if t in (T_CONACK, T_DISC) and ok:
+            self._note_version(self.peer, ver_of_payload(f.payload))
         if t == T_CONACK and ok and self.state == "connecting":
             them = self.peer_report[0] if self.peer_report else f.snr      # 2.0.6: how it hears us
             self.tx_level = max(1, min(level_for_snr(them), HDR_SNR_CAP, self.max_level()))
@@ -4935,9 +5062,8 @@ class Engine:
             self.tx_level = max(1, self.tx_level - 1)
         elif t == T_HAVE and ok:
             sha = f.payload[:8].decode("ascii", "replace")
-            if sha in getattr(self, "rx_fsha", set()):
+            if self.have_contents(sha) is not None:
                 self._havea = [sha, 2]
-                self.reply_at = now + self.REPLY_DELAY
                 self.emit("log", text="%s is sending a file we already have - telling it to stop" % self.peer)
         elif t == T_HAVEA and ok:
             self._on_havea(f.payload[:8].decode("ascii", "replace"))
@@ -4951,13 +5077,13 @@ class Engine:
         elif t == T_DISC:
             if ok and b"|SB:" in f.payload:
                 try:
-                    secs = int(f.payload.split(b"|SB:", 1)[1][:6].decode("ascii", "replace"))
+                    secs = int(f.payload.split(b"|SB:", 1)[1].split(b"|")[0][:6].decode("ascii", "replace"))
                     self.emit("standby", call=self.peer, secs=max(0, min(3600, secs)))
                     self.emit("log", text="%s has more for us after its cooldown: stand by %s" % (self.peer, _mmss(secs)))
                 except ValueError:
                     pass
             if ok and b"|BIG:" in f.payload and self.cur is not None and self.cur.get("item") is not None:
-                kb = f.payload.split(b"|BIG:", 1)[1][:8].decode("ascii", "replace")
+                kb = f.payload.split(b"|BIG:", 1)[1].split(b"|")[0][:8].decode("ascii", "replace")
                 self.cur["item"]["refused"] = "%s refused it: over its %s KB file size limit" % (self.peer, kb)
                 self.emit("log", text="%s refused %s: over its %s KB limit" % (self.peer, self.cur["item"]["oid"], kb))
             self.pending_ctrl = [(T_DISCACK, ("%s>%s" % (self.mycall, self.peer)).encode())]
@@ -4966,7 +5092,9 @@ class Engine:
         elif t == T_DISCACK and self.state == "disconnecting":
             self._link_down("Disconnected")
             return
-        if t in (T_DATA, T_ACK, T_NAK, T_CONACK, T_DISC, T_POLL):
+        # 2.0.8: HAVE too. It comes just ahead of the file's first pieces, and answering it right away keyed
+        # us up on top of them: wait for the end of the transmission, like for any frame that has more behind it
+        if t in (T_DATA, T_ACK, T_NAK, T_CONACK, T_DISC, T_POLL) or (t == T_HAVE and self._havea):
             self.reply_at = now + (self.FOLLOW_WAIT if f.flags & F_FOLLOW else self.REPLY_DELAY)
         self.emit("status", **self.status())
 
@@ -5237,7 +5365,7 @@ class Engine:
         return True
 
     def cmd_js8_resend(self, now):
-        """The operator just answered Yes to EMERGENCY: send the JS8Call command that was refused
+        """The operator just answered Send anyway: send the JS8Call command that was refused
         (only if it was refused in the last 2 minutes)."""
         r = getattr(self, "_js8_refused", None)
         self._js8_refused = None
@@ -5854,7 +5982,7 @@ class Engine:
                 more = [i for i in self.fwdq if i.get("next") == self.peer and self._item_is_file(i)]
                 if more and self.limit_wait_s(now) > 0:
                     note = "SB:%d" % round(self.limit_wait_s(now))
-            fr.append((T_DISC, 1, 0, 0, 0, ("%s>%s%s" % (self.mycall, self.peer, ("|" + note) if note else "")).encode()))
+            fr.append((T_DISC, 1, 0, 0, 0, ("%s>%s%s%s" % (self.mycall, self.peer, ("|" + note) if note else "", VER_TAG)).encode()))
             self.state = "disconnecting"
             self.retries = 0
             self.await_kind = "disc"
@@ -6078,6 +6206,18 @@ class Engine:
             self.emit("ptt", on=True)
             return np.concatenate([audio, np.zeros(int(0.04 * FS), np.float32)])
         # we are NCS: all slots are over, send the list of who was logged
+        # 2.0.8: every check-in position has passed, nobody checked in and the channel stayed quiet:
+        # stop here. No waiting for heard lists nobody will send, no second round, nothing transmitted.
+        # Anything heard at all (two check-ins on top of each other) and it runs in full, as before.
+        me = getattr(self, "rc_main_end", None)
+        if (self.rc_active and me is not None and now >= me and self.rc_round == 0 and not self.rc_heard
+                and not self.rc_seen and self.ch_last_busy[2] < self.rc_t0):
+            self.rc_main_end = None
+            self.rc_active = False
+            self.nb = None
+            self.emit("log", text="Roll call: nobody checked in - ending it early")
+            self.emit("rollcall_done", heard={}, missing=list(self.rc_roster))
+            return None
         if self.rc_active and self.nb is None and now >= self.rc_until:
             self.rc_active = False
             calls = list(self.rc_heard.keys())
@@ -6333,6 +6473,27 @@ class Engine:
         self.emit("ptt", on=True)
         return np.concatenate(audio)
 
+    def cmd_note_version(self, call, ver):
+        if call and call != "N0CALL" and re.match(r"\d+\.\d+", ver or ""):
+            self._note_version(call, ver)
+
+    def _note_version(self, call, ver):
+        """2.0.8: one log line per station (until its version changes) when it runs another version than
+        ours. ver None = it didn't say, so it's older than 2.0.8."""
+        call = valid_call(call or "")
+        if not call or call == self.mycall:
+            return
+        said = self.ver_said = getattr(self, "ver_said", {})
+        if said.get(call) == (ver or "old"):
+            return
+        said[call] = ver or "old"
+        if ver is None:
+            self.emit("log", text="%s runs an older HF Courier (before 2.0.8); we run %s. Use the same version on "
+                                  "both if something doesn't work." % (call, ver_num(VERSION)))
+        elif ver_num(ver) != ver_num(VERSION):
+            self.emit("log", text="%s runs HF Courier %s; we run %s. Use the same version on both if something "
+                                  "doesn't work." % (call, ver_num(ver), ver_num(VERSION)))
+
     def _conreq(self):
         return (T_CONREQ, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode())
 
@@ -6405,6 +6566,8 @@ class Engine:
             self.rc_seen = set()
             self._nb_start(t0, groups, self.mycall, is_ncs=True)
             self.rc_until = t0 + groups * NB_GROUP + 1.0
+            self.rc_t0 = t0
+            self.rc_main_end = t0 + (groups // 2 if reports else groups) * NB_GROUP + 1.0
             self.rc_round = 0
             self.rc_count_before = 0
 
@@ -6422,7 +6585,7 @@ def new_cmds(words):
     return [OLD_CMDS.get(w, w) for w in words]
 
 
-YESNO_KEYS = ("show_tips", "wf_marks", "test_log", "wl_on", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
+YESNO_KEYS = ("show_tips", "upd_auto", "wf_marks", "test_log", "wl_on", "auto_checkin", "low_power", "rc_reports", "id_at_end", "js8_enabled", "auto_hfl", "js8_timing",
               "ask_callout_qsy", "callout_after_missed", "share_files", "auto_pickup",
               "js8_channels", "slow_pc", "fldigi_on", "flmsg_copy", "arbiter_on")
 
@@ -7530,9 +7693,9 @@ class AudioDriver(threading.Thread):
         if eng.policy:
             pol, why = eng.policy(time.monotonic())
             if pol == "block":
-                self.log("NOT TUNING: " + why)
                 self.tune_on = False
                 self.ui_q.put(("tune", dict(on=False)))
+                self.ui_q.put(("tx_blocked", dict(why=why, then="tune")))
                 return
         eng.tx_busy = True
         t = np.arange(self.rate // 2) / self.rate
@@ -7592,7 +7755,7 @@ class AudioDriver(threading.Thread):
         if eng.policy:
             pol, why = eng.policy(time.monotonic())
             if pol == "block":
-                self.log("NOT TRANSMITTING (%s): %s" % (what, why))
+                self.ui_q.put(("tx_blocked", dict(why=why, then="alc")))
                 return False
         try:
             if eng.channel_busy(2):
@@ -8038,6 +8201,11 @@ class NetAudioDriver(AudioDriver):
                 with self.blk:
                     self.heard_at[addr] = time.monotonic()
                     self.hello_ids.add(data[4:8])
+                try:                      # 2.0.8: the hello says which version it runs
+                    info = json.loads(data[8:].decode("utf-8", "replace"))
+                    self.cmd_q.put(("note_version", (str(info.get("call", ""))[:12], str(info.get("version", ""))[:16])))
+                except (ValueError, AttributeError):
+                    pass
                 continue
             if len(data) < 12 or data[:4] != NET_MAGIC:
                 continue
@@ -8299,7 +8467,7 @@ CFG_PATH = os.path.join(os.path.expanduser("~"), ".hfcourier.json")
 OLD_CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")   # 2.0.0: HFLink is now HF Courier
 DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
                 js8_channels=False, slow_pc=False, theme="Olive drab",
-                retries=3, partial_hours=48, wf_smooth="Medium", wf_marks=True, test_log=False, ask_long_min=8, show_tips=True,
+                retries=3, partial_hours=48, wf_smooth="Medium", wf_marks=True, test_log=False, ask_long_min=8, show_tips=True, upd_auto=True,
                 lim_snr=-5.0, lim_path_snr=-3.0, lim_time_min=7.0, lim_size_kb=5.0, lim_cool_min=5.0, lim_duty=50.0, fldigi_on=False, fldigi_host="127.0.0.1",
                 fldigi_port=7362, flmsg_path="", flmsg_copy=False,
                 low_power=False, auto_setup_done=False,
@@ -8332,7 +8500,8 @@ def load_cfg():
             cfg.update(json.load(f))
     except Exception:
         pass
-    cfg["emergency_until"] = 0      # an emergency override never survives a restart: re-acknowledge
+    cfg["emergency_until"] = 0      # EMERGENCY never survives a restart
+    cfg.pop("send_ok", None)
     if cfg.get("ptt") == "flrig" and not cfg.get("ptt_v2"):   # older versions: switch to auto (still flrig)
         cfg["ptt"] = "auto"
     cfg["ptt_v2"] = True
@@ -8369,7 +8538,7 @@ def _wl_migrate(cfg):
 
 
 def save_cfg(cfg):
-    out = {k: v for k, v in cfg.items() if k not in ("emergency_until", "emergency_basis")}   # memory only
+    out = {k: v for k, v in cfg.items() if k not in ("emergency_until", "emergency_basis", "send_ok")}   # memory only
     with open(CFG_PATH, "w") as f:
         json.dump(out, f, indent=2)
 
@@ -8393,9 +8562,8 @@ TIPS = {
              "answer.",
              "Through JS8Call when it's open (HC30, answers HC31), so a weak station can still be found. "
              "Otherwise on HF Courier's own signal."),
-    "EMERGENCY": ("For real emergencies only. Lifts HF Courier's band limits until you end it or restart HF Courier. "
-                  "Nothing is saved.",
-                  "Applies to HF Courier's own signals and to what HF Courier sends through JS8Call."),
+    "EMERGENCY": ("Puts your station first in line to transmit. It still waits for whoever is sending now to finish. "
+                  "Stays on until you turn it off or restart HF Courier.", ""),
     "Forms": ("FLMSG forms you've received. Open one in FLMSG.", ""),
     "Network": ("ON: your station relays and answers for others automatically. OFF: nothing goes out unless "
                 "you press something.",
@@ -8410,6 +8578,8 @@ TIPS = {
                "narrow filters.", ""),
     "Low power": ("For slow computers: waterfall off, simpler pop-up windows, fewer screen updates. Everything on "
                   "the air still works.", ""),
+    "Updates": ("Looks on the internet for a newer HF Courier. If there is one, it asks before installing it and "
+                "restarting.", "Uses the internet only, never the radio."),
     "TX drive": ("Audio level going to the radio, remembered per band. Set it so the ALC barely moves.", ""),
     "Tune": ("Sends a steady tone so you can set your power. Press again to stop.", "HF Courier's own tone."),
     "Shared files": ("Choose which files other stations can ask you for (Get file): from your HF Courier, "
@@ -8460,7 +8630,7 @@ TIPS = {
                 "HF Courier's network."),
     "Partial files": ("Files you've only got part of. Get just the missing blocks.", ""),
 }
-TIP_NOTE = "Everything sent through JS8Call is checked against your band privileges first."
+TIP_NOTE = ""
 
 
 DATA_MODES = ("DATA", "PKT", "DIG", "USB-D", "D-U", "USBD", "RTTY-R")   # 1.9.17: data / digital modes
@@ -8479,6 +8649,8 @@ def tip_key(text):
             return k
     if s in ("Connect", "Disconnect"):
         return "Connect"
+    if s in ("Update available", "Updating"):
+        return "Updates"
     return s if s in TIPS else None
 
 
@@ -8978,8 +9150,11 @@ class App:
         if not sim_locked(self.cfg):        # 2.0.1: wider by the radio column, so the waterfall keeps its width
             base = min(base + RADIO_COL_W + 8, max(base, sw - 40))
         sh = self.root.winfo_screenheight()          # 2.0.4: fit smaller screens (taskbar included)
-        hh = max(560, min(760, sh - 90))
+        hh = max(560, min(860, sh - 90))         # 2.0.7: up to 860 (was 760: the log had no room)
+        if self.kit is not None and (sw < 1200 or sh < 800):   # 2.0.7: small or short screens: 10% smaller
+            _ctk.set_widget_scaling(0.9)
         self._short = sh < 860                     # short screen: shorter Stations heard, so the log shows
+        self._start_w = min(base, sw)
         self.root.geometry("%dx%d+%d+0" % (min(base, sw), hh, max(0, (sw - min(base, sw)) // 2)))
         self._style()
         self.root.minsize(min(900, sw - 20), min(620, hh))
@@ -9001,22 +9176,11 @@ class App:
             save_cfg(self.cfg)
         self._start()
         self.root.after(2500, self._make_shortcut)
+        self.root.after(60000, self._upd_tick)
         if self.cfg.get("low_power"):
             self.wf_c.create_text(10, 50, anchor="w", fill=DIM, font=("Segoe UI", 10),
                                   text="Waterfall off (Low power mode)")
         self._lan_look()
-        lic_key = "%s|%s" % (self.cfg.get("call"), country(self.cfg))
-        if (canadian_call(self.cfg.get("call")) != is_canada(self.cfg) and self.cfg.get("call") != "N0CALL"
-                and self.cfg.get("lic_ok") != lic_key):
-            self.root.after(1200, lambda: self._ask(
-                "lic", "Check your licence setting",
-                "Your callsign %s looks %s, but Settings > Country rules is '%s'.\n\nHF Courier applies %s rules from "
-                "that setting. If you're operating under the other country's licence (for example under a "
-                "reciprocal agreement), this is fine; otherwise please correct it." % (
-                    self.cfg.get("call"), "Canadian" if canadian_call(self.cfg.get("call")) else "US",
-                    COUNTRIES[country(self.cfg)]["name"], "Canadian (ISED)" if is_canada(self.cfg) else "US (FCC)"),
-                [("Open Settings", self.settings),
-                 ("It's correct", lambda: (self.cfg.__setitem__("lic_ok", lic_key), save_cfg(self.cfg)))]))
         if self.cfg.get("audio_mode") == "lan" and "--setup-ptt" not in sys.argv:
             self.root.after(800, lambda: self._ask(
                 "lan", "LAN test mode is on",
@@ -9198,6 +9362,9 @@ class App:
         self.drive_s.pack(side="left", padx=8)
         self.drive_l = lab(dr, "", color=P["text"], width=48)
         self.drive_l.pack(side="left")
+        self.upd_b = btn(dr, "Updates", self.check_updates)      # 2.0.8
+        self.upd_b.pack(side="right", padx=(6, 2))
+        self._upd_look()
         self.tune_b = btn(dr, "Tune", self.tune)
         self.tune_b.pack(side="left", padx=(8, 6))
         lab(dr, "Tune sends a steady tone: set the drive so ALC barely moves (or let Auto ALC adjust do it).",
@@ -9234,25 +9401,31 @@ class App:
         for tag, col in (("me", P["accent"]), ("peer", P["accent2"]), ("sys", P["muted"]), ("err", P["emerg"]), ("ok", P["text"])):
             self.chat.tag_config(tag, foreground=col)
 
-        self.msg_e = k.entry(bot, "", 110)
+        # 2.0.7: the file buttons sit in their own group, so they can go on a second line (_wrap_files)
+        row1 = k.clear(bot)
+        files = k.clear(bot)
+        self._bot_rows, self._bot_wrapped = (row1, files), None
+        self.msg_e = k.entry(row1, "", 110)
         self.msg_e.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.msg_e.bind("<Return>", lambda e: self.send())
-        btn(bot, "Send", self.send, "accent").pack(side="left", padx=(0, 4))
-        btn(bot, "New Message / Attach", self.compose).pack(side="left", padx=(0, 4))
-        btn(bot, "Broadcast", self.broadcast).pack(side="left", padx=(0, 4))
-        btn(bot, "JS8 relay...", lambda: self.js8_relay_dialog(
+        btn(row1, "Send", self.send, "accent").pack(side="left", padx=(0, 4))
+        btn(row1, "New Message / Attach", self.compose).pack(side="left", padx=(0, 4))
+        btn(row1, "Broadcast", self.broadcast).pack(side="left", padx=(0, 4))
+        btn(row1, "JS8 relay...", lambda: self.js8_relay_dialog(
             valid_call(self.call_e.get()) or "", self.msg_e.get().strip())).pack(side="left", padx=(0, 4))
-        btn(bot, "QSY TO ?", self.meet).pack(side="left", padx=(0, 4))
-        btn(bot, "Received files", self.open_rx_dir).pack(side="left", padx=(8, 4))
-        btn(bot, "Shared files", self.shared_window).pack(side="left", padx=(0, 4))
-        btn(bot, "Get file...", self.get_file).pack(side="left", padx=(0, 4))
-        self.outbox_b = btn(bot, "Outbox (0)", self.outbox_window)
+        btn(row1, "QSY TO ?", self.meet).pack(side="left", padx=(0, 4))
+        btn(files, "Received files", self.open_rx_dir).pack(side="left", padx=(0, 4))
+        btn(files, "Shared files", self.shared_window).pack(side="left", padx=(0, 4))
+        btn(files, "Get file...", self.get_file).pack(side="left", padx=(0, 4))
+        self.outbox_b = btn(files, "Outbox (0)", self.outbox_window)
         self.outbox_b.pack(side="left", padx=(0, 4))
-        self.fwd_b = btn(bot, "Forward 0", self._fwd_click)
+        self.fwd_b = btn(files, "Forward 0", self._fwd_click)
         self.fwd_b.pack(side="left", padx=(0, 4))
         self.fwd_b.configure(fg=DIM)
-        self.part_b = btn(bot, "Partial files", self.partials_window)
+        self.part_b = btn(files, "Partial files", self.partials_window)
         self.part_b.pack(side="left")
+        self._wrap_files()
+        self.root.bind("<Configure>", self._wrap_files, add="+")
 
         lf = k.clear(right)
         lf.pack(fill="x", padx=14, pady=(12, 4))
@@ -9263,34 +9436,63 @@ class App:
         btn(lf, "Import CSV", self.import_csv).pack(side="right")
         self._list_values()
         self.heard = KitList(k, right)
+        self.heard.box.configure(corner_radius=3)       # 2.0.7: less empty edge, more stations
         self.heard.box.configure(height=110 if getattr(self, "_short", False) else 200)
         self.heard.pack(fill="x", padx=14, pady=(0, 6))
         self.heard.bind("<Double-Button-1>", self._pick_heard)
         rb = k.clear(right)
         rb.pack(fill="x", padx=14)
-        btn(rb, "Forget selected", self._forget).pack(side="left", padx=(0, 6))
-        btn(rb, "Move up", lambda: self._move(-1)).pack(side="left", padx=(0, 6))
+        btn(rb, "Forget selected", self._forget).pack(side="left", padx=(0, 4))
+        btn(rb, "Move up", lambda: self._move(-1)).pack(side="left", padx=(0, 4))
         btn(rb, "Move down", lambda: self._move(1)).pack(side="left")
         lh = k.clear(right)
         lh.pack(fill="x", padx=14, pady=(10, 4))
         lab(lh, "Log", False, bold=True).pack(side="left")
         btn(lh, "Report a problem", self.report_problem).pack(side="right")
-        self.log_t = k.textbox(right, 120)
+        # 2.0.7: a very short screen gets a shorter log, so Stations heard still shows
+        self.log_t = k.textbox(right, 70 if self.root.winfo_screenheight() < 800 else 120)
         self.log_t.configure(state="disabled", text_color=P["muted"])
-        if getattr(self, "_short", False):
-            # 2.0.4: short screen - the log is packed first (from the bottom) so it always has room,
-            # and Stations heard gets what's left
-            self.log_t.pack(side="bottom", fill="x", padx=14, pady=(0, 14), before=lf)
-            lh.pack_forget()
-            lh.pack(side="bottom", fill="x", padx=14, pady=(6, 4), before=lf)
-            rb.pack_forget()
-            rb.pack(side="bottom", fill="x", padx=14, before=lf)
-            self.heard.pack_forget()
-            self.heard.pack(fill="both", expand=True, padx=14, pady=(0, 6))
-        else:
-            self.log_t.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        # 2.0.4 (2.0.7: on every screen, not only short ones): the log is packed first, from the
+        # bottom, so it always has room, and Stations heard gets what's left
+        self.log_t.pack(side="bottom", fill="x", padx=14, pady=(0, 14), before=lf)
+        lh.pack_forget()
+        lh.pack(side="bottom", fill="x", padx=14, pady=(6, 4), before=lf)
+        rb.pack_forget()
+        rb.pack(side="bottom", fill="x", padx=14, before=lf)
+        self.heard.pack_forget()
+        self.heard.pack(fill="both", expand=True, padx=14, pady=(0, 6))
         self.heard_calls = getattr(self, "heard_calls", {})
         self._draw_roster()
+
+    def _wrap_files(self, ev=None):
+        """2.0.7: the file buttons go beside the message box when the window is wide enough, and on a
+        second line when it isn't (before, Outbox, Forward and Partial files were cut off)."""
+        if ev is not None and ev.widget is not self.root:
+            return
+        try:
+            row1, files = self._bot_rows
+            self.root.update_idletasks() if ev is None else None
+            width = self.root.winfo_width()
+            if width < 300:                          # not on the screen yet
+                width = self._start_w
+            # 170: window edges, and room for longer names such as "Outbox (3, 1 held)"
+            need = row1.winfo_reqwidth() + files.winfo_reqwidth() + 170
+            if self._bot_wrapped:
+                need += 30                           # don't flip back and forth at the edge
+            wrap = width < need
+            if wrap == self._bot_wrapped:
+                return
+            self._bot_wrapped = wrap
+            row1.pack_forget()
+            files.pack_forget()
+            if wrap:
+                files.pack(side="bottom", anchor="w", pady=(6, 0))
+                row1.pack(side="top", fill="x")
+            else:
+                files.pack(side="right", padx=(8, 0))
+                row1.pack(side="left", fill="x", expand=True)
+        except Exception:
+            pass
 
     def _build(self):
         tk, ttk = self.tk, self.ttk
@@ -9391,6 +9593,11 @@ class App:
         self.drive_s.pack(side="left", padx=4)
         self.drive_l = ttk.Label(dr, text="", width=5)
         self.drive_l.pack(side="left")
+        self.upd_b = tk.Button(dr, text="Updates", command=self.check_updates, relief="flat", bd=0, padx=10,
+                               font=("Segoe UI", 9, "bold"), bg=PANEL, fg=FG,
+                               activebackground=_cur_pal["HOVER"], activeforeground=FG)
+        self.upd_b.pack(side="right", padx=(6, 2))
+        self._upd_look()
         self.tune_b = tk.Button(dr, text="Tune", command=self.tune, relief="flat", bd=0, padx=10,
                                 font=("Segoe UI", 9, "bold"), bg=PANEL, fg=FG,
                                 activebackground=_cur_pal["HOVER"], activeforeground=FG)
@@ -9489,6 +9696,8 @@ class App:
 
     # ---------------------------------------------------------- helpers
     def cmd(self, name, *args):
+        if name not in ("prompt_again", "js8_resend"):
+            self.cmd_q.put(("prompt_again", ()))
         self.cmd_q.put((name, args))
 
     NOFILE_PREFIX = ("NOT TRANSMITTING", "Transmit blocked", "Can't transmit")
@@ -10008,10 +10217,10 @@ class App:
     def _emg_look(self):
         if emergency_active(self.cfg):
             if float(self.cfg["emergency_until"]) == -1:
-                self.emg_l.configure(text=" EMERGENCY OVERRIDE - until you end it ")
+                self.emg_l.configure(text=" EMERGENCY - first in line to transmit, until you end it ")
             else:
                 left = float(self.cfg["emergency_until"]) - time.time()
-                self.emg_l.configure(text=" EMERGENCY OVERRIDE - %d:%02d left " % (left // 60, left % 60))
+                self.emg_l.configure(text=" EMERGENCY - first in line to transmit, %d:%02d left " % (left // 60, left % 60))
             if not self.emg_l.winfo_ismapped():
                 self.emg_l.pack(fill="x", pady=(0, 3))
             self.emg_b.configure(text="END EMERGENCY", bg=RED, fg="white")
@@ -10039,46 +10248,43 @@ class App:
             ttk.Label(f, text=what, wraplength=640, justify="left").pack(anchor="w", padx=(12, 0))
         ttk.Button(f, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
 
-    def _emergency_go(self, js8=False):
-        """Yes to 'go into EMERGENCY mode?': on at once, until the operator ends it. In memory only.
-        HF Courier's own waiting traffic goes by itself; a refused JS8Call command is sent now."""
-        self.cfg["emergency_until"] = -1
-        self._emg_look()
-        if js8:
+    def _send_anyway(self, kw):
+        """2.0.8: Send anyway on the reminder. Quiet until the frequency changes; memory only. What was
+        waiting goes by itself; a held JS8Call command, Tune or Auto ALC adjust starts now."""
+        d = getattr(self, "driver", None)
+        dial = getattr(d, "dial", None)
+        self.cfg["send_ok"] = float(dial) if dial else "unknown"
+        if kw.get("js8"):
             self.cmd("js8_resend", time.monotonic())
+        if d is not None and kw.get("then") == "tune":
+            d.tune(True)
+        elif d is not None and kw.get("then") == "alc":
+            d.start_job("alc")
 
     def emergency(self):
-        """EMERGENCY override (1.9.10): a warning, then go. Kept in memory only - nothing is written to
-        any file (no log, not in the settings file, not in a problem report)."""
+        """EMERGENCY: first in line to transmit. In memory only - nothing is written to any file (no log,
+        not in the settings file, not in a problem report)."""
         tk, ttk = self.tk, self.ttk
         if emergency_active(self.cfg):
             self.cfg["emergency_until"] = 0
             self._emg_look()
             return
         win = tk.Toplevel(self.root)
-        win.title("Emergency traffic override")
+        win.title("EMERGENCY")
         win.configure(bg=BG)
         win.transient(self.root)
         win.grab_set()
         f = ttk.Frame(win, padding=14)
         f.pack(fill="both", expand=True)
-        tk.Label(f, text="WARNING", bg=BG, fg=RED, font=("Segoe UI", 14, "bold")).pack(anchor="w")
-        provs = "\n".join("  - " + EMERGENCY_BASES[k] for k in COUNTRIES[country(self.cfg)]["emergency"])
-        ttk.Label(f, wraplength=640, justify="left", text=(
-            "This lifts HF Courier's limits on band segments, license-class privileges and unattended operation. "
-            "Transmitting outside your privileges is against %s, the ITU Radio Regulations and other countries' "
-            "rules, unless an emergency provision truly applies to you right now:\n\n%s\n\n"
-            "These cover real emergencies only, not drills, nets or exercises. Use normal frequencies and "
-            "privileges first whenever they work. Station identification is still sent." % (
-                "FCC Part 97" if not is_canada(self.cfg) else "the Canadian Radiocommunication Regulations and RBR-4",
-                provs))).pack(anchor="w", pady=(4, 10))
+        tk.Label(f, text="EMERGENCY puts you first in line to transmit.", bg=BG, fg=RED,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        ttk.Label(f, text="Use it for emergency traffic.").pack(anchor="w", pady=(4, 10))
         row = ttk.Frame(f)
         row.pack(anchor="w", pady=(4, 2))
-        ttk.Label(row, text="Override for").pack(side="left")
-        dur = tk.StringVar(value="30 min")
-        ttk.Combobox(row, textvariable=dur, values=["15 min", "30 min", "60 min", "120 min", "until I end it"],
-                     width=14, state="readonly").pack(side="left", padx=4)
-        ttk.Label(row, text="(timed overrides end by themselves; any can be ended sooner)").pack(side="left")
+        ttk.Label(row, text="Keep it on for").pack(side="left")
+        dur = tk.StringVar(value="until I end it")
+        ttk.Combobox(row, textvariable=dur, values=["until I end it", "15 min", "30 min", "60 min", "120 min"],
+                     width=14, state="readonly").pack(side="left", padx=6)
 
         def go():
             if dur.get().startswith("until"):
@@ -10232,7 +10438,8 @@ class App:
             hide()
             try:
                 tw = self.tk.Toplevel(self.root)
-                tw.wm_overrideredirect(True)
+                tw.withdraw()                    # 2.0.8: hidden until it's in place (it flashed at the
+                tw.wm_overrideredirect(True)     # top left of the screen on Linux)
                 tw.attributes("-topmost", True)
                 fr = self.tk.Frame(tw, bg=PANEL, highlightthickness=1, highlightbackground=DIM, padx=9, pady=6)
                 fr.pack()
@@ -10248,6 +10455,7 @@ class App:
                 if y + tw.winfo_reqheight() > tw.winfo_screenheight():
                     y = w.winfo_rooty() - tw.winfo_reqheight() - 4
                 tw.geometry("+%d+%d" % (x, y))
+                tw.deiconify()
                 state["win"] = tw
             except Exception:
                 pass
@@ -11045,6 +11253,29 @@ class App:
         regs = sorted({d.get("region") for d in g if d.get("region")})
         self.write("Imported %d stations from %s (%d regions)" % (len(g), os.path.basename(p), len(regs)), "ok")
 
+    def remove_roster(self, done=None):
+        """2.0.8: forget the imported roster (Settings > Network). Stations heard stay."""
+        n = len(self.cfg.get("group") or [])
+        if not n:
+            self.write("No roster is loaded.", "sys")
+            return
+
+        def go():
+            self.cfg["group"] = []
+            self.cfg["rc_list"] = "Heard stations"
+            save_cfg(self.cfg)
+            self._list_values()
+            self.list_v.set("Heard stations")
+            self._list_changed()
+            self.write("Roster removed (%d stations). Stations heard are kept.%s" % (
+                n, " Your white list is on and now allows only the callsigns you typed in Settings > Network."
+                if self.cfg.get("wl_on") else ""), "ok")
+            if done:
+                done()
+        self._ask("rmroster", "Remove roster?", "Remove the imported roster (%d stations) from HF Courier? Your CSV "
+                                                "file isn't touched, so you can import it again." % n,
+                  [("Remove", go), ("Cancel", None)])
+
     # ---------------------------------------------------------- network
     def _net_look(self):
         on = bool(self.cfg.get("network", False))
@@ -11231,6 +11462,8 @@ class App:
     def _on_freq(self, hz, mode):
         """Dial reading from flrig (every 2 s): band for Stations heard, and after a move,
         ask whether to Call Out."""
+        if self.cfg.get("send_ok") is not None and not send_ok(self.cfg, hz):
+            self.cfg.pop("send_ok", None)              # 2.0.8: new frequency: the reminder may show again
         self.freq_l.configure(text="%.3f kHz  %s" % (hz / 1000, mode))
         b = band_of(hz)
         if b and self.engine is not None and b != self.engine.band:
@@ -12127,21 +12360,21 @@ class App:
                 elif ev == "partial_waiting":
                     self.write("Part of %s is still missing. Partial files > Get missing blocks when you're "
                                "ready (Network is OFF, so HF Courier won't ask by itself)." % kw["name"], "sys")
+                elif ev == "upd_found":
+                    self._upd_found(kw)
+                elif ev == "upd_ready":
+                    self._upd_ready(kw)
                 elif ev == "tx_blocked":
+                    # 2.0.8: a friendly reminder. The operator decides, and EMERGENCY isn't needed to send.
                     why = kw["why"]
+                    go = ("Send anyway", lambda kw=dict(kw): self._send_anyway(kw))
                     if tx_block_is_band(why):
-                        # 1.9.12: out of band privileges: one question. Yes = EMERGENCY on right away
-                        # (until the operator ends it) and the traffic goes, with no second click.
-                        self._ask("blocked", "Outside your band privileges",
-                                  "You are about to transmit outside your band privileges.%s\n\n"
-                                  "Do you wish to go into EMERGENCY mode?\n\n"
-                                  "(EMERGENCY stays on until you press END EMERGENCY.)" % plain_where(why),
-                                  [("Yes", lambda j=bool(kw.get("js8")): self._emergency_go(j)), ("No", None)])
+                        self._ask("blocked", "Friendly reminder",
+                                  "This frequency is outside your band privileges.%s" % plain_where(why),
+                                  [go, ("Cancel", None)])
                     else:
-                        self._ask("blocked", "Can't transmit",
-                                  "HF Courier has traffic to send but is not allowed to transmit:\n\n%s" % why,
-                                  [("Open Settings", self.settings), ("EMERGENCY...", self.emergency),
-                                   ("OK", None)])
+                        self._ask("blocked", "Friendly reminder", why[:1].upper() + why[1:] + ".",
+                                  [go, ("Open Settings", self.settings), ("Cancel", None)])
                 elif ev == "busy_wait":
                     self._ask("busy", "Channel busy",
                               "The frequency has been busy for %d seconds and your traffic is waiting.\n\n"
@@ -12276,6 +12509,8 @@ class App:
         if kw.get("text"):
             for line in kw["text"].splitlines() or [""]:
                 self.write("    " + line, "peer")
+        for name, was in kw.get("had") or []:
+            self.write("    attachment: %s - you already have it%s" % (name, "" if was == name else " (as %s)" % was), "ok")
         for name, data in kw.get("files", []):
             p = self._store(name, data)
             self.write("    attachment: %s (%s) saved to %s" % (name, _size(len(data)), p), "ok")
@@ -12466,6 +12701,7 @@ class App:
         self._stop_driver()
         win = tk.Toplevel(self.root)
         win.title("Settings")
+        self._settings_win = win
         win.configure(bg=BG)
         win.transient(self.root)
         rate = int(self.cfg.get("rate", 48000))
@@ -12550,6 +12786,7 @@ class App:
             "wf_smooth": ("Waterfall smoothing", "combo", ["Off", "Low", "Medium", "High"]),
             "wf_marks": ("Waterfall markers (scale, channels, callsigns, TX)", "combo", yesno),
             "show_tips": ("Show tooltips", "check", None),
+            "upd_auto": ("Check for updates every 8 hours", "check", None),
             "test_log": ("On-air test log (signal reports and timing for testing; no message contents)", "check", None),
             "courier_dir": ("HF Courier folder (your own files to share; blank = HFCourier/files)", "dir", None),
             "flamp_dir": ("FLAMP folder (where FLAMP saves the files it receives)", "dir", None),
@@ -12565,7 +12802,7 @@ class App:
         }
         tabs = [
             ("Station", ["call", "country", "license_class", "rx_dir", "wf_smooth", "wf_marks", "show_tips", "theme",
-                         "test_log"]),
+                         "test_log", "upd_auto"]),
             ("Radio & Audio", ["audio_mode", "in_dev", "out_dev", "rate", "ptt", "flrig_host", "flrig_port",
                                "port", "txdelay", "freq_unknown"]),
             ("JS8Call", ["js8_enabled", "js8_groups", "js8_port"]),
@@ -12603,6 +12840,24 @@ class App:
             nb.add(fr, text=title)
             for i, k in enumerate(keys):
                 rows.append((fr, i, k) + rowdef[k])
+            if title == "Network":
+                ttk.Label(fr, text="Group roster").grid(row=len(keys), column=0, sticky="w", pady=(10, 3))
+                rf = ttk.Frame(fr)
+                rf.grid(row=len(keys), column=1, sticky="w", pady=(10, 3))
+                rl = ttk.Label(rf)
+                rb_ = ttk.Button(rf, text="Remove roster", command=lambda: self.remove_roster(roster_look))
+
+                def roster_look(rl=rl, rb_=rb_):
+                    n_ = len(self.cfg.get("group") or [])
+                    try:
+                        rl.configure(text="%d stations" % n_ if n_ else "none loaded (Import CSV on the main window)")
+                        rb_.pack_forget()
+                        if n_:
+                            rb_.pack(side="left", padx=10)
+                    except tk.TclError:
+                        pass                       # Settings was closed meanwhile
+                rl.pack(side="left")
+                roster_look()
             if title == "Limits":
                 ttk.Label(fr, text=lim_note, style="Dim.TLabel", wraplength=560, justify="left").grid(
                     row=len(keys), column=0, columnspan=2, sticky="w", pady=(10, 0))
@@ -12798,15 +13053,16 @@ class App:
 
         def update():
             win.destroy()
+            self._restart()                      # Settings had stopped the radio side
             self.install_update()
         if not sim:
-            ttk.Button(bf, text="Install update...", command=update).pack(side="left", padx=6)
+            ttk.Button(bf, text="Install from a zip...", command=update).pack(side="left", padx=6)
         ttk.Button(bf, text="Save", command=lambda: close(True)).pack(side="right")
         ttk.Button(bf, text="Cancel", command=lambda: close(False)).pack(side="right", padx=4)
         win.protocol("WM_DELETE_WINDOW", lambda: close(False))
 
     # ---------------------------------------------------------- 1.9.9: Report a problem
-    REPORT_DROP_KEYS = ("roster", "group", "wl_extra", "heard_seed", "rc_list", "emergency_until", "emergency_basis")
+    REPORT_DROP_KEYS = ("roster", "group", "wl_extra", "heard_seed", "rc_list", "emergency_until", "emergency_basis", "send_ok")
     REPORT_MSG_KEEP = ("***", "check-in", "ROLL CALL", "Roll call", "Call Out", "Path to", "Could not", "HELD",
                        "Delivered", "Handed", "Not sent", "Transmit", "Channel", "Switched", "fldigi", "Suggested",
                        "No known path", "Gave up", "Problem report", "Settings")
@@ -12932,67 +13188,172 @@ class App:
             pass
 
     # ---------------------------------------------------------- updates
+    UPD_EVERY_S = 8 * 3600
+
+    def _upd_look(self):
+        """The Updates button: plain, or in colour and "Update available"."""
+        b = getattr(self, "upd_b", None)
+        if b is None:
+            return
+        new = str(self.cfg.get("upd_seen") or "")
+        avail = bool(new) and ver_key(new) > ver_key(VERSION)
+        text = "Updating..." if getattr(self, "_upd_busy", False) else "Update available" if avail else "Updates"
+        try:
+            b.configure(text=text, bg=ACC if avail else PANEL, fg=BG if avail else FG)
+        except Exception:
+            pass
+
+    def _upd_quiet(self):
+        """True when HF Courier has nothing under way: safe to check, or to restart."""
+        e = self.engine
+        d = self.driver
+        w = getattr(self, "_settings_win", None)
+        if w is not None and w.winfo_exists():
+            return False
+        return e is None or (e.state == "idle" and not e.tx_busy and not e.rc_active and not e.rc_pending
+                             and e.nb is None and e.fill is None and e.fill_tx is None and e.offer_tx is None
+                             and e.checkin_at is None and not e.ctrlq
+                             and not (d is not None and (d.tune_on or d.job)))
+
+    def _upd_tick(self):
+        """Once a minute: is the 8-hour check due? Never while linked, sending or in a roll call."""
+        try:
+            if (self.cfg.get("upd_auto", True) and not sim_locked(self.cfg) and not getattr(self, "_upd_busy", False)
+                    and abs(time.time() - float(self.cfg.get("upd_last", 0) or 0)) >= self.UPD_EVERY_S
+                    and self._upd_quiet()):
+                self.check_updates(quiet=True)
+        except Exception:
+            pass
+        self.root.after(60000, self._upd_tick)
+
+    def check_updates(self, quiet=False):
+        """2.0.8: the Updates button (or the 8-hour check, quiet=True: no window, only the button and a log
+        line). The internet part runs in the background, away from the audio."""
+        if sim_locked(self.cfg) or getattr(self, "_upd_busy", False):
+            return
+        if getattr(self, "_upd_checking", False):
+            self._upd_quietly = self._upd_quietly and quiet
+            return
+        self._upd_checking, self._upd_quietly = True, quiet
+        if not quiet:
+            self.log("Checking for updates...")
+
+        def run():
+            try:
+                r = dict(new=updater.latest())
+            except Exception as e:
+                r = dict(err=str(e) or type(e).__name__)
+            self.ui_q.put(("upd_found", r))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _upd_found(self, r):
+        self._upd_checking = False
+        quiet = self._upd_quietly
+        # no internet: the automatic check tries again in an hour instead of 8
+        self.cfg["upd_last"] = time.time() - (self.UPD_EVERY_S - 3600 if r.get("err") else 0)
+        new = r.get("new")
+        if new:
+            self.cfg["upd_seen"] = new["version"]
+        save_cfg(self.cfg)
+        self._upd_look()
+        if r.get("err"):
+            if not quiet:
+                self._ask("upd", "Can't check for updates", "HF Courier couldn't reach the internet or GitHub.\n\n"
+                          "If you have a newer HF Courier zip, you can install it from there.",
+                          [("Install from a zip...", self.install_update), ("Close", None)])
+            return
+        if ver_key(new["version"]) <= ver_key(VERSION):
+            if not quiet:
+                self._ask("upd", "Updates", "You have the latest version (%s)." % ver_num(VERSION), [("OK", None)])
+            return
+        if quiet:
+            self.log("HF Courier %s is available. Press Update available when you're ready." % ver_num(new["version"]))
+            return
+        self._ask("upd", "Update available", "HF Courier %s is available. You have %s.\n\nInstall it now and restart?"
+                  % (ver_num(new["version"]), ver_num(VERSION)),
+                  [("Yes", lambda: self._upd_install(new=new)), ("No", None)])
+
+    def _upd_install(self, new=None, path=None):
+        """Download (or read), check and unpack in the background; then swap the files and restart as soon as
+        nothing is under way."""
+        if getattr(self, "_upd_busy", False):
+            return
+        self._upd_busy = True
+        self._upd_look()
+        self.write("Getting the update ready. HF Courier keeps working until it restarts.", "sys")
+        here = os.path.dirname(os.path.abspath(__file__))
+
+        def run():
+            try:
+                if path:
+                    with open(path, "rb") as f:
+                        data = f.read()
+                else:
+                    data = updater.download(new)
+                r = dict(ready=updater.prepare(data, here))
+            except Exception as e:
+                r = dict(err=str(e) or type(e).__name__)
+            self.ui_q.put(("upd_ready", r))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _upd_ready(self, r):
+        if r.get("err"):
+            self._upd_busy = False
+            self._upd_look()
+            self.write("The update was not installed: %s. Nothing was changed." % r["err"], "err")
+            return
+        self._upd_swap(r["ready"])
+
+    def _upd_swap(self, ready, said=False):
+        if not self._upd_quiet():
+            if not said:
+                self.write("The update is ready. HF Courier restarts when it's done with the current traffic.", "sys")
+            self.root.after(1000, lambda: self._upd_swap(ready, True))
+            return
+        here = os.path.dirname(os.path.abspath(__file__))
+        try:
+            kept = updater.install(ready, here, os.path.join(app_home(self.cfg), "previous_versions"), VERSION)
+        except Exception as e:
+            self._upd_busy = False
+            self._upd_look()
+            self.write("The update was not installed: %s. Your version was put back." % e, "err")
+            return
+        self.write("Updated to %s. Restarting HF Courier... (the old version is kept in %s)" % (
+            ready["version"], kept), "ok")
+        self.root.after(300, lambda: self._relaunch(here))
+
+    def _relaunch(self, here):
+        import subprocess
+        if getattr(self, "js8", None) is not None:
+            self.js8.close()
+        kw = {} if sys.platform.startswith("win") else dict(start_new_session=True)
+        args = [sys.executable, os.path.join(here, "hfcourier.py")]
+        # saves Stations heard, Outbox and partial files, and lets go of the sound card and flrig first
+        try:
+            self._quit()
+        finally:
+            subprocess.Popen(args, cwd=here, **kw)
+
     def install_update(self):
-        """Install a newer HF Courier zip over this copy. Settings, roster and received files
-        are kept (they live in your user folder, not in the program folder)."""
-        from tkinter import filedialog, messagebox
-        import zipfile
-        import re
+        """Settings > Install from a zip...: a zip you already have (USB stick, Downloads, or an older version
+        from previous_versions). Settings, roster and received files are kept (they live in your user folder)."""
+        from tkinter import filedialog
         dl = os.path.join(os.path.expanduser("~"), "Downloads")
         p = filedialog.askopenfilename(title="Choose the HF Courier update zip",
                                        initialdir=dl if os.path.isdir(dl) else None,
                                        filetypes=[("HF Courier zip", "*.zip"), ("All files", "*.*")])
         if not p:
-            self._restart()
             return
         try:
-            z = zipfile.ZipFile(p)
-            names = [n for n in z.namelist() if not n.endswith("/")]
-            main = [n for n in names if n.split("/")[-1] == "hfcourier.py"]
-            if not main:
-                raise ValueError("this zip doesn't contain hfcourier.py")
-            prefix = main[0][:-len("hfcourier.py")]
-            m = re.search(r'^VERSION = "([^"]+)"', z.read(main[0]).decode("utf-8", "replace"), re.M)
-            newv = m.group(1) if m else "?"
+            newv = updater.zip_version(p)
         except Exception as e:
             self.write("Not a valid HF Courier update: %s" % e, "err")
-            self._restart()
             return
-        vk = lambda v: [int(x) for x in re.findall(r"\d+", v)]
-        older = newv != "?" and vk(newv) < vk(VERSION)
-        if not messagebox.askyesno("Install update", "%s HF Courier %s  ->  %s ?\n\n%s"
-                                   "Your settings, roster and received files are kept." % (
-                                       "Go BACK to an older version:" if older else "Update", VERSION, newv,
-                                       "%s is OLDER than the version you have.\n\n" % newv if older else "")):
-            self._restart()
-            return
-        here = os.path.dirname(os.path.abspath(__file__))
-        plan = []
-        for name in names:
-            if not name.startswith(prefix):
-                continue
-            rel = name[len(prefix):]
-            if not rel or rel.startswith(".venv") or rel == ".python.txt":
-                continue
-            dst = safe_join(here, rel)
-            if dst is None:          # a path that would land outside the HF Courier folder: refuse it all
-                self.write("Update refused: the zip contains an unsafe path (%s). Nothing was installed."
-                           % name, "err")
-                self._restart()
-                return
-            plan.append((name, dst))
-        n = 0
-        for name, dst in plan:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as f:
-                f.write(z.read(name))
-            n += 1
-        self.write("Updated %d files to version %s. Restarting HF Courier..." % (n, newv), "ok")
-        self.root.update()
-        self._stop_driver()
-        import subprocess
-        subprocess.Popen([sys.executable, os.path.join(here, "hfcourier.py")], cwd=here)
-        self.root.destroy()
+        older = ver_key(newv) < ver_key(VERSION)
+        self._ask("upd", "Install update", "%sYou have %s. Install %s now and restart?\n\nYour settings, roster and "
+                  "received files are kept." % ("This is an OLDER version. " if older else "", ver_num(VERSION),
+                                                ver_num(newv)),
+                  [("Yes", lambda: self._upd_install(path=p)), ("No", None)])
 
     # ---------------------------------------------------------- PTT setup wizard
     def ptt_wizard(self):

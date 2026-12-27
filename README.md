@@ -53,18 +53,20 @@ Unzip the folder anywhere (for example `C:\HFCourier`), then:
 | **macOS** | double-click **Install (Mac).command** | double-click **Start HF Courier (Mac).command** |
 
 * **Windows:** the installer finds Python 3.11 (or installs it with winget if it's missing), then installs the packages HF Courier needs.
-* **Linux:** the installer adds Python, tkinter and the audio library with your package manager (it asks for your password). It puts the packages in a private `.venv` folder inside the HF Courier folder, adds you to the `dialout` group for serial PTT, and creates a menu entry.
+* **Linux:** the installer adds Python, tkinter and the audio library with your package manager (it asks for your password). It puts the packages in a private `.venv` folder inside the HF Courier folder, adds you to the `dialout` group for serial PTT, and creates a menu entry. At the end it asks if you'd like a shortcut on the desktop.
+* **Linux firewall:** if you turned the firewall on (Linux Mint ships with it off), LAN test stations can't hear each other until you run `sudo ufw allow 47011/udp`.
+* **Older processors** (no SSE4.2, many PCs from before about 2011): the installers put in versions of NumPy and SciPy that work on them. If you see "Illegal instruction" from an install made before 2.0.7, run the installer again.
 * **macOS:** install Python from python.org first if you don't have it (the installer opens the page). If macOS says the file "can't be opened", right-click it and choose **Open**. Allow microphone access the first time HF Courier runs.
 
 If an installer reports an error, the window stays open so you can read or copy the message.
 
 ## FCC compliance (Part 97)
-HF Courier enforces the rules it can check by itself. The control operator remains responsible for the station (97.103, 97.105).
+HF Courier reminds; it doesn't enforce. The operator is responsible for the station (97.103, 97.105).
 
 | Rule | What HF Courier does |
 |---|---|
 | Bandwidth (97.307: 2.8 kHz max for HF data) | Each HF Courier signal is 500 Hz wide, on one of four channels inside 300–2700 Hz audio (centres 600, 1200, 1800, 2400 Hz; 1200 is the main/calling channel). |
-| Data segments (97.305) | Before every transmission, HF Courier reads the dial frequency from flrig and checks that the whole signal falls inside the RTTY/data segment for your **license class** (set it in Settings). Outside the segment, in LSB, or on 60 m, it won't transmit. If flrig can't report the frequency, it won't transmit unless you choose "Allow – I check the frequency myself". |
+| Data segments (97.305) | Before every transmission, HF Courier reads the dial frequency from flrig and checks that the whole signal falls inside the RTTY/data segment for your **license class** (set it in Settings). Outside it, in LSB, or when flrig can't report the frequency, a friendly reminder shows first: **Send anyway / Cancel** (2.0.8). |
 | Automatic control (97.221) | HF Courier never guesses whether you're at the station (you may be at another computer running another radio). What it does on its own is set by you: with **Network OFF** nothing is sent unless you press something (HF Courier asks with a pop-up); with **Network ON** it answers roll calls, HFC? and searches, relays and delivers by itself. Automatic-control rules are the operator's responsibility. The automatic-control segments are 3.585–3.600, 7.100–7.105, 10.140–10.150, 14.0950–14.0995, 14.1005–14.112, 18.105–18.110, 21.090–21.100, 24.925–24.930, 28.120–28.189 MHz, and 6 m and up. |
 | Station ID (97.119) | The callsign goes out in every connect, disconnect, roll call, check-in, broadcast, Find, HFC? and Call Out frame. The separate ID is your choice in Settings: every 10 minutes by default (any interval, or off) and at the end of a link (on or off). |
 | No encryption (97.113(a)(4)) | HF Courier only uses public compression (zlib) and never encrypts anything itself. **What you send is your responsibility:** HF Courier does not inspect or block files, so don't send encrypted content. |
@@ -73,32 +75,25 @@ HF Courier enforces the rules it can check by itself. The control operator remai
 | Relaying (97.219, 97.115) | Relays carry traffic between licensed stations. As with any message-forwarding system, the first forwarding station's operator is accountable for what it accepts. |
 
 ## Canadian operators (ISED: Radiocommunication Regulations, RBR-4)
-In **Settings > Country rules**, choose **Canada**, then your qualification under **Licence class / qualification**. HF Courier then checks and cites Canadian rules instead of FCC rules. The radio protocol is identical in every country, so US and Canadian stations work together exactly the same way. **Settings > Rules...** shows the rules for the chosen country and what HF Courier does about each one. HF Courier warns you at startup if your callsign looks Canadian and the country is set to the US, or the reverse.
+In **Settings > Country rules**, choose **Canada**, then your qualification under **Licence class / qualification**. HF Courier then checks and cites Canadian rules instead of FCC rules. The radio protocol is identical in every country, so US and Canadian stations work together exactly the same way. **Settings > Rules...** shows the rules for the chosen country and what HF Courier does about each one.
 
 | Rule | What HF Courier does |
 |---|---|
 | Bands and bandwidth (RBR-4 Schedule I) | Canada has **no legal data sub-bands**: data may be used anywhere in an amateur band, within the band's maximum bandwidth. HF Courier checks that the whole 500 Hz signal is inside a Canadian band (160–10 m, the 60 m channels and 5.3515–5.3665 MHz, 6 m, 2 m). It also checks the bandwidth limit, which our signal is far under (the tightest is 1 kHz on 30 m). Please still follow the voluntary RAC band plan for digital modes. |
-| Qualification below 30 MHz | **Basic only** may not transmit below 30 MHz, so HF Courier won't. Basic with Honours, Basic + Morse, and Basic + Advanced have all HF bands. |
+| Qualification below 30 MHz | **Basic only** may not transmit below 30 MHz: the reminder shows. Basic with Honours, Basic + Morse, and Basic + Advanced have all HF bands. |
 | Station ID (RBR-4) | Canada requires ID at the start and end of each exchange and at least every 30 minutes. HF Courier's ID (in every frame type and every 10 minutes) meets both countries' rules. |
 | Unattended / relaying (RBR-4 s.11) | Canada has no FCC-style automatic-control segments. Automatic retransmission below 29.5 MHz is allowed only for signals from stations whose operators are qualified for HF, which every HF station on the network is. What your station does on its own is set by **Network ON/OFF**, the same as for US stations. |
 | Codes and ciphers (Regs s.47) | Only codes that are not secret. HF Courier's codes are all published in PROTOCOL.md. What you send is your responsibility. |
-| Emergency (Regs s.48) | Emergency messages for a person, government or relief organization may be passed between amateur stations. The EMERGENCY warning lists **Canada s.48**: it permits the traffic but doesn't extend the bands. Going outside them needs the distress basis (ITU RR No. 4.9). |
+| Emergency (Regs s.48) | Emergency messages for a person, government or relief organization may be passed between amateur stations. This permits the traffic; it doesn't extend the bands. |
 | US–Canada traffic | Third-party traffic between the US and Canada is permitted. Each station checks its own country's rules before it transmits. |
 
-**Emergency traffic override.** The red **EMERGENCY** button lifts HF Courier's segment, licence-class and unattended-operation limits for 15–120 minutes, or **until you end it**. It shows a warning first: transmitting outside your privileges is against FCC Part 97, the ITU Radio Regulations and other countries' rules unless an emergency provision truly applies:
-* FCC **97.403**: essential communication for the immediate safety of human life or immediate protection of property, when normal communication systems are not available.
-* FCC **97.405**: a station in distress, or assisting one.
-* **MARS**: you hold a MARS license and are on an assigned MARS frequency, under DoD authority rather than Part 97.
-* **Canada s.48**: emergency messages on behalf of a person, government or relief organization, to amateur stations only.
-* Distress / safety of life in any country: ITU RR No. 4.9 and your country's equivalent.
-
-Pick how long, and press **Go**. A red banner counts down the time left, or shows "until you end it". Timed overrides end by themselves; press **END EMERGENCY** to end any of them. Restarting HF Courier always ends it. **Nothing about it is written to any file**: not to a log, not to the settings file, not to a problem report. Station ID is still sent. These provisions are for real emergencies only, not drills or exercises.
+**EMERGENCY (2.0.8).** The red **EMERGENCY** button puts your station first in line to transmit. It still waits for whoever is sending now to finish. Pick how long (until you end it, or 15-120 minutes) and press **Go**. A red banner shows while it's on; **END EMERGENCY** ends it, and so does restarting HF Courier. While it's on, stations not on your white list can reach you too. **Nothing about it is written to any file**: not to a log, not to the settings file, not to a problem report. It no longer has anything to do with band limits: see the reminder below.
 
 **For unattended relay stations:** if you leave a station relaying while you're away, put the dial inside an automatic-control segment. For example, an 80 m dial at 3.585 MHz puts the signal at 3.5863–3.5868 MHz.
 
 ## Prompts instead of silent waits
 HF Courier never just sits there without telling you why:
-* **Can't transmit** (outside your segment/band, wrong mode, frequency unknown): a pop-up gives the reason, with **Open Settings** and **EMERGENCY...** buttons.
+* **Friendly reminder** (outside your band privileges, wrong mode, frequency unknown): **Send anyway** or **Cancel**. After Send anyway it stays quiet until you change frequency (2.0.8).
 * **Channel busy for 60 s** while your traffic waits: **Transmit anyway** or **Keep waiting**.
 * **Network OFF** and HF Courier would otherwise send something by itself: **Send now? / Check in? / Resume?** (see New in 1.9.9).
 * **Roll call in progress**: a note that your traffic will go out when it ends.
@@ -123,7 +118,10 @@ When **Audio goes to** is *LAN test*, HF Courier asks at startup whether to swit
 ## Updating (development versions)
 Each release is a zip with its version in the name, e.g. `HF Courier-1.4.0-dev.zip`. **Install it over your current copy. Don't delete anything.** Your settings, roster and received files are stored in your user folder (`.hfcourier.json` and `HF Courier\received`), not in the program folder, so updates never touch them.
 
-* **In HF Courier:** **Settings → Install update...**, then pick the zip you want. HF Courier shows both version numbers (and warns if you picked an older one), updates its files and restarts itself.
+* **The Updates button (2.0.8)** on the main window looks for a newer version on GitHub. If there is one, it asks: *HF Courier 2.0.9 is available. You have 2.0.8. Install it now and restart?* **Yes** downloads it, checks it, installs it and restarts HF Courier, after any link or file under way is done. **No** changes nothing.
+* **It also checks by itself** a minute after starting and then every 8 hours, never while you're linked or sending. If it finds one, the button changes to **Update available** and the log says so; nothing installs until you press it and say Yes. Turn this off in Settings > Station > *Check for updates every 8 hours*. It uses the internet only, never the radio, and sends nothing about your station.
+* **Going back:** the version you had is kept as a zip in `HFCourier/previous_versions` (the last three). Install it with *Install from a zip...*.
+* **No internet:** **Settings → Install from a zip...**, then pick the zip you want. HF Courier shows both version numbers (and says so if you picked an older one), updates its files and restarts itself.
 * **Double-click:** close HF Courier, then run **Apply update (Windows).bat** (Mac: **Apply update (Mac).command**, Linux: **apply_update.sh**). It lists every `HFCourier*.zip` in your Downloads folder by version number, marks the one installed, and installs **the one you choose**. Choosing an older version asks first. This works even if HF Courier won't start.
 * The version is shown in the window title. **CHANGELOG.txt** lists what changed.
 
@@ -318,10 +316,9 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * HF Courier never stops you from transmitting when you decide to. It listens first and waits for a clear channel; if the channel stays busy for 60 seconds, **Transmit anyway** lets you go ahead. It does not try to recognize other programs' signals, and nothing switches your transmitter off.
 
 ## Transmitting through JS8Call: frequency check (1.9.12)
-* JS8Call transmits wherever your radio's dial is. Before HF Courier sends anything through JS8Call (a roll call, a relay, a command), it runs the same frequency check it uses for its own signals, over the whole 300-2700 Hz span of the JS8 passband. If that is outside your band privileges, **nothing is sent to JS8Call**.
-* **Outside your band privileges:** a pop-up says: *You are about to transmit outside your band privileges. Your signal would be at X-Y MHz. Do you wish to go into EMERGENCY mode? (EMERGENCY stays on until you press END EMERGENCY.)* **Yes** turns EMERGENCY on at once and sends the traffic right away (including the JS8 command that was just refused, if it was refused in the last 2 minutes). **No** sends nothing. The same pop-up appears when HF Courier's own signals would fall outside your privileges. It's one question, with no second window.
-* If the radio's mode is wrong or HF Courier can't read the dial, the older pop-up (with Open Settings / EMERGENCY... / OK) is shown instead.
-* EMERGENCY stays in memory only: it is never saved or logged, and it ends when you press END EMERGENCY or restart HF Courier.
+* JS8Call transmits wherever your radio's dial is. Before HF Courier sends anything through JS8Call (a roll call, a relay, a command), it runs the same frequency check it uses for its own signals, over the whole 300-2700 Hz span of the JS8 passband.
+* **Outside your band privileges (2.0.8):** a friendly reminder says *This frequency is outside your band privileges. Your signal would be at X-Y MHz.* with **Send anyway / Cancel**. **Send anyway** sends it at once (a JS8 command held in the last 2 minutes goes too), and the reminder stays quiet until you change frequency. **Cancel** sends nothing; press the button again and it asks again. Your country and license class in Settings are used only for this reminder.
+* If the radio's mode is wrong or HF Courier can't read the dial, the reminder says that instead, with the same buttons and **Open Settings**.
 
 ## Channels (1.9.7)
 * **Every channel listens before it transmits**, so HF Courier never keys up on top of anyone, on any channel.

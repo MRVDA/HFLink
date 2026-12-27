@@ -2,7 +2,25 @@
 
 *HF Courier used to be called HFLink (up to 1.9.17). Same program, new name. Your settings come over by themselves.*
 
-*For version 2.0.6 (development). The full manual is README.md.*
+*For version 2.0.8 (development). The full manual is README.md.*
+
+## New in 2.0.8, in plain words
+
+* **Updates button** on the main window. If there's a newer HF Courier, it asks "Install it now and restart?" Yes does the rest. It also checks by itself every 8 hours (you can turn that off) and says **Update available** when there is one. Nothing installs until you say Yes.
+* **EMERGENCY** puts your station first in line to transmit. That's all it does now.
+* **Friendly reminder** when you're outside your band privileges: **Send anyway / Cancel**. It stays quiet until you change frequency.
+* **Same file, new name?** If the other station already has a file under another name, it isn't sent again. Your message still goes.
+* **Roll call** ends early when nobody checks in.
+* **Different versions:** the log says so when it meets a station running another version.
+* **Remove roster** button: Settings > Network.
+* **Linux:** double-click the scripts and choose Run or Run in Terminal; both work. Tooltips no longer flash in the corner of the screen.
+* **Fixed:** when a station said "I already have that file", it could start talking before the other one had finished.
+
+## New in 2.0.7, in plain words
+
+* **Installs on older computers.** Some PCs from before about 2011 stopped with "Illegal instruction". The installer now picks versions of the math packages that work on them.
+* **Desktop shortcut on Linux.** The installer asks at the end if you'd like one.
+* **Fits small screens.** Nothing is cut off at 1024x768 and up: the file buttons move to a second line when they need to, and the Log always shows.
 
 ## New in 2.0.6, in plain words
 
@@ -79,7 +97,7 @@ It uses a narrow signal (500 Hz), so it's friendly to the band and other operato
 3. Double-click the **HF Courier** icon on your desktop (or **Start HF Courier (Windows).bat**) to run it.
 4. Put in your callsign and license class, pick your sound card and flrig, and you're set.
 
-To update later: **Settings > Install update**, and pick the new zip. Your settings are kept.
+To update later: press **Updates** on the main window. No internet? **Settings > Install from a zip...** Your settings are kept.
 
 ## The main buttons
 
@@ -91,7 +109,8 @@ To update later: **Settings > Install update**, and pick the new zip. Your setti
 | **Find** | Looks for a station and the best path to it. |
 | **Get file** | Asks the net for a file. Up to 4 stations can send it at once. |
 | **Connect** | Manual connection, if you want one. It turns into a red **Disconnect** while you're linked, and a green **CONNECTED** banner shows who you're connected to. |
-| **EMERGENCY** | Marks emergency traffic. It goes first. |
+| **EMERGENCY** | Puts your station first in line to transmit. |
+| **Updates** | Looks for a newer HF Courier and asks before installing it. |
 | **Network ON / OFF** | ON: your station helps the net by itself (answers roll calls, relays, delivers). OFF: **nothing goes out unless you press something**; HF Courier asks you with a small pop-up instead. |
 | **Forward (red number)** | Traffic other stations sent through you, waiting for you to click Forward (when Network is OFF). While file traffic is resting (cooldown), it counts down; click it to send now anyway. |
 | **Outbox** | Your messages: waiting, sending, or held. |
@@ -106,7 +125,7 @@ To update later: **Settings > Install update**, and pick the new zip. Your setti
 * **It's quick.** On a quiet channel it keys up right away when you press a button. If someone is talking, it waits for them, then a few seconds at most.
 * **It stays quiet.** It only transmits to move traffic someone asked for. A Call Out heard by ten stations doesn't make ten radios answer. If one of them holds traffic for you, it sends it within a few seconds.
 * **You decide.** HF Courier listens first and waits for a clear channel, but it never stops you from transmitting. After 60 seconds of a busy channel, **Transmit anyway** lets you go.
-* **Through JS8Call:** HF Courier checks that the frequency is inside your band privileges before sending anything to JS8Call. If it isn't, nothing is sent, and a pop-up asks whether to go into EMERGENCY mode (Yes sends it at once; No sends nothing).
+* **Through JS8Call:** HF Courier checks that the frequency is inside your band privileges before sending anything to JS8Call. If it isn't, a friendly reminder shows: **Send anyway** or **Cancel**.
 
 * **Colors:** Settings > Station > Theme has ten dark, low-glare color themes.
 

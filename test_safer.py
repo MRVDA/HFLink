@@ -94,7 +94,7 @@ chk("second time at +10 dB: no second copy saved (a strong link may finish it in
 # weak link, where it matters: a file takes many turns, so "have it" saves most of it
 ms = S.MultiSim(["W7AAA", "W7BBB"], 0, seed=3)
 A, B = ms.st["W7AAA"], ms.st["W7BBB"]
-B.rx_fsha = {A._sha8(b"F" + bytes([7]) + b"big.bin" + big)}
+B.rx_fsha = {A._sha8(big)}                 # 2.0.8: the contents only (any name)
 A.cmd_connect("W7BBB", 0)
 ms.run(90, stop=lambda: A.state == "connected")
 A.cmd_send_file("big.bin", big)

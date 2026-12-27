@@ -25,6 +25,11 @@ echo " Using: $PY ($("$PY" --version))"
 "$PY" -m venv .venv || { echo " *** Could not create the environment"; read -r -p " Press Enter..." _; exit 1; }
 ./.venv/bin/python -m pip install --upgrade pip
 ./.venv/bin/python -m pip install -r requirements.txt || { echo " *** Package install FAILED"; read -r -p " Press Enter..." _; exit 1; }
+# 2.0.7: the newest NumPy and SciPy stop with "Illegal instruction" on old processors: use older ones there
+if ! ./.venv/bin/python -c "import numpy, scipy.signal" >/dev/null 2>&1; then
+    echo " Installing the NumPy and SciPy versions that work on older processors..."
+    ./.venv/bin/python -m pip install "numpy<2.4" "scipy<1.17"
+fi
 ./.venv/bin/python -c "import numpy, scipy, sounddevice, reedsolo, serial, tkinter; print('  All packages OK')" \
     || { echo " *** Something is still missing"; read -r -p " Press Enter..." _; exit 1; }
 chmod +x "Start HF Courier (Mac).command"

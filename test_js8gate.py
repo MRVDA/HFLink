@@ -6,7 +6,8 @@
 # This program is distributed in the hope that it will be useful, but WITHOUT ANY
 # WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 # PARTICULAR PURPOSE. See the GNU General Public License (LICENSE file) for details.
-"""1.9.12: nothing goes to JS8Call outside band privileges; Yes to EMERGENCY sends it at once."""
+"""1.9.12: JS8Call commands outside band privileges wait for the operator. 2.0.8: Send anyway sends them at once,
+and stays quiet until the frequency changes; EMERGENCY has nothing to do with it."""
 import sys, time; sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else ".")
 import hfcourier as H
 class FakeJ:
@@ -32,17 +33,19 @@ chk("relay refused out of band, not tracked", not e.js8.sent and "W7XYZ" not in 
 dial[0] = None
 chk("frequency unknown (block setting): refused", e.js8_send("HFC?", 0.0) is False)
 cfg["emergency_until"] = -1; dial[0] = 8.115e6
-chk("EMERGENCY on: goes", e.js8_send("HFC?", 0.0) is True)
+chk("EMERGENCY only means first in line: the reminder still shows", e.js8_send("HFC?", 0.0) is False)
+cfg["send_ok"] = 8.115e6
+chk("Send anyway: goes", e.js8_send("HFC?", 0.0) is True)
 chk("band reason counts as band", H.tx_block_is_band(H.tx_check(dict(license_class="General"), 8.115e6, "USB")[1]))
 chk("LSB mode is not a band reason", not H.tx_block_is_band(H.tx_check(dict(license_class="General"), 7.078e6, "LSB")[1]))
-cfg["emergency_until"] = 0; dial[0] = 8.115e6; e.js8.sent.clear()
+cfg["emergency_until"] = 0; cfg.pop("send_ok"); dial[0] = 8.115e6; e.js8.sent.clear()
 e.js8_send("HC20 test", 10.0)
-cfg["emergency_until"] = -1
+cfg["send_ok"] = 8.115e6
 e.cmd_js8_resend(11.0)
-chk("Yes to EMERGENCY: refused command goes at once", e.js8.sent == ["HC20 test"])
+chk("Send anyway: held command goes at once", e.js8.sent == ["HC20 test"])
 e.js8.sent.clear(); e.cmd_js8_resend(12.0)
 chk("not sent twice", e.js8.sent == [])
-cfg["emergency_until"] = 0; e.js8_send("HC20 old", 0.0); cfg["emergency_until"] = -1; e.cmd_js8_resend(500.0)
+cfg.pop("send_ok"); e.js8_send("HC20 old", 0.0); cfg["send_ok"] = 8.115e6; e.cmd_js8_resend(500.0)
 chk("stale refusal (>2 min) not sent", e.js8.sent == [])
 
 # 1.9.16: net-wide JS8 commands are always addressed (JS8Call adds the callsign only then)

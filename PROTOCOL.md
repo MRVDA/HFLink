@@ -110,11 +110,11 @@ minimum SNR to start a file (both ways), and the keep-going minimum during a fil
 |---|---|---|
 | 2 | ROLLCALL | `NCS|open_positions|CALL1,CALL2,…|text` |
 | 3 | CONREQ | `FROM>TO` |
-| 4 | CONACK | `FROM>TO` |
+| 4 | CONACK | `FROM>TO[|Vversion]` (2.0.8: e.g. `|V2.0.8`; older versions ignore it) |
 | 5 | DATA | chunks (§5) |
 | 6 | ACK | none (bitmap in the header; 2.0.6: signal report in its top 6 bits, §5a) |
 | 7 | NAK | none |
-| 8 | DISC | `FROM>TO` |
+| 8 | DISC | `FROM>TO[|SB:s][|BIG:kb][|Vversion]` |
 | 9 | DISCACK | `FROM>TO` |
 | 10 | ID | `CALL|ID` |
 | 11 | UNPROTO | `FROM>TO|text` (broadcast message) |
@@ -129,7 +129,7 @@ minimum SNR to start a file (both ways), and the keep-going minimum during a fil
 | 23 | POLL | header only, sent in a link: `seq` = the DATA frame that got no answer (2.0.1). The other station repeats its ACK for that frame, or sends NAK if it never got it |
 | 24 | BUSY | `FROM>CALLER|PEER` (2.0.1): FROM is in a link with PEER and can't take CALLER's connect now. CALLER stops calling and tries again later (not counted as a failure) |
 | 25 | HAVE | `sha8` (2.0.2): "have it?" for a file sent over a live link. Sent in the same transmission as the file's first DATA frame, at the same level. No answer = need it (the file is already coming) |
-| 26 | HAVEA | `sha8` (2.0.2): "have it, stop". The receiver already got exactly this file over a link; it says so in its next two turns. The sender stops sending that file |
+| 26 | HAVEA | `sha8` (2.0.2): "have it, stop". The receiver already has exactly this file; it says so in its next two turns. The sender stops sending that file. It waits for the end of the transmission the HAVE came in before answering (2.0.8) |
 
 ## 7. Roll call check-ins (narrow parallel channels)
 
@@ -185,12 +185,16 @@ When JS8Call is running, HF Courier sends these as ordinary JS8 messages through
 * Paths known without a search (heard stations, HFC? answers, Call Outs, earlier answers) are used directly only if every hop is +3 dB or better. Otherwise a FIND is sent first, and the known path competes with the answers. It is used as the fallback if no answer comes.
 * **Store-and-forward:** routed messages (`R`) are delivered over normal ARQ links, one hop at a time. Each relay stores the message, then connects to the next hop.
 
+## 7b. Roll call nobody answers (2.0.8)
+When every check-in position has passed, no check-in was decoded and the calling channel stayed quiet, the net control station ends the roll call: it doesn't wait for the heard lists, sends no ROLLACK and starts no second round. If anything was heard on the channel, the roll call runs in full.
+
 ## 8d. HAVE?, resume and limits (1.9.9)
 These ride inside a normal ARQ link as small application messages (the first byte of the message body says which):
 
 * **H** `? QID:sha8 QID:sha8 ...` (2.0.2; older versions send `HAVE? ...`, and both are read the same: the first word is skipped) - sent by the delivering station right after the link is up, for every message that is a file (has an attachment, or is over 300 bytes). `sha8` = first 8 hex digits of the SHA-1 of the routed message body.
 * **h** `QID ST QID ST ...` - the answer. ST = `HV` (has it), `DL` (delivered to its destination: a D2D in the archive), `NE` (needs it) or `P<ranges>` (holds part of it: byte ranges of the coded message, e.g. `P0-4096,5000-6143`, end exclusive). Only NE and P items are sent; P items start with those bytes marked as already acknowledged. No answer within 60 s (an older station): everything is sent.
 * After the answer, the files it needs (NE or P) follow in the order they were asked about, so the receiver knows which file each incoming message is (no extra frame). If the link drops it keeps the part that arrived (48 h) and answers `P...` next time. (A `K` message `QID|sha8` naming the next file is also understood.)
+* **Same contents, other name (2.0.8):** `sha8` of a HAVE frame is the SHA-1 of the file's contents only (before: of name and contents). The receiver compares it with the files in its Received files folder and those received this session. For routed messages, the question to the message's destination also lists the contents of each attached file: `QID:sha8:c1+c2...`. The answer `F0+2` means "I have files 0 and 2 of it": the message then goes with those files left out (`"size":0,"have":"sha8"` in its file list). A relay is never asked this, since it needs the whole message. Older versions answer NE and get everything.
 * **Files over a live link (2.0.2):** no question first. A HAVE frame (type 25, `sha8` of the file message) goes out in the same transmission as the file's first DATA frame. If the receiver already got exactly that file over a link, it answers HAVEA (type 26) in its next two turns and the sender stops. If either frame is lost the file simply goes through, and the receiver doesn't save a second copy. (2.0.1 asked `HAVE? F-sha8:sha8` first and waited; 2.0.2 still answers that from older senders.)
 * **Stand by (2.0.1):** when more files for the same station wait behind the cooldown, the sender's DISC carries `|SB:<seconds>` after the callsigns. The receiver shows "Stand by for m:ss". Older versions ignore it.
 * **Are you there? (2.0.1):** the first time a DATA frame gets no answer on a link of 0 dB or better, the sender sends POLL (header only, HF1) instead of the whole frame again. Lost ACK: the receiver repeats it and nothing is resent. Lost DATA: the receiver answers NAK and the frame is sent again. No answer to POLL: the normal retries follow.
@@ -267,8 +271,8 @@ While the lease is alive, every key-up of HF Courier's own modem waits for `gran
 
 ## 10. Operating rules built into the software
 
-* **Band segments:** transmission is blocked unless the whole signal (dial + 1250 to 1750 Hz) lies in a US RTTY/data segment for the operator's license class (97.305), and the radio is in USB / DATA-U. The dial frequency is read from flrig. If it can't be read, the default is not to transmit.
+* **Band segments:** unless the whole signal lies in a data segment for the operator's license class and the radio is in USB / DATA-U, a reminder shows before sending (Send anyway / Cancel; 2.0.8). Send anyway holds until the dial moves 500 Hz or more. It is kept in memory only.
 * **Automatic control (97.221):** the software never decides whether the control operator is present. What the station does on its own (relaying with Network ON, answering roll calls and HFC?, auto-replies, the optional Call Out timer) is set by the operator, who is responsible for automatic-control rules. Bandwidth is 500 Hz.
 * **No encryption (97.113(a)(4)):** the protocol itself only uses public zlib compression and never encrypts. Message and attachment content is the operator's responsibility. The software does not inspect it.
-* **Emergency override (operator invoked):** lifts the segment and license-class limits for a set time (15–120 min) or until the operator ends it, never across a restart of the program, after a warning that lists the provisions it is meant for (FCC 97.403 safety of life/property, 97.405 distress, MARS authority, or a foreign equivalent such as ITU RR No. 4.9). Kept in memory only: nothing is logged or saved. ID is unchanged.
+* **EMERGENCY (operator invoked):** first in line: 0.3-0.8 s after the channel clears instead of taking turns. It doesn't lift anything else (2.0.8). Until the operator ends it, or 15-120 min; never across a restart. Kept in memory only: nothing is logged or saved. ID is unchanged.
 * **Listen before talk:** a station waits for a clear channel plus a random 1–4 s before starting a transmission of its own.

@@ -1,5 +1,58 @@
 HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
 
+2.0.8-dev  (2026-12-26)  Updates button, EMERGENCY and reminder made simple
+  Updates
+  - Updates button at the right end of the TX drive row: looks on GitHub, then asks "HF Courier 2.0.9
+    is available. You have 2.0.8. Install it now and restart?" After Yes it downloads and checks the zip,
+    makes sure the new version starts on this computer, keeps a zip of the old version
+    (HFCourier/previous_versions, the last three), swaps the files and restarts when nothing is under
+    way. Any error puts the old version back.
+  - Checks by itself a minute after starting and every 8 hours (Settings > Station to turn it off), never
+    while linked, sending or in a roll call. It only changes the button and adds a log line.
+  - Settings > Install update... is now "Install from a zip...".
+  EMERGENCY and the reminder
+  - EMERGENCY puts your station first in line to transmit, and no longer has anything to do with band
+    limits. Short description; the list of rules is gone.
+  - Outside your band privileges (or wrong mode, or the dial can't be read): a friendly reminder, Send
+    anyway / Cancel. Before, the only way to send was EMERGENCY. After Send anyway it stays quiet until
+    the frequency changes. Never saved or logged. Tune and Auto ALC adjust show it too, instead of only
+    refusing in the log. After Cancel, the next press asks again.
+  - No more startup pop-up about US and Canadian callsigns.
+  Network
+  - Roll call ends early when nobody checks in and the channel stayed quiet: no waiting for heard lists,
+    no second round, no list sent (simulator: 52 s instead of 113 s, 1 transmission instead of 3).
+  - A file the other station already has under another name isn't sent again. Files are compared by their
+    contents, also after a restart. In a message, the text and the other files still go.
+  - The log says once when a station runs another version (in CONACK and DISC, no extra airtime; on the
+    LAN from its hello).
+  - Fixed: a station answering "have it, stop" keyed up while the other was still sending the first
+    pieces. On a 0 dB path the exchange now takes 31 s with no retries (was 51-70 s with 1-2 retries).
+  - Remove roster button: Settings > Network.
+  Linux
+  - Tooltips no longer flash at the top left of the screen.
+  - install_linux.sh, apply_update.sh and check_flrig_ptt.sh open their own terminal window when
+    double-clicked with "Run".
+  Tests
+  - test_208.py and test_update.py.
+
+2.0.7-dev  (2026-12-26)  Linux installs, older processors and small screens
+  Installers (Linux, Mac, Windows)
+  - Older processors (no SSE4.2, many PCs from before about 2011) no longer stop with "Illegal
+    instruction (core dumped)": the installer puts in the NumPy and SciPy versions that work there
+    (numpy<2.4, scipy<1.17). Linux checks the processor first; all three test that they load.
+  - Linux: at the end, the installer asks if you'd like a shortcut on the desktop.
+  Small screens
+  - On screens under 1200 wide or 800 tall, the main window's buttons and text are 10% smaller.
+  - The file buttons (Received files ... Partial files) go on a second line when the window is too
+    narrow for one. Before, Outbox, Forward and Partial files were cut off, and at 1024 wide so was
+    the Network button.
+  - The Log always shows. With the LAN test banner up it was pushed off the bottom of the window
+    even on big screens, and on short screens Stations heard was squeezed to almost nothing. The
+    window opens taller when the screen has room.
+  Packaging
+  - Apply update (Linux/Mac): the 2.0.6 fixes (locked folder, updating itself) are in the
+    repository's copy too.
+
 2.0.6-dev  (2026-12-26)  from the Dec 26 on-air test with WM8Q: not tying up the radio on paths that don't work
   Signal report
   - Answers now say how well each station hears the other (PROTOCOL.md 5a). Before, HF Courier

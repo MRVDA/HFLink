@@ -43,6 +43,14 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem 2.0.7: the newest NumPy and SciPy crash on old processors (no SSE4.2): use older ones there
+%PY% -c "import numpy, scipy.signal" >nul 2>&1
+if "%errorlevel%"=="0" goto packages_ok
+echo.
+echo  Installing the NumPy and SciPy versions that work on older processors...
+%PY% -m pip install "numpy<2.4" "scipy<1.17"
+:packages_ok
+
 echo.
 echo  Checking...
 %PY% -c "import numpy, scipy, sounddevice, reedsolo, serial, tkinter; print('  All packages OK')"
