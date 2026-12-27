@@ -89,6 +89,21 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 * `M` + JSON `{"subj","text","files":[{"name","size"}]}` + `\n` + the attachment bytes, concatenated (message with attachments)
 * `R` + JSON `{"src","dst","id","hops","via"}` + `\n` + inner message (routed through relays)
 
+### 5a. Signal report (2.0.6)
+
+Each station tells the other how well it hears it, so both know both directions instead of
+assuming the path is the same each way. The report is how the sender hears the other station now,
+in whole dB:
+
+* **CONREQ, CONACK, DATA, NAK, DISC, DISCACK, POLL:** the spare header byte (`aux`) = SNR + 128
+  (1-255). 0 = no report (older versions send 0). In a CONREQ it is how the caller last heard the
+  called station (Stations heard, last 10 minutes), if it has.
+* **ACK:** bits 18-23 of the 24-bit chunk bitmap = SNR + 21 (1-63; 0 = none). HF8 uses 18 chunks at
+  most, so these bits are free; older versions ignore them.
+
+Uses: the speed a station sends at after a connect (from how the other station hears it), the
+minimum SNR to start a file (both ways), and the keep-going minimum during a file.
+
 ## 6. Frame types
 
 | Type | Name | Payload (UTF-8 unless noted) |
@@ -97,7 +112,7 @@ The receiver answers with ACK (seq = the DATA's seq, level = the speed level it 
 | 3 | CONREQ | `FROM>TO` |
 | 4 | CONACK | `FROM>TO` |
 | 5 | DATA | chunks (§5) |
-| 6 | ACK | none (bitmap in the header) |
+| 6 | ACK | none (bitmap in the header; 2.0.6: signal report in its top 6 bits, §5a) |
 | 7 | NAK | none |
 | 8 | DISC | `FROM>TO` |
 | 9 | DISCACK | `FROM>TO` |

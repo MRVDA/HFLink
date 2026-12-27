@@ -117,14 +117,17 @@ if __name__=='__main__':
 class MultiSim:
     """Several stations on one frequency. Each radio's dial is off by its own amount,
     so station b hears station a shifted by (dial_a - dial_b) Hz."""
-    def __init__(self, calls, snr, cfgs=None, dial_err=25.0, seed=7, links=None, real=None):
+    def __init__(self, calls, snr, cfgs=None, dial_err=25.0, seed=7, links=None, real=None, path_db=None):
         """real (2.0.4): make it like real equipment instead of perfect. A dict, all optional:
           delay   (lo, hi) s   each station's audio delay (sound card buffers, key-up, network)
           drop    p            chance per 0.1 s that a station loses 0.1-0.4 s of received audio
                                (Wi-Fi bursts, a busy CPU) - frames get cut up
           clicks  p            chance per 0.1 s of a loud click (static crash, a sound card pop)
           burst   p            chance per 0.1 s of a 0.5-2 s noise burst 6-12 dB above the band
-        The old perfect simulator (real=None) missed tonight's late-answer bug; this one must not."""
+        The old perfect simulator (real=None) missed tonight's late-answer bug; this one must not.
+        path_db (2.0.6): {(from, to): dB} - one direction weaker or stronger than the band SNR, so a
+        path can be one-way (e.g. -40 = 'to' never hears 'from'). Change it while running to fade a path."""
+        self.path_db = dict(path_db or {})
         self.real = real or {}
         self.links = links   # None = everyone hears everyone; else set of frozenset pairs
         self.ev = {c: [] for c in calls}
@@ -150,7 +153,9 @@ class MultiSim:
                 per, p = self.tx[c]
                 for r in self.st:
                     if r != c and (self.links is None or frozenset((r, c)) in self.links):
-                        seg = per[r][p:p+n]; air[r][:len(seg)] += seg
+                        g = self.path_db.get((c, r), 0.0)
+                        if g > -60:
+                            seg = per[r][p:p+n]; air[r][:len(seg)] += seg * (10 ** (g / 20))
                 p += n
                 if p >= len(per[c]): self.tx[c] = None; self.st[c].tx_done(self.t + 0.1)
                 else: self.tx[c] = (per, p)

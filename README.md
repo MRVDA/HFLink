@@ -272,7 +272,8 @@ The optional automatic Call Out timer becomes a reminder pop-up.
 
 | Limit | Default | Choices |
 |---|---|---|
-| Minimum SNR for sending files | −5 dB | −10 to 0 dB |
+| Minimum SNR to start a file (both ways) | −3 dB | −8 to +3 dB |
+| Minimum SNR to keep a file going | −5 dB | −10 to 0 dB |
 | Max time per file (per connection) | 7 min | 3 to 15 min |
 | Max file size (sending, relaying, receiving, Get file) | 5 KB | 2 to 50 KB |
 | Cooldown between file transfers | 5 min | Off, 2, 5, 10, 15, 30 min |
@@ -280,7 +281,10 @@ The optional automatic Call Out timer becomes a reminder pop-up.
 | TX duty limit (time on the air in any 10 minutes) | 50 % | Off, 30, 50, 75 % |
 
 * Short texts, ACKs, Call Outs, check-ins and EMERGENCY are never held back. Only file sending waits.
-* One file per connection; the cooldown starts when your radio stops sending file data (Get file blocks count too).
+* **Starting a file (2.0.6):** each hop must be heard at the start minimum **both ways** (how you hear it, and how it says it hears you). If one direction is too weak, the file waits in the Outbox with the reason; texts still go.
+* **Keeping it going:** if the signal drops below the keep-going minimum during a file, it pauses and resumes later from where it stopped.
+* **A station that doesn't answer (2.0.6):** HF Courier makes one round of 4 calls, then waits 5, 10, then 20 minutes, at most 3 rounds an hour. It calls again sooner, after a random 15-60 s, when that station is heard on HF Courier again. If you hear the station but it doesn't answer you, the log says it may be a one-way path, and no files go to it until it answers. Retry and Connect always go out straight away.
+* One file per connection; the cooldown starts from the last file data the other station confirmed (Get file blocks count too). An unanswered try doesn't start it.
 * While file traffic waits, the **Forward** button counts down (e.g. *Forward 2 waiting 3:12*) and the Outbox says "cooling down, sends at 14:05". Click the Forward button for **Send now anyway? Yes / No**.
 * A file bigger than the receiving station's limit is refused: the receiver says so in its disconnect, and the sender holds it with the reason (no retries).
 * Relays use their own limits.

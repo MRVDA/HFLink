@@ -1,5 +1,50 @@
 HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
 
+2.0.6-dev  (2026-12-26)  from the Dec 26 on-air test with WM8Q: not tying up the radio on paths that don't work
+  Signal report
+  - Answers now say how well each station hears the other (PROTOCOL.md 5a). Before, HF Courier
+    assumed the path was the same both ways, and picked its sending speed from how it heard the
+    other station.
+  New limit: minimum SNR to start a file, both ways (Settings > Limits, default -3 dB)
+  - A file starts only when each hop is heard at least that well in both directions. The -5 dB one
+    (renamed "Minimum SNR to keep a file going") still applies once a file has started: if the
+    signal drops below it, the file pauses and resumes later from where it stopped.
+  Calls that aren't answered
+  - One round of 4 calls, then wait 5, 10, then 20 min (at most 3 rounds an hour; kept across a
+    restart). A station heard again on HF Courier is called within a minute (random 15-60 s, so two
+    stations with traffic for each other don't call at the same moment).
+  - "We hear it but it doesn't answer" is called a one-way path in the log and the Outbox; no files
+    go to that station until it answers (texts still do).
+  - Two stations calling each other at once: the one whose callsign sorts later answers the other's
+    call, and its own traffic goes right after.
+  Half-open links
+  - After answering a call, a station no longer stays "connected" for up to 15 min when the caller
+    never heard the answer. It ends its side when the caller calls again and goes quiet, sends its
+    ID, or searches for it through JS8Call. A caller that starts a new link is answered (before, it
+    was ignored until the old link timed out).
+  - A link where nothing has come from the other station for 2 min while something is under way is
+    ended; into silence, one DISC is sent, not 4.
+  Files
+  - A message sent while already linked to that station is now an Outbox item: a file stopped by the
+    time limit or a weak signal resumes later. Before, it was dropped (seen in the simulator: a 5 KB
+    file at +3 dB stopped at 62% and never came back).
+  - The cooldown counts only file data the other station confirmed. One unanswered block used to
+    start a 10-minute wait.
+  JS8Call
+  - Each JS8 search for us is answered once (JS8Call can hand over the same one twice, 31 s apart).
+    A station that keeps searching gets one more answer, then none for 15 min: it can't hear us.
+  Log
+  - Says what a link is waiting for, why it ended, how many calls went unanswered, progress while
+    sending and receiving, and the cooldown (once, then every 2 min, with what is waiting).
+  - One "Aborted by you" line (pressing Abort with no link does nothing); the reason on "Link failed";
+    one decimal in the Outbox reason; no more "to WM8Q to WM8Q".
+  - Tooltips came back only after a restart when the theme was changed in Settings: the rebuilt window
+    now gets them back right away.
+  - "Our answer is waiting" shows only after 16 s (longer than any real frame), not 5 s, so it no longer
+    shows while a normal long frame is arriving.
+  - New installs get the file limits that were decided (5 KB max file size, 5 min cooldown). Two default
+    tables disagreed, and the old one (10 KB, 10 min) won. Existing settings are kept: check Settings > Limits.
+
 2.0.5-dev  (2026-12-26)  LAN test over Wi-Fi
   LAN test over Wi-Fi (the cause of the slow and failed LAN connects)
   - Each LAN packet carries 0.1 s of audio. A lost packet used to disappear, so the rest of the frame

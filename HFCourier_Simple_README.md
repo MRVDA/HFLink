@@ -2,7 +2,17 @@
 
 *HF Courier used to be called HFLink (up to 1.9.17). Same program, new name. Your settings come over by themselves.*
 
-*For version 2.0.5 (development). The full manual is README.md.*
+*For version 2.0.6 (development). The full manual is README.md.*
+
+## New in 2.0.6, in plain words
+
+* **Doesn't tie up your radio on a path that doesn't work.** If a station doesn't answer, HF Courier makes one round of 4 calls, then waits 5, 10, then 20 minutes (at most 3 rounds an hour). It tries again sooner when it hears that station.
+* **Knows both directions.** Each answer now says how well the station hears you. If you hear a station but it doesn't hear you, the log calls it a **one-way path**, and no files go to it until it answers.
+* **New limit: minimum SNR to start a file** (Settings > Limits, -3 dB). A file starts only when the path is that good **both ways**. Once started, it keeps going down to -5 dB; below that it pauses and picks up later where it stopped.
+* **No more half-open links.** If the other station never heard your answer, HF Courier ends its side within about a minute instead of sitting "connected" for 15 minutes.
+* **Files sent while you're linked** pick up where they stopped after the time limit, instead of being dropped.
+* **A clearer log:** what it's waiting for, why a link ended, how far a file has got, and the cooldown.
+* **One answer per JS8Call search**, and none to a station that keeps searching but can't hear you.
 
 ## New in 2.0.5, in plain words
 

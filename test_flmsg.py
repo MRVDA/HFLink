@@ -89,7 +89,9 @@ def radio_tests():
     data = FORM.encode()
     # direct, poor signal
     A, B = "W7QQQ", "W7KKK"
-    ms = S.MultiSim([A, B], -3, seed=4)
+    # 2.0.6: -3 dB is right at the default minimum to start a file (-3 dB both ways), so a file
+    # waits there; this checks the form path itself, with that minimum set lower
+    ms = S.MultiSim([A, B], -3, seed=4, cfgs={A: dict(lim_path_snr=-6.0)})
     ms.st[A].cmd_send_msg(B, "ICS-213", "", [("N0CALL-20261216-1830.213", data)], 0)
     ms.run(900, stop=lambda: ms.events(B, "message"))
     got = ms.events(B, "message")

@@ -55,7 +55,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HF Courier"
-VERSION = "2.0.5-dev"
+VERSION = "2.0.6-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -196,10 +196,24 @@ FIND_DECIDE_S = 4.5         # after the last Find answer, this long with nothing
 JS8_DECIDE_S = 20.0         # the same through JS8Call (its answers come on 15 s periods)
 ROUTE_FRESH = 3600
 FWD_RETRIES = 3
+CALL_BACKOFF_S = (300.0, 600.0, 1200.0)  # 2.0.6: a round of calls not answered: wait 5, 10, then 20 min
+CALL_ROUNDS_HOUR = 3        # at most this many unanswered rounds of calls to one station an hour
+WAKE_S = (15.0, 60.0)       # a station heard again: call it after a random 15-60 s (so two stations
+                            # that both have traffic don't call each other at the same moment)
+UNCONF_S = 30.0             # 2.0.6: the caller called again after our answer and then went quiet this long
+QUIET_LINK_S = 120.0        # nothing from the other station this long while something is under way: end it
+PEER_SILENT_DISC_S = 60.0   # ending a link and nothing heard from the other station this long: one DISC only
+JS8_DUP_S = 60.0            # 2.0.6: the same JS8 search again within this long is a copy: answer it once
+JS8_ONEWAY_N = 2            # answered this many searches from one station within JS8_ONEWAY_WIN ...
+JS8_ONEWAY_WIN = 600.0
+JS8_ONEWAY_QUIET = 900.0    # ... and it searches again: it doesn't hear us - stay quiet to it this long
+LOW_SNR_TURNS = 2           # 2.0.6: signal under the keep-going minimum this many answers in a row: pause the file
+ONEWAY_HEARD_S = 900.0      # heard this recently but not answering our calls: probably a one-way path
 # 1.9.9 limits (Settings > Limits, also in the New Message window); the operator sets each one
-LIM_DEFAULTS = dict(lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=5.0, lim_cool_min=5.0, lim_duty=50.0)
+LIM_DEFAULTS = dict(lim_snr=-5.0, lim_path_snr=-3.0, lim_time_min=7.0, lim_size_kb=5.0, lim_cool_min=5.0,
+                    lim_duty=50.0)
 ASK_LONG_CHOICES = [0, 5, 8, 15, 30]   # 1.9.14: ask before sends longer than this (min, 0 = never)
-LIM_CHOICES = dict(lim_snr=[-10, -8, -6, -5, -4, -3, -2, 0], lim_time_min=[3, 5, 7, 10, 12, 15],
+LIM_CHOICES = dict(lim_snr=[-10, -8, -6, -5, -4, -3, -2, 0], lim_path_snr=[-8, -6, -5, -4, -3, -2, 0, 3], lim_time_min=[3, 5, 7, 10, 12, 15],
                    lim_size_kb=[2, 5, 10, 20, 30, 50], lim_cool_min=[0, 2, 5, 10, 15, 30],
                    lim_duty=[0, 30, 50, 75])
 FILE_MIN_BYTES = 300        # a delivery with an attachment, or bigger than this, counts as a file
@@ -744,6 +758,30 @@ def o2_demod(x, abs_start, plen, bps, rate, foff):
         out.append((ok, piece))
         p += c + 2
     return out, snr
+
+
+# 2.0.6: signal report. Answers say how well this station hears the other one, so each side knows
+# both directions instead of guessing that the path is the same both ways. In the spare header byte
+# (0 = no report, so older versions read as "none"); ACK frames carry it in the top 6 bits of their
+# 24-bit chunk bitmap (HF8 uses 18 chunks at most).
+REPORT_TYPES = frozenset((T_CONREQ, T_CONACK, T_DATA, T_NAK, T_DISC, T_DISCACK, T_POLL))
+ACK_REP_SHIFT = 18
+
+
+def snr_byte(snr):
+    return 0 if snr is None else max(1, min(255, int(round(snr)) + 128))
+
+
+def byte_snr(b):
+    return None if not b else b - 128
+
+
+def snr_bits6(snr):
+    return 0 if snr is None else max(1, min(63, int(round(snr)) + 21))
+
+
+def bits6_snr(b):
+    return None if not b else b - 21
 
 
 def header_bytes(htype, lvl, flags, sid, seq, plen, aux):
@@ -1938,6 +1976,13 @@ class Engine:
         self.rx_next_key = None
         self.have_wait = None         # HAVE? sent on this link, waiting for the answer
         self.checkin_offer = None     # Network OFF: roll-call check-in waiting for the operator
+        # 2.0.6: not tying up the radio on paths that don't work
+        self.link_items = []          # messages queued while already linked to that station (resumable)
+        self.call_rounds = {}         # call -> times of unanswered rounds of calls (last hour)
+        self.oneway = {}              # call -> when it looked one-way (we hear it, it doesn't answer)
+        self._js8_ans = {}            # call -> times we answered its JS8 searches
+        self._js8_quiet = {}          # call -> stay quiet to its JS8 searches until this time
+        self._our_tx_end = -1e9
         self._reset_session()
         self.state = "idle"
 
@@ -1973,6 +2018,12 @@ class Engine:
         self.want_disc = False
         self.rx_msgs = {}
         self.we_initiated = False
+        self.peer_report = None       # 2.0.6: (snr, when) - how the other station says it hears us
+        self._unconf = None           # 2.0.6: we answered a call; the caller hasn't confirmed the link yet
+        self._peer_last = 0.0         # last time anything came from the other station in this link
+        self._low_turns = 0
+        self._wait_said = 0.0
+        self._auto_answered = False
         self.delivered = deque(maxlen=32)
         self.tx_level = int(self.cfg.get("start_level", 2))
         self.last_activity = 0.0
@@ -2172,7 +2223,9 @@ class Engine:
             self.next_unsolicited = now
 
     def cmd_abort(self, now):
-        self._link_down("Aborted")
+        if self.state == "idle":
+            return                            # 2.0.6: nothing to abort (no second "Aborted" line)
+        self._link_down("Aborted by you")
 
     def _next_msg_id(self):
         self.msg_counter = (self.msg_counter + 1) & 255
@@ -2280,6 +2333,7 @@ class Engine:
             if src == "HFC":
                 self.hfl_heard = getattr(self, "hfl_heard", {})
                 self.hfl_heard[call] = (snr, now)
+                self._wake(call, snr, now)
                 if ch in CH_OFF:
                     self.marks[call] = ("HFC", snr, now, self.main_hz() + CH_OFF[ch])
             else:
@@ -2444,7 +2498,14 @@ class Engine:
         if files:
             what += " + %d attachment%s" % (len(files), "" if len(files) == 1 else "s")
         if self.state == "connected" and self.peer == dst:
-            self._queue_msg(inner)            # already linked to that station
+            # already linked to that station: it goes now, but as an Outbox item (2.0.6), so a file
+            # stopped by the time limit or a weak signal resumes later instead of being dropped
+            q = self._new_oid()
+            item = dict(hdr=dict(src=self.mycall, dst=dst, id=q, hops=[]), inner=inner, tries=0,
+                        not_before=now, desc="%s to %s" % (what, dst), oid=q, t0=self.wall(), next=dst,
+                        done=False, answered=True)
+            self.link_items.append(item)
+            self._queue_msg(self._routed_body(item), item)
             return
         self._submit(dst, inner, "%s to %s" % (what, dst), now)
 
@@ -2482,6 +2543,8 @@ class Engine:
                                           time.strftime("%H:%M", time.localtime(time.time() + self.limit_wait_s(now))))
             elif i.get("lim_why"):
                 st = "waiting for a better path (%s)" % i["lim_why"]
+            elif i.get("why"):
+                st = i["why"]                      # 2.0.6: e.g. no answer - tries again at 14:10
             rows.append(dict(oid=i["oid"], desc=i["desc"], status=st))
         for i in self.auto_batch or []:
             if not i.get("done"):
@@ -2558,7 +2621,11 @@ class Engine:
                 waiting=[self._ser_item(i, now) for its in self.waiting.values() for i in its],
                 failed=[self._ser_item(i, now) for i in self.failed],
                 fwdbox=[self._ser_item(i, now) for i in self.fwdbox],
+                linked=[self._ser_item(i, now) for i in self.link_items if not i.get("done")],
                 archive=list(self.archive), d2d=self.d2d_out, rx_qids=self.rx_qids,
+                calls=dict(rounds={c: [now - x for x in v if now - x < 3600] for c, v in self.call_rounds.items()},
+                           oneway={c: now - x for c, x in self.oneway.items() if now - x < 3600},
+                           quiet={c: x - now for c, x in self._js8_quiet.items() if x > now}),
                 rx_partial={k: dict(buf=base64.b64encode(v["buf"]).decode(), cov=_ranges_of(v["cov"], 400),
                                     n=len(v["cov"]), total=v["total"], t=v["t"])
                             for k, v in self.rx_partial.items()}))
@@ -2580,7 +2647,14 @@ class Engine:
                 pass
             return 0
         n = 0
-        for key in ("fwdq", "sending"):                    # anything that was on its way: send again
+        cs = d.get("calls", {})
+        try:
+            self.call_rounds = {c: [now - float(a) for a in v] for c, v in cs.get("rounds", {}).items()}
+            self.oneway = {c: now - float(a) for c, a in cs.get("oneway", {}).items()}
+            self._js8_quiet = {c: now + float(a) for c, a in cs.get("quiet", {}).items()}
+        except (TypeError, ValueError, AttributeError):
+            pass
+        for key in ("fwdq", "sending", "linked"):          # anything that was on its way: send again
             for x in d.get(key, []):
                 self.fwdq.append(self._deser_item(x, now))
                 n += 1
@@ -2959,7 +3033,7 @@ class Engine:
                     continue
                 items = self.waiting.pop(target, [])
                 for item in items:
-                    self._fail(item, "no station reported a path to %s (try HFC? or ask %s to Call Out)"
+                    self._fail(item, "no station reported a path to %s - try HFC? or ask %s to Call Out"
                                % (target, target))
                 self.emit("route_fail", target=target, dropped=0, kept=len(items))
 
@@ -2982,9 +3056,15 @@ class Engine:
                 if block:
                     continue
                 e = self._measured_snr(i["next"], now)
-                if e is not None and e < self.lim("lim_snr"):
+                need = self.lim("lim_path_snr")        # 2.0.6: to start a file (the -5 dB one keeps it going)
+                ow = self.oneway.get(i["next"])
+                if ow is not None and now - ow < 1800 and not self.lim_override:
+                    # 2.0.6: we hear it but it doesn't answer us: no files until it does (texts still go)
+                    i["lim_why"] = "one-way path: %s hasn't answered us since %s" % (i["next"], self._clock(ow - now))
+                    continue
+                if e is not None and e < need and not self.lim_override:
                     i.setdefault("snr_wait", now)
-                    i["lim_why"] = "path %+.0f dB, files need %+.0f dB" % (e, self.lim("lim_snr"))
+                    i["lim_why"] = "path %+.1f dB, files need %+.1f dB to start" % (e, need)
                     if now - i["snr_wait"] > 1800:
                         self.fwdq.remove(i)
                         i.pop("snr_wait", None)
@@ -3018,10 +3098,23 @@ class Engine:
         exchange): only what the other station doesn't already have is sent, and a file it holds part
         of resumes from where it stopped."""
         big = []
-        for item in self.auto_batch or []:
+        tw, need = self.two_way(), self.lim("lim_path_snr")
+        weak = tw is not None and tw < need and not self.lim_override and self.peer_report is not None
+        for item in list(self.auto_batch or []):
             item["done"] = False
             item["answered"] = True       # the hop answered: the path is real
             if self._item_is_file(item):
+                if weak:
+                    # 2.0.6: now we know both directions, and one is too weak to start a file
+                    self.auto_batch.remove(item)
+                    item["not_before"] = self.now_hint + 300 + random.uniform(*WAKE_S)
+                    item.setdefault("snr_wait", self.now_hint)
+                    item["lim_why"] = "path %+.1f dB, files need %+.1f dB to start" % (tw, need)
+                    self.fwdq.append(item)
+                    self.emit("log", text="%s: we hear it at %+.1f dB, it hears us at %+.1f dB - too weak to start "
+                                          "%s (files need %+.1f dB both ways). It waits in the Outbox."
+                              % (self.peer, self.link_snr, self.peer_report[0], item["desc"], need))
+                    continue
                 big.append(item)
             else:
                 self._queue_msg(self._routed_body(item), item)
@@ -3055,8 +3148,35 @@ class Engine:
                      note=i.get("why", "")) for i in self.fwdbox]
         return rows
 
+    def _link_items_down(self, peer, now):
+        """2.0.6: the link ended with messages queued in it by hand: unfinished ones go to the Outbox
+        (part of a file got through: it resumes from there after the cooldown)."""
+        items, self.link_items = self.link_items, []
+        for it in items:
+            if it.get("done"):
+                continue
+            if it.pop("cut", False) or (it.get("sent_frac", 0) > 0.02 and self._item_is_file(it)):
+                it["cut"] = True
+                self._hold_resume(it, now)
+            else:
+                it.pop("sent_frac", None)
+                it["not_before"] = now + random.uniform(*WAKE_S)
+                self.fwdq.append(it)
+                self.emit("log", text="%s didn't finish in the link - it goes from the Outbox" % it["desc"])
+        self._outbox_changed()
+
+    def _half_open(self, why, now):
+        """2.0.6: we answered a call but the caller never heard our answer. It isn't in the link, so
+        nothing is sent (no DISC): our side just ends it."""
+        peer = self.peer
+        self.oneway[peer] = now
+        self.emit("log", text="%s - ending our side of the link (no DISC: it isn't linked). "
+                              "We hear %s, but it doesn't hear us: one-way path." % (why, peer))
+        self._link_down("Link ended: %s never heard our answer" % peer)
+
     def _auto_link_down(self, now):
         batch, self.auto_batch = self.auto_batch, None
+        rounded = False
         for item in batch or []:
             if item.get("done"):
                 continue
@@ -3075,7 +3195,12 @@ class Engine:
                 continue
             item.pop("_have", None)
             item["tries"] += 1
-            if ((item["tries"] >= FWD_RETRIES or not item.get("answered"))
+            noanswer = not getattr(self, "_last_answered", False)
+            if not rounded:
+                rounded = True
+                info = self._round_failed(item["next"], now, noanswer)
+                said = False
+            if ((item["tries"] >= FWD_RETRIES or noanswer)
                     and item["hdr"].get("src") == self.mycall and not item.get("searched")):
                 # our own message and the path we knew didn't answer (one full connect attempt
                 # with no reply at all, or repeated drops): avoid that hop for a while and look
@@ -3085,22 +3210,87 @@ class Engine:
                 self.routes.pop(item["hdr"]["dst"], None)
                 item["searched"], item["tries"] = True, 0
                 dst = item["hdr"]["dst"]
-                self.emit("log", text="%s did not answer; searching the network for another path to %s"
-                          % (hop, dst))
+                if not said:
+                    said = True
+                    self.emit("log", text="%s Searching the network for another path to %s."
+                              % (info or "%s did not answer." % hop, dst))
                 self.waiting.setdefault(dst, []).append(item)
                 if dst not in self.find_pending:
                     self.cmd_find(dst, now)
                 continue
             if item["tries"] >= FWD_RETRIES:
+                if info and not said:
+                    said = True
+                    self.emit("log", text=info)
                 self.emit("relay_fail", desc=item["desc"], hop=item["next"])
                 self.routes.pop(item["hdr"]["dst"], None)
                 self._fail(item, "next hop %s did not answer (%d tries)" % (item["next"], item["tries"]))
                 # (a relay holds it in its Forward box; the next Call Out tells the net: no extra TX)
             else:
-                item["not_before"] = now + 90 * item["tries"] + random.uniform(0, 30)
+                wait = self._call_wait(item["next"], now) if noanswer else 90 * item["tries"] + random.uniform(0, 30)
+                item["not_before"] = now + wait
+                item["backoff"] = bool(noanswer)
+                item["why"] = "no answer from %s - tries again at %s, or when it's heard" % (
+                    item["next"], self._clock(wait)) if noanswer else ""
                 self.fwdq.append(item)
-                self.emit("log", text="Could not deliver %s to %s, will retry" % (item["desc"], item["next"]))
+                if not said:
+                    said = True
+                    if noanswer:
+                        self.emit("log", text="%s Trying again at %s, or sooner if it's heard again."
+                                  % (info, self._clock(wait)))
+                    else:
+                        self.emit("log", text="%s didn't get through - trying again at %s"
+                                  % (item["desc"], self._clock(wait)))
         self._outbox_changed()
+
+    def _clock(self, secs):
+        return time.strftime("%H:%M", time.localtime(self.wall() + secs))
+
+    def _call_wait(self, hop, now):
+        """2.0.6: how long to wait before calling hop again after unanswered rounds: 5, 10, then
+        20 min, never more than CALL_ROUNDS_HOUR rounds an hour, plus 15-60 s at random so two
+        stations that both have traffic don't call each other at the same moment."""
+        r = [x for x in self.call_rounds.get(hop, []) if now - x < 3600]
+        k = max(1, len(r))
+        wait = CALL_BACKOFF_S[min(k - 1, len(CALL_BACKOFF_S) - 1)]
+        if len(r) >= CALL_ROUNDS_HOUR:
+            wait = max(wait, r[-CALL_ROUNDS_HOUR] + 3600 - now)
+        return wait + random.uniform(*WAKE_S)
+
+    def _round_failed(self, hop, now, noanswer):
+        """2.0.6: a round of calls to hop got no answer: count it (for the backoff) and say what
+        happened in words. Returns that text ("" if the link had connected)."""
+        calls = getattr(self, "_fail_calls", None) or (self.CONNECT_TRIES + 1)
+        self._fail_calls = None
+        if not noanswer:
+            return ""
+        self.call_rounds[hop] = [x for x in self.call_rounds.get(hop, []) if now - x < 3600] + [now]
+        h = self.heard.get(hop)
+        if (h is not None and now - h[0] < ONEWAY_HEARD_S and h[1] >= REACH_SNR
+                and getattr(self, "heard_src", {}).get(hop, "HFC") == "HFC"):
+            self.oneway[hop] = now
+            return ("No answer from %s after %d calls. We hear it at %+.1f dB (%s ago), but it may not hear us "
+                    "(one-way path)." % (hop, calls, h[1], fmt_age(now - h[0])))
+        return "No answer from %s after %d calls." % (hop, calls)
+
+    def _wake(self, call, snr, now):
+        """2.0.6: a station we stopped calling (no answer) was heard again on HF Courier: call it
+        soon, after a random 15-60 s, unless it already had its rounds this hour."""
+        if snr < REACH_SNR:
+            return
+        r = [x for x in self.call_rounds.get(call, []) if now - x < 3600]
+        if len(r) >= CALL_ROUNDS_HOUR:
+            return
+        woke = 0
+        for it in self.fwdq:
+            if it.get("next") == call and it.get("backoff") and it["not_before"] > now + WAKE_S[1]:
+                it["not_before"] = now + random.uniform(*WAKE_S)
+                it["why"] = ""
+                woke += 1
+        if woke:
+            self.emit("log", text="%s heard again (%+.1f dB) - calling it within a minute (%d message%s waiting)"
+                      % (call, snr, woke, "" if woke == 1 else "s"))
+            self._outbox_changed()
 
     def _on_routed(self, body, now):
         try:
@@ -4221,7 +4411,8 @@ class Engine:
         if st != self._limit_state or (why and now - getattr(self, "_lim_emit", -1e9) > 30):
             self._limit_state = st
             self._lim_emit = now
-            self.emit("limit_wait", n=st[0], secs=secs, why=why)
+            first = next((i["desc"] for i in self.fwdq if self._item_is_file(i)), "")
+            self.emit("limit_wait", n=st[0], secs=secs, why=why, what=first)
             self._outbox_changed()
         self._resume_tick(now)
 
@@ -4374,7 +4565,7 @@ class Engine:
                 if self.network_on else ""), lambda n, i=it: self._resume_go(i, n), title="Resume?",
                 auto_s=RESUME_AUTO_S if self.network_on else None, on_no=no)
 
-    def _cut_off(self, now):
+    def _cut_off(self, now, why=None):
         """The current file has been on the air longer than the max time per file: stop, keep what
         got through, disconnect. It resumes later (after the cooldown) from where it stopped."""
         c = self.cur
@@ -4384,8 +4575,12 @@ class Engine:
         if it is not None:
             it["cut"] = True
             it["sent_frac"] = frac
-            self.emit("log", text="%s: %.0f min limit per file reached at %d%% - stopping; it resumes later"
-                      % (it["oid"], lim, round(frac * 100)))
+            if why:
+                self.emit("log", text="%s: %s - pausing at %d%%; it resumes later from where it stopped"
+                          % (it["oid"], why, round(frac * 100)))
+            else:
+                self.emit("log", text="%s: %.0f min limit per file reached at %d%% - stopping; it resumes later"
+                          % (it["oid"], lim, round(frac * 100)))
         else:
             self.emit("log", text="File stopped at %d%%: over the %.0f min limit per file (Settings > Limits)"
                       % (round(frac * 100), lim))
@@ -4490,6 +4685,9 @@ class Engine:
         if t == T_ID and ok:
             call = f.payload.decode("utf-8", "replace").partition("|")[0]
             self.emit("station", call=call, snr=f.snr, text="ID")
+            if (self._unconf is not None and valid_call(call) == self.peer and self.state == "connected"
+                    and now - self._unconf["t"] > 3.0):
+                self._half_open("%s sent its ID instead of using our link" % self.peer, now)
             return
         if t == T_ROLLCALL and ok:
             self._on_rollcall(f, now)
@@ -4536,6 +4734,33 @@ class Engine:
                     self.emit("log", text="Ignored a connect from %s: not on your white list "
                                           "(Settings > Network > White list)" % src)
                 return
+            self.call_rounds.pop(src, None)       # 2.0.6: it can hear us well enough to call
+            if src == self.peer and self.state != "idle" and f.sid != self.sid:
+                if self.state == "connecting":
+                    # 2.0.6: we're calling each other at the same moment. One gives way: the station
+                    # whose callsign sorts later answers the other's call; its own traffic goes right after.
+                    if self.mycall > src:
+                        batch, self.auto_batch = self.auto_batch, None
+                        for it in batch or []:
+                            it["not_before"] = now + 5.0
+                            self.fwdq.append(it)
+                        self.emit("log", text="%s is calling us while we call it - answering its call "
+                                              "(our traffic for %s goes right after)" % (src, src))
+                        self._reset_session()
+                        self.state = "idle"
+                    else:
+                        if now - getattr(self, "_both_said", -1e9) > 60:
+                            self._both_said = now
+                            self.emit("log", text="%s is calling us while we call it - we keep calling, "
+                                                  "it answers ours" % src)
+                        return
+                else:
+                    # it started a new call, so it lost (or never had) our old link: start over
+                    self.emit("log", text="%s is calling again with a new link%s - starting over" % (
+                        src, ": it never heard our answer" if self._unconf is not None else ""))
+                    if self._unconf is not None:
+                        self.oneway[src] = now
+                    self._link_down("%s started a new link" % src)
             if self.state != "idle" and src != self.peer:
                 # 2.0.1: tell a station that can't hear our link that we're busy (once a minute),
                 # at our next turn (on our link's channel: a calling station listens to all channels)
@@ -4547,15 +4772,27 @@ class Engine:
                     self.emit("log", text="%s is calling us during the link with %s - telling it we're busy" % (src, self.peer))
                 return
             if self.state == "idle" or (self.state == "connected" and self.peer == src and self.sid == f.sid):
+                rp = byte_snr(getattr(f, "aux", 0))   # 2.0.6: how the caller hears us (if it says)
                 if self.state == "idle":
                     self._reset_session()
                     self.peer, self.sid = src, f.sid
                     self.sess_ch = getattr(f, "ch", 2)
-                    self.tx_level = max(1, min(level_for_snr(f.snr), HDR_SNR_CAP, self.max_level()))
+                    self.tx_level = max(1, min(level_for_snr(rp if rp is not None else f.snr), HDR_SNR_CAP,
+                                               self.max_level()))
                     self.learn(src)
                     self.last_id = now
                     self._set_state("connected")
                     self.emit("connected", peer=src)
+                    self._unconf = dict(t=now, repeats=0)
+                elif self._unconf is not None:
+                    self._unconf["repeats"] += 1
+                    self._unconf["t"] = now
+                    self.emit("log", text="%s called again: it didn't hear our answer (we hear it at %+.1f dB)"
+                              % (src, f.snr))
+                if rp is not None:
+                    self.peer_report = (rp, now)
+                    self.links[(self.mycall, src)] = (rp, now)
+                self._peer_last = now
                 self.link_snr = f.snr
                 self.pending_ctrl = [(T_CONACK, ("%s>%s" % (self.mycall, src)).encode())]
                 self.reply_at = now + self.REPLY_DELAY
@@ -4582,14 +4819,29 @@ class Engine:
             return                          # our session is on another channel
         self.last_activity = now
         self.link_snr = f.snr
+        self._peer_last = now
         self._hear(self.peer, f.snr, now, ch=getattr(f, "ch", None))
+        rp = None
+        if t == T_ACK:
+            rp = bits6_snr((getattr(f, "bitmap", 0) >> ACK_REP_SHIFT) & 63)
+        elif t in REPORT_TYPES:
+            rp = byte_snr(getattr(f, "aux", 0))
+        if rp is not None:
+            self.peer_report = (rp, now)
+            self.links[(self.mycall, self.peer)] = (rp, now)
+        if t in (T_DATA, T_ACK, T_NAK, T_POLL, T_DISC, T_HAVE, T_HAVEA) and self._unconf is not None:
+            self._unconf = None          # 2.0.6: the caller heard our answer: the link is real
         if t in (T_CONACK, T_ACK, T_DATA) and ok:
             # the peer decoded what we sent: the link works both ways right now
-            self.links[(self.mycall, self.peer)] = (f.snr, now)
+            if self.peer_report is None:     # an older version (no report): assume the same both ways
+                self.links[(self.mycall, self.peer)] = (f.snr, now)
+            self.oneway.pop(self.peer, None)
             self.dead.pop(tuple(sorted((self.mycall, self.peer))), None)
         self.await_until = None   # the peer took its turn
         if t == T_CONACK and ok and self.state == "connecting":
-            self.tx_level = max(1, min(level_for_snr(f.snr), HDR_SNR_CAP, self.max_level()))
+            them = self.peer_report[0] if self.peer_report else f.snr      # 2.0.6: how it hears us
+            self.tx_level = max(1, min(level_for_snr(them), HDR_SNR_CAP, self.max_level()))
+            self._auto_answered = True
             self._set_state("connected")
             self.last_id = now
             self.retries = 0
@@ -4612,6 +4864,13 @@ class Engine:
             if bitmap:
                 self.need_ack = (f.seq, rec, bitmap)
                 self.need_nak = False
+                for m in self.rx_msgs.values():          # 2.0.6: progress in the log
+                    got = m["cov"].count(1) if m.get("cov") is not None else 0
+                    if got:
+                        tot = m.get("total")
+                        self.emit("log", text="Receiving from %s: %s%s bytes so far, HF%d, %+.1f dB" % (
+                            self.peer, "{:,}".format(got), (" of %s" % "{:,}".format(tot)) if tot else "",
+                            f.lvl, f.snr))
             else:
                 self.need_nak = True
                 self.need_ack = None
@@ -4627,6 +4886,8 @@ class Engine:
                 self.outstanding = {}
                 self.unacked = False
                 self.retries = 0
+                if good and self.cur.get("file"):
+                    self.last_file_tx = now        # 2.0.6: the cooldown counts only file data that got through
                 rec = f.lvl if f.lvl in LEVELS else 1
                 frac = good / max(1, len(blocks))
                 if frac >= 1.0:
@@ -4638,6 +4899,27 @@ class Engine:
                 self.tx_level = max(1, min(self.tx_level, self.max_level()))
                 sent = self.cur["done"].count(1)
                 self.emit("tx_progress", sent=sent, total=len(self.cur["data"]))
+                total = len(self.cur["data"])
+                if total > 2 * CHUNK and sent < total:      # 2.0.6: progress in the log
+                    c = self.cur
+                    got = sent - c.get("sent0", 0)
+                    el = now - c.get("t0", now)
+                    left = (total - sent) * el / got if got > 0 and el > 0 else None
+                    self.emit("log", text="Sending %s: %s of %s bytes (%d%%), HF%d%s" % (
+                        c["item"]["desc"] if c.get("item") else "a message to %s" % self.peer,
+                        "{:,}".format(sent), "{:,}".format(total), 100 * sent // total, self.tx_level,
+                        (", about %s left" % _mmss(left)) if left else ""))
+                tw, ks = self.two_way(), self.lim("lim_snr")
+                if (self.cur.get("file") and self.cur.get("item") is not None and sent < total and tw is not None
+                        and tw < ks and not self.lim_override and not self.want_disc):
+                    self._low_turns += 1
+                    if self._low_turns >= LOW_SNR_TURNS:
+                        self._cut_off(now, why="signal dropped to %+.1f dB (files need %+.1f dB to keep going)" % (tw, ks))
+                        self.reply_at = now + self.REPLY_DELAY
+                        self.emit("status", **self.status())
+                        return
+                else:
+                    self._low_turns = 0
                 if sent >= len(self.cur["data"]):
                     d = self._describe(self.cur["data"])
                     if d is not None:
@@ -5051,6 +5333,26 @@ class Engine:
         return dict(calls=calls, snrs=snrs, total=total, air=air, sessions=sessions, cooldowns=cools,
                     hops=len(snrs))
 
+    def _js8_search_ok(self, frm, now):
+        """2.0.6: answer a station's JS8 search once (JS8Call can hand us the same one twice). If it
+        searches again within 10 min it didn't hear us: answer once more, then stay quiet to it."""
+        times = [x for x in self._js8_ans.get(frm, []) if now - x < JS8_ONEWAY_WIN]
+        if times and now - times[-1] < JS8_DUP_S:
+            return False
+        if now < self._js8_quiet.get(frm, -1e9):
+            return False
+        if len(times) >= JS8_ONEWAY_N:
+            self._js8_quiet[frm] = now + JS8_ONEWAY_QUIET
+            self.oneway[frm] = now
+            self.emit("log", text="%s keeps searching for us but doesn't hear our answers (one-way path). "
+                                  "Not answering its searches again until %s." % (frm, self._clock(JS8_ONEWAY_QUIET)))
+            return False
+        if times:
+            self.emit("log", text="%s searched for us again: it didn't hear our last answer - answering once more" % frm)
+        times.append(now)
+        self._js8_ans[frm] = times
+        return True
+
     def _js8_msg(self, m, now):
         """A directed message JS8Call decoded. Only HF Courier commands count: stations that don't
         send them aren't HF Courier stations and never go into Stations heard."""
@@ -5144,8 +5446,12 @@ class Engine:
             if not target:
                 return
             if target == self.mycall:
-                self.js8_out.append((now + random.uniform(0, 1), "%s HC31 %s" % (frm, self.mycall), None))
-                self.emit("log", text="%s is looking for us (JS8); answering" % frm)
+                if (self.state == "connected" and self.peer == frm
+                        and (self._unconf is not None or now - self._peer_last > 30)):
+                    self._half_open("%s is looking for us through JS8Call, so it isn't linked" % frm, now)
+                if self._js8_search_ok(frm, now):
+                    self.js8_out.append((now + random.uniform(0, 1), "%s HC31 %s" % (frm, self.mycall), None))
+                    self.emit("log", text="%s is looking for us (JS8); answering" % frm)
             elif self.network_on:
                 mp = self.my_path(target, now)
                 if mp:
@@ -5471,12 +5777,14 @@ class Engine:
         c = self.cur
         if c is not None and c.get("item") is not None and c.get("file"):
             c["item"]["sent_frac"] = c["done"].count(1) / max(1, len(c["data"]))
-            self.last_file_tx = self.now_hint
+        self._last_answered = self._auto_answered
         self._reset_session()
         self.msgq.clear()
         self.state = "idle"
         if self.auto_batch is not None:
             self._auto_link_down(self.now_hint)
+        if self.link_items:
+            self._link_items_down(peer, self.now_hint)
         self.emit("disconnected", peer=peer, why=why)
         self.emit("status", **self.status())
 
@@ -5496,8 +5804,7 @@ class Engine:
                     self.cur["done"][a:b] = b"\x01" * (b - a)
             if self.cur["done"].find(0) == -1:     # nothing left?! send it all rather than nothing
                 self.cur["done"] = bytearray(len(msg))
-        if self.cur.get("file"):
-            self.last_file_tx = self.now_hint      # cooldown counts from the last file data we sent
+            self.cur["sent0"] = self.cur["done"].count(1)
         if not self.unacked:
             self.outstanding = {}
         self.unacked = True
@@ -5536,7 +5843,8 @@ class Engine:
             return fr
         if self.need_ack is not None:
             seq, rec, bitmap = self.need_ack
-            fr.append((T_ACK, min(rec, self.max_level()), 0, seq, bitmap, b""))
+            bm = (bitmap & ((1 << ACK_REP_SHIFT) - 1)) | (snr_bits6(self._my_report(now)) << ACK_REP_SHIFT)
+            fr.append((T_ACK, min(rec, self.max_level()), 0, seq, bm, b""))
             self._last_ack = self.need_ack            # 2.0.1: repeated if the peer asks "are you there?"
             self.need_ack = None
         if self.want_disc and not self.unacked:
@@ -5688,6 +5996,7 @@ class Engine:
         self._housekeeping(now)
         if self.tx_busy:
             return None
+        self._link_watch(now)
         pol, why = self.policy(now) if self.policy else ("ok", "")
         if why != self._last_why:
             self._last_why = why
@@ -5835,7 +6144,7 @@ class Engine:
             if not connecting and getattr(self.rx, "busy_real", rx_busy):
                 if getattr(self, "_hold_t0", None) is None:
                     self._hold_t0 = now
-                elif now - self._hold_t0 > 5.0 and not getattr(self, "_hold_said", False):
+                elif now - self._hold_t0 > FRAME_MAX_S and not getattr(self, "_hold_said", False):
                     self._hold_said = True        # 2.0.4: a held answer explains itself in the log
                     r = self.rx
                     self.emit("log", text="Our answer to %s is waiting: the receiver thinks a frame is arriving "
@@ -5855,10 +6164,19 @@ class Engine:
                 self.await_until = now + 1.0
             else:
                 self.await_until = None
+                if self.state == "disconnecting" and now - self._peer_last > PEER_SILENT_DISC_S:
+                    # 2.0.6: nothing heard from it for a while - it has probably gone: one DISC is enough
+                    self._link_down("Link ended (nothing heard from %s for %.0f s, so no more DISCs)"
+                                    % (self.peer, now - self._peer_last))
+                    self.id_pending = True
+                    return None
                 self.retries += 1
                 lim = self.CONNECT_TRIES if self.state == "connecting" else self.MAX_RETRIES
                 if self.retries > lim:
-                    self._link_down("Link failed (no response from %s)" % self.peer)
+                    self._fail_calls = self.retries
+                    self._link_down("Link failed (no response from %s %s)" % (
+                        self.peer, ("to %d calls" % self.retries) if self.state == "connecting"
+                        else ("after %d tries" % self.retries)))
                     self.id_pending = True          # identify at the end of the communication
                     return None
                 self.tx_level = max(1, self.tx_level - 1)
@@ -5918,6 +6236,28 @@ class Engine:
         self.force_tx = False
         return self._render(frames)
 
+    def _link_watch(self, now):
+        """2.0.6: say what a link is waiting for, and end one the other station has left."""
+        if self.state != "connected" or self.reply_at is not None:
+            return
+        u = self._unconf
+        if u is not None and u["repeats"] >= 1 and now - u["t"] > UNCONF_S:
+            self._half_open("%s called again after our answer, then went quiet" % self.peer, now)
+            return
+        rx_part = any(m.get("cov") and m["cov"].count(1) for m in self.rx_msgs.values())
+        if not (self.unacked or self.cur is not None or self.have_wait is not None or rx_part) or self.want_disc:
+            return
+        heard = now - self._peer_last
+        quiet = now - max(self._peer_last, self._our_tx_end)
+        if heard > QUIET_LINK_S and not self.unacked and self.await_until is None:
+            self.emit("log", text="Nothing heard from %s for %d min - ending the link" % (self.peer, heard // 60))
+            self.want_disc = True
+            self.next_unsolicited = now
+            return
+        if quiet > 30 and now - self._wait_said > 30:
+            self._wait_said = now
+            self.emit("log", text="Waiting for %s: nothing heard for %.0f s" % (self.peer, heard))
+
     def _busy_wait(self, now):
         """Listen before talk. If our own traffic has waited 60 s for a busy channel, ask the
         operator; 'Transmit anyway' (force_tx) skips the wait once."""
@@ -5975,9 +6315,12 @@ class Engine:
             self._tx_off = CH_OFF.get(self.sess_ch, 0.0)
         audio = []
         gap = np.zeros(int(0.04 * FS), np.float32)
+        rep = self._my_report(now)
         for i, (t, lvl, flags, seq, aux, p) in enumerate(frames):
             if i < len(frames) - 1:
                 flags |= F_FOLLOW
+            if t in REPORT_TYPES and not aux:
+                aux = snr_byte(rep if t != T_CONREQ else self._heard_report(now))
             sid = self.sid if t not in (T_ROLLCALL, T_CHECKIN, T_ROLLACK, T_UNPROTO, T_FIND, T_FOUND,
                                         T_FREQ, T_FHAVE) else 0
             if t in (T_FILL, T_FDATA, T_FNEXT):
@@ -5993,7 +6336,26 @@ class Engine:
     def _conreq(self):
         return (T_CONREQ, 1, 0, 0, 0, ("%s>%s" % (self.mycall, self.peer)).encode())
 
+    def _my_report(self, now):
+        """2.0.6: how we hear the other station now (for the signal report in our frames)."""
+        if self.peer and self.link_snr is not None and now - self._peer_last < 600:
+            return self.link_snr
+        return None
+
+    def _heard_report(self, now):
+        """For a call: how we last heard the station we're calling (Stations heard, last 10 min)."""
+        h = self.heard.get(self.peer) if self.peer else None
+        return h[1] if h and now - h[0] < 600 and getattr(self, "heard_src", {}).get(self.peer, "HFC") == "HFC" else None
+
+    def two_way(self):
+        """2.0.6: the weaker direction of this link: how we hear it and how it says it hears us."""
+        a = self.link_snr
+        b = self.peer_report[0] if self.peer_report else None
+        vals = [v for v in (a, b) if v is not None]
+        return min(vals) if vals else None
+
     def tx_done(self, now):
+        self._our_tx_end = now
         w = getattr(self, "_qsy_watch", None)
         if w and w.get("own"):
             self._qsy_watch = None
@@ -7938,7 +8300,7 @@ OLD_CFG_PATH = os.path.join(os.path.expanduser("~"), ".hflink.json")   # 2.0.0: 
 DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto", ptt_line="", ptt_from="",
                 js8_channels=False, slow_pc=False, theme="Olive drab",
                 retries=3, partial_hours=48, wf_smooth="Medium", wf_marks=True, test_log=False, ask_long_min=8, show_tips=True,
-                lim_snr=-5.0, lim_time_min=7.0, lim_size_kb=10.0, lim_cool_min=10.0, lim_duty=50.0, fldigi_on=False, fldigi_host="127.0.0.1",
+                lim_snr=-5.0, lim_path_snr=-3.0, lim_time_min=7.0, lim_size_kb=5.0, lim_cool_min=5.0, lim_duty=50.0, fldigi_on=False, fldigi_host="127.0.0.1",
                 fldigi_port=7362, flmsg_path="", flmsg_copy=False,
                 low_power=False, auto_setup_done=False,
                 flrig_host="127.0.0.1", flrig_port=12345, port="COM3",
@@ -8169,7 +8531,7 @@ def fmt_mhz(f):
 
 def lim_label(k, v):
     v = float(v)
-    if k == "lim_snr":
+    if k in ("lim_snr", "lim_path_snr"):
         return "%+.0f dB" % v
     if k == "lim_time_min":
         return "%g min" % v
@@ -9787,6 +10149,7 @@ class App:
         self._emg_look()
         self._lan_look()
         self._draw_roster()
+        self.root.after(300, self._attach_tips)    # 2.0.5: the rebuilt window gets its tooltips back
 
     def apply_theme(self):
         """Change the colors of everything that's open, right now (1.9.13)."""
@@ -10407,8 +10770,8 @@ class App:
         lf = ttk.Frame(f)
         lf.grid(row=7, column=0, columnspan=2, sticky="we", pady=(10, 0))
         ttk.Label(lf, text="Limits:", style="Dim.TLabel").grid(row=0, column=0, sticky="w")
-        lims = (("lim_snr", "min SNR"), ("lim_time_min", "max time"), ("lim_size_kb", "max size"),
-                ("lim_cool_min", "cooldown"), ("lim_duty", "TX duty"))
+        lims = (("lim_path_snr", "start SNR"), ("lim_snr", "keep SNR"), ("lim_time_min", "max time"),
+                ("lim_size_kb", "max size"), ("lim_cool_min", "cooldown"), ("lim_duty", "TX duty"))
         for j, (k, lab) in enumerate(lims):
             ttk.Label(lf, text=lab, style="Dim.TLabel").grid(row=0, column=1 + j, sticky="w", padx=4)
             lv = tk.StringVar(value=lim_label(k, cfg_float(self.cfg, k, LIM_DEFAULTS[k])))
@@ -11880,8 +12243,11 @@ class App:
                     self._have_skip(kw)
                 elif ev == "limit_wait":
                     self._lim_wait = dict(n=kw["n"], until=time.monotonic() + kw["secs"], why=kw["why"])
-                    if kw["n"] and kw["why"]:
-                        self.log("File traffic waiting: %s" % kw["why"])
+                    key = kw["why"].split(" (")[0]
+                    if kw["n"] and kw["why"] and (key != getattr(self, "_lim_said", ("", 0))[0]
+                                                  or time.monotonic() - self._lim_said[1] >= 120):
+                        self._lim_said = (key, time.monotonic())      # 2.0.6: once, then every 2 min
+                        self.log("%s waits: %s (Settings > Limits)" % (kw.get("what") or "File traffic", kw["why"]))
                 elif ev == "limit_refused":
                     self.write(kw["text"], "err")
         except queue.Empty:
@@ -12170,7 +12536,9 @@ class App:
             "wl_on": ("White list: only roster stations and the callsigns below can use my station", "check", None),
             "wl_extra": ("White list: also allow these callsigns", "entry", None),
             "hold_hours": ("Keep held traffic for (hours, 0 = until delivered)", "entry", None),
-            "lim_snr": ("Minimum SNR for sending files", "combo", [lim_label("lim_snr", v) for v in LIM_CHOICES["lim_snr"]]),
+            "lim_snr": ("Minimum SNR to keep a file going", "combo", [lim_label("lim_snr", v) for v in LIM_CHOICES["lim_snr"]]),
+            "lim_path_snr": ("Minimum SNR to start a file (both ways)", "combo",
+                             [lim_label("lim_path_snr", v) for v in LIM_CHOICES["lim_path_snr"]]),
             "lim_time_min": ("Max time per file (per connection)", "combo",
                              [lim_label("lim_time_min", v) for v in LIM_CHOICES["lim_time_min"]]),
             "lim_size_kb": ("Max file size (sending, relaying, receiving, Get file)", "combo",
@@ -12210,7 +12578,7 @@ class App:
             ("Speed & Links", ["max_level", "start_level", "resp_timeout", "idle_disc_min", "max_hops", "retries"]),
             ("Channels", ["js8_channels", "slow_pc"]),
             ("Network", ["wl_on", "wl_extra", "share_files", "hold_hours", "partial_hours"]),
-            ("Limits", ["lim_snr", "lim_time_min", "lim_size_kb", "lim_cool_min", "lim_duty", "ask_long_min"]),
+            ("Limits", ["lim_path_snr", "lim_snr", "lim_time_min", "lim_size_kb", "lim_cool_min", "lim_duty", "ask_long_min"]),
             ("FLMSG", ["flmsg_path", "flmsg_copy"]),
             ("LAN test", ["net_snr", "net_peers", "net_port"]),
         ]
