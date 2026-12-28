@@ -114,10 +114,39 @@ if __name__=='__main__':
     if what in ('arq','all'):
         for snr, fs in ((15, 2000), (3, 2000), (-5, 1000)): session_test(snr, fs)
 
+def voice_qrm(n, rng, shift=0.0):
+    """2.0.9: a made-up SSB talker (harmonics moving through formants, syllables, phrases and pauses),
+    n samples, mean power 1 while talking. shift = how far off frequency we hear it (Hz)."""
+    FS = H.FS
+    m = n + FS
+    t = np.arange(m) / FS
+    k = np.arange(0, m / FS + 1, .2)
+    f0 = rng.uniform(95, 190)
+    vib = f0 * (1 + 0.12 * np.interp(t, k, rng.normal(0, 1, len(k))))
+    ph = 2 * np.pi * np.cumsum(vib) / FS
+    F1 = np.interp(t, k, rng.uniform(300, 800, len(k)))
+    F2 = np.interp(t, k, rng.uniform(900, 2300, len(k)))
+    x = np.zeros(m)
+    for h in range(2, 26):
+        f = h * vib
+        a = np.exp(-((f - F1) / 130) ** 2) + 0.4 * np.exp(-((f - F2) / 180) ** 2) + 0.03
+        ff = f + shift
+        a = np.where((f > 300) & (f < 2700) & (ff > 100) & (ff < FS / 2 - 100), a, 0)
+        x += a * np.cos(h * ph + 2 * np.pi * shift * t + rng.uniform(0, 6.28))
+    y = x * np.interp(t, k, rng.uniform(0, 1, len(k)))
+    y /= np.sqrt(np.mean(y ** 2) + 1e-12)
+    gate, p = np.zeros(m), -rng.uniform(0, 4)
+    while p < m / FS:
+        d = rng.uniform(1.5, 6)
+        gate[max(0, int(p * FS)):max(0, int((p + d) * FS))] = 1
+        p += d + rng.uniform(.3, 2.0)
+    return (y * gate)[:n]
+
+
 class MultiSim:
     """Several stations on one frequency. Each radio's dial is off by its own amount,
     so station b hears station a shifted by (dial_a - dial_b) Hz."""
-    def __init__(self, calls, snr, cfgs=None, dial_err=25.0, seed=7, links=None, real=None, path_db=None):
+    def __init__(self, calls, snr, cfgs=None, dial_err=25.0, seed=7, links=None, real=None, path_db=None, qrm=None):
         """real (2.0.4): make it like real equipment instead of perfect. A dict, all optional:
           delay   (lo, hi) s   each station's audio delay (sound card buffers, key-up, network)
           drop    p            chance per 0.1 s that a station loses 0.1-0.4 s of received audio
@@ -128,6 +157,9 @@ class MultiSim:
         path_db (2.0.6): {(from, to): dB} - one direction weaker or stronger than the band SNR, so a
         path can be one-way (e.g. -40 = 'to' never hears 'from'). Change it while running to fade a path."""
         self.path_db = dict(path_db or {})
+        # qrm (2.0.9): {call: dB} - a voice on the frequency that only this station hears, dB over our signal
+        self.qrm = dict(qrm or {})
+        self._qrm = {}
         self.real = real or {}
         self.links = links   # None = everyone hears everyone; else set of frozenset pairs
         self.ev = {c: [] for c in calls}
@@ -176,6 +208,12 @@ class MultiSim:
                     if self.rng.random() < self.real.get("clicks", 0.0):
                         k = int(self.rng.integers(0, n - 8))
                         air[c][k:k + 8] += self.rng.choice([-1, 1]) * self.rng.uniform(0.5, 1.5)
+            for c, db in self.qrm.items():
+                buf, p = self._qrm.get(c, (np.zeros(0), 0))
+                if p + n > len(buf):
+                    buf, p = voice_qrm(60 * H.FS, self.rng, self.rng.uniform(-300, 300)), 0
+                air[c] = air[c] + buf[p:p + n] * (H.AMP_FSK / np.sqrt(2)) * 10 ** (db / 20)
+                self._qrm[c] = (buf, p + n)
             for c, e in self.st.items():
                 if self.tx[c] is None: e.feed(air[c], self.t)
             for c, e in self.st.items():
@@ -190,8 +228,8 @@ class MultiSim:
     def events(self, c, name): return [k for e, k in self.ev[c] if e == name]
 
 def rollcall_test(n_roster=10, n_new=3, snr=-3, seed=7):
-    roster = ['W7A%02d' % i for i in range(n_roster)]
-    new = ['N7N%02d' % i for i in range(n_new)]
+    roster = ['W7A%s%s' % (chr(65 + i // 26), chr(65 + i % 26)) for i in range(n_roster)]
+    new = ['N7N%s%s' % (chr(65 + i // 26), chr(65 + i % 26)) for i in range(n_new)]
     calls = ['N0NCS'] + roster + new
     cfgs = {c: dict(network=True) for c in calls}        # 1.9.9: Network OFF stations ask before checking in
     cfgs['N0NCS'] = dict(roster=roster, open_slots=7, network=True)

@@ -104,6 +104,14 @@ in whole dB:
 Uses: the speed a station sends at after a connect (from how the other station hears it), the
 minimum SNR to start a file (both ways), and the keep-going minimum during a file.
 
+### 5b. Repeats of a damaged block (2.0.9)
+
+A repeated DATA frame has a new header (sequence number, report) but the same coded data, and the interleaver is
+the same for a given frame format. A receiver keeps the soft bits of a block that failed its CRC (for 120 s of
+listening) and adds the data bits of the next copy to them; header bits are never added across different headers.
+NAK ("heard you, data damaged") proves the link is alive: it resets the sender's retry count. After 8 NAKs in a
+row the sender pauses the file.
+
 ## 6. Frame types
 
 | Type | Name | Payload (UTF-8 unless noted) |
@@ -132,6 +140,18 @@ minimum SNR to start a file (both ways), and the keep-going minimum during a fil
 | 26 | HAVEA | `sha8` (2.0.2): "have it, stop". The receiver already has exactly this file; it says so in its next two turns. The sender stops sending that file. It waits for the end of the transmission the HAVE came in before answering (2.0.8) |
 
 ## 7. Roll call check-ins (narrow parallel channels)
+
+### 7.0 Fast roll call (2.0.9)
+
+* ROLLCALL: `NCS|7||text|Fnn,Gnnnnn`: no names. `F` = number of spots: 14 (spots 0-6 = the 7 narrow channels of channel 2, spots 7-13 = the same 7 on channel 1, 600 Hz lower) or 7 (channel 2 only). `G` = ms from the end of the frame to the group. Older versions ignore `F` and see a roll call with 7 open positions in one group.
+* Spot = (place in the imported group roster, or CRC-32 of the callsign) mod (spots). Every station checks in at once, 0.2 s after the group opens. Net control listens 13.2 s.
+* ROLLACK: `NCS|CALL1,CALL2,…|Rr,Nn,Fnn,Gnnnnn`. All calls logged so far while there are 5 or fewer, else only those not listed before. With `R`, n more groups (1, 2 or 4) start G ms later, 15 s apart; stations not logged answer in a new spot (first retry with n > 1: same rule, mod spots × n; otherwise random). Without `R` the roll call is over.
+* Another group opens after the first one (unless everyone on net control's list was logged), and as long as signals with clean sync at both ends can't be read (stations on the same spot), at most 4 more, and not after two groups in a row with nobody new.
+* A group in which no spot rises above the noise beside and between the channels in its first 5 s ends the roll call.
+* Check-ins heard up to 4 minutes after the roll call still count.
+* A check-in below −22 dB, or whose text isn't shaped like a callsign (and isn't known), is discarded as noise.
+
+### 7.1 Roll calls from older versions (still answered)
 
 * After a ROLLCALL ends, check-ins are sent in groups of 7, at the same time, on 7 channels 70 Hz apart: channel k has tone 0 at 1500 + (k − 3)·70 − 27.34 Hz.
 * Roster position p uses group ⌊p/7⌋ and channel p mod 7. Groups are 11.4 s + 1.6 s apart, timed from the end of the ROLLCALL frame, so no clock synchronization is used. Stations not on the roster pick a random free position.
@@ -170,7 +190,7 @@ When JS8Call is running, HF Courier sends these as ordinary JS8 messages through
 * Only stations that send these commands are HF Courier stations. Other JS8 traffic is ignored and never enters Stations heard or the routing map.
 * A station that hears `HFC` answers to a caller whose `HFC?` it didn't hear sends `HC20` once the answers have been quiet for 45 s.
 * A station that hears an `HC31` for the same caller and target that is at least as good as the one it was about to send drops its own.
-* Without JS8Call the same functions use HF Courier's own frames: HFC? = ROLLCALL with `S`; HC20 = Call Out (7a); HC30/HC31 = FIND/FOUND (8); HC40/HC41 = UNPROTO text `HC40 FREQ` / `HC41`.
+* 2.0.9: GROUP is `@HFC` for everyone; `HFC?`, `HC20` and `HC30` to any group except @ALLCALL are accepted. They go out on HF Courier's own signal first: roll call and Call Out always both ways, Find through JS8 only without an answer. HF Courier's own frames: HFC? = ROLLCALL (7.0); HC20 = Call Out (7a); HC30/HC31 = FIND/FOUND (8); HC40/HC41 = UNPROTO text `HC40 FREQ` / `HC41`.
 
 ## 8. Network (relay) operation
 

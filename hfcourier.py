@@ -57,7 +57,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HF Courier"
-VERSION = "2.0.8-dev"
+VERSION = "2.0.9-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -153,12 +153,24 @@ CHECKIN_LEVEL = 2           # level used for ROLLCALL / ROLLACK frames
 CHECKIN_TEXT_MAX = 8        # status text in a narrow check-in
 ROSTER_MAX = 49             # 7 groups x 7 channels
 ROLLCALL_GAP = 1.0          # seconds from end of ROLLCALL to start of group 1
+# 2.0.9: fast roll call. The call carries no names; everyone on the air answers at once in one of 14 spots
+# (7 narrow signals on channel 2 and 7 on channel 1). Stations still on 2.0.8 or older read it as a short roll
+# call with 7 open positions on channel 2, so they answer too.
+RC_FAST_LEN = 13.2          # seconds to listen for one group of answers (11.4 s signal + sound card and radio delays)
+RC_FAST_ROUNDS = 4          # more chances after the first group, each only while it's needed
+RC_QUIET_S = 5.0            # nobody has started this long after a group opens: that's the end
+RC_LATE_S = 240.0           # a check-in heard this soon after our roll call still counts (JS8, operator said yes late)
+RC_JS8_S = 75.0             # answers to the JS8 part come in within this time
+HFC_GROUP = "@HFC"          # 2.0.9: the one JS8 group every HF Courier station uses
 RC_EXTRA_ROUNDS = 1         # after the roll call: one "second chance" round for stations not logged
 
 NB_SPS = 1024               # 7.8125 baud
 NB_SPACING = FS / NB_SPS    # 7.8125 Hz tone spacing
 NB_TONES = 8                # 8-FSK, 62.5 Hz wide
+RC_TEXT = "Stations please check in"
 NB_CHANNELS = 7
+NB_CLASH = 4.5              # 2.0.9: an unreadable signal with a start and end this clean (8 = perfect) is two stations
+NB_MIN_SNR = -22.0          # 2.0.9: a "check-in" weaker than this is noise (real ones stop decoding near -19)
 NB_CH_SPACING = 70.0
 NB_DATA_BYTES = 12          # callsign (10) + status (8), packed base-40
 NB_RS = 14
@@ -192,7 +204,9 @@ REACH_SNR = -8.0            # a hop at least this good counts as a usable path (
 TARGET_WINDOW_S = 0.5       # after a FIND, the target answers first (relays from 0.5 s on, best path first)
 MAX_WAIT_S = 4.0            # 1.9.8: no wait before transmitting is longer than this
 TARGET_REPEAT_S = 4.0       # the target repeats its answer once (listen-before-talk keeps it apart)
+MEMO_S = 120.0              # 2.0.9: a damaged copy is kept this long (seconds of listening) to add repeats to
 FRAME_MAX_S = 16.0          # 2.0.4: longest real frame (HF1 data, 14.3 s) plus margin
+FIND_FIRST_S = 25.0         # 2.0.9: with JS8Call running, our own search waits this long before JS8 is used too
 FIND_WAIT_S = 45.0          # how long a search waits for answers (2.0.4: through JS8Call, counted from
 JS8_AIR_MAX_S = 75.0        # when JS8Call finishes sending it; at most this long for it to get on the air)
 FIND_DECIDE_S = 4.5         # after the last Find answer, this long with nothing more heard: decide
@@ -210,6 +224,7 @@ JS8_DUP_S = 60.0            # 2.0.6: the same JS8 search again within this long 
 JS8_ONEWAY_N = 2            # answered this many searches from one station within JS8_ONEWAY_WIN ...
 JS8_ONEWAY_WIN = 600.0
 JS8_ONEWAY_QUIET = 900.0    # ... and it searches again: it doesn't hear us - stay quiet to it this long
+NAK_MAX = 8                 # 2.0.9: "heard you, but the data was damaged" this many times in a row: pause
 LOW_SNR_TURNS = 2           # 2.0.6: signal under the keep-going minimum this many answers in a row: pause the file
 ONEWAY_HEARD_S = 900.0      # heard this recently but not answering our calls: probably a one-way path
 # 1.9.9 limits (Settings > Limits, also in the New Message window); the operator sets each one
@@ -223,6 +238,8 @@ FILE_MIN_BYTES = 300        # a delivery with an attachment, or bigger than this
 HAVE_WAIT_S = 60.0          # HAVE? not answered in this long (older version): send everything
 RESUME_AUTO_S = 15.0        # Network ON: a cut-off file resumes by itself if nobody answers the pop-up
 DUTY_WINDOW_S = 600.0       # TX duty limit: share of the last 10 minutes spent transmitting
+LINK_HOLD_S = 25.0          # 2.0.9: heard one side of someone's transfer this recently: it's still going on
+WEAK_LINK_SNR = -7.0        # a link this weak: even a faint "maybe a signal" may be the other station
 LINK_SEEN_S = 20.0          # a channel with another HF Courier link decoded this recently is in use
 CC_HOLD_S = 1800            # an offer to carry ("CC") stays in our notes for 30 min
 PICKUP_GAP_S = 600          # ask the same holder for our traffic at most every 10 min
@@ -878,6 +895,38 @@ def cw_llr(x, fm, foff):
     return np.clip(llr.ravel(), -30, 30), P
 
 
+LLR_CLIP = 6.0          # 2.0.9: no single tone counts for more than this in a noisy block
+
+
+def cw_llr_robust(P, fm):
+    """2.0.9: soft bit values for a block with interference in it (voice, static crashes). Each tone's
+    and each symbol's own noise is measured, so a burst or a steady carrier only spoils the bits it
+    really hit, and no single tone can outvote the rest of the block. P = tone powers from cw_llr."""
+    order = mod_params(fm["mod"])[0]
+    bps = int(math.log2(order))
+    srt = np.sort(P, 1)
+    g = np.mean(srt[:, :-1]) + 1e-12
+    tone = np.median(P, 0) / math.log(2) + 1e-12
+    sym = np.median(P, 1) / math.log(2)
+    n0 = np.maximum(np.maximum(tone[None, :], sym[:, None]), 0.3 * g)
+    m = np.minimum(P / n0, 60.0)
+    lab = LABELS[order]
+    llr = np.zeros((len(P), bps))
+    for j in range(bps):
+        b = (lab >> (bps - 1 - j)) & 1
+        llr[:, j] = _lse(m[:, b == 0]) - _lse(m[:, b == 1])
+    return np.clip(llr.ravel(), -LLR_CLIP, LLR_CLIP)
+
+
+def cw_data_bits(fm, fid):
+    """2.0.9: where a block's data bits are (everything after the header). A repeat carries a new
+    header (block number, signal report) but the same data, so only these bits can be added up."""
+    nb = cw_info_bits(fm)
+    n = cc_len(nb, fm["rate"])
+    first = int(math.ceil((HDR_BYTES * 8 + 6) * n / float(nb))) + 2      # + the coder's 6-bit memory
+    return _cw_perm(n, fid)[first:]
+
+
 def _lse(a):
     mx = a.max(1)
     return mx + np.log(np.exp(a - mx[:, None]).sum(1))
@@ -1439,7 +1488,7 @@ def nb_fit(x, s0, f0, d):
     return dict(snr=snr, start=best[1], f=fb, tones=tones)
 
 
-def nb_decode(x, max_sigs=12, _second=False, _seen=None):
+def nb_decode(x, max_sigs=12, _second=False, _seen=None, center=CENTER, info=None):
     """Find and decode every narrow check-in in x (any frequency in the passband).
     Returns list of dict(call, status, snr, freq). After a first pass, the signals found are
     subtracted and the rest is decoded again, so a weak station next to a strong one is found."""
@@ -1450,8 +1499,8 @@ def nb_decode(x, max_sigs=12, _second=False, _seen=None):
     if M < 1:
         return []
     binhz = FS / nfft
-    bmin = int((CENTER - BW / 2 - 25) / binhz)
-    bmax = int((CENTER + BW / 2 + 25) / binhz)
+    bmin = int((center - BW / 2 - 25) / binhz)
+    bmax = int((center + BW / 2 + 25) / binhz)
     frames = np.lib.stride_tricks.sliding_window_view(x, NB_SPS)[::hop][:nfr]
     S = np.fft.rfft(frames, nfft, axis=1)[:, bmin:bmax]
     P = (S.real ** 2 + S.imag ** 2).astype(np.float64)
@@ -1466,11 +1515,12 @@ def nb_decode(x, max_sigs=12, _second=False, _seen=None):
             den += rows[:, 2 * k: 2 * k + nb]
     score = num / (den / NB_TONES + 1e-12)
     out, seen = [], (_seen if _seen is not None else set())
-    fits = []
+    fits, bad = [], []
     for _ in range(max_sigs):
         t0, b0 = np.unravel_index(np.argmax(score), score.shape)
         if score[t0, b0] < 2.2:
             break
+        top = score[t0, b0]
         lo, hi = max(0, b0 - 9), min(nb, b0 + 10)
         score[:, lo:hi] = 0                       # one signal per ~35 Hz
         idx = 4 * (7 + np.arange(NB_DATA_SYMS)) + t0
@@ -1483,10 +1533,12 @@ def nb_decode(x, max_sigs=12, _second=False, _seen=None):
         coded = np.packbits(bits).tobytes()
         bconf = np.repeat(conf, 3)[:NB_CODED * 8].reshape(-1, 8).min(1)
         d = rs_decode_soft(coded, bconf, NB_RS)
-        if d is None:
+        res = nb_unpack(d) if d is not None else None
+        if res is None:
+            if info is not None and top >= NB_CLASH:               # a real signal's start and end, but unreadable:
+                bad.append((bmin + b0) * binhz + 3.5 * NB_SPACING)      # two stations on the same spot?
             continue
-        res = nb_unpack(d)
-        if res is None or res[0] in seen:
+        if res[0] in seen:
             continue
         seen.add(res[0])
         fit = nb_fit(x, int(t0) * hop, (bmin + b0) * binhz, d)
@@ -1502,11 +1554,20 @@ def nb_decode(x, max_sigs=12, _second=False, _seen=None):
             out.append(dict(report=True, rep=int(res[0][2:], 16), entries=res[1], snr=snr, freq=f))
         else:
             out.append(dict(call=res[0], status=res[1], snr=snr, freq=f))
-    if not _second and fits and max(f_["snr"] for f_ in fits) > 3.0:
+    if not _second and fits and (info is not None or max(f_["snr"] for f_ in fits) > 3.0):
         xr = x.copy()
         for f_ in fits:
             nb_subtract(xr, f_)
-        out += nb_decode(xr, max_sigs, _second=True, _seen=seen)
+        if info is not None:              # count clashes in what's left: a strong signal's edges look like one
+            info["got"] = [f_["f"] + 3.5 * NB_SPACING for f_ in fits]
+        bad = []
+        out += nb_decode(xr, max_sigs, _second=True, _seen=seen, center=center, info=info)
+    elif info is not None:
+        spots = []
+        for f in sorted(bad):
+            if all(abs(f - g) > 40 for g in info.get("got", [])) and (not spots or f - spots[-1] > 45):
+                spots.append(f)
+        info["clash"] = len(spots)
     return out
 
 
@@ -1629,6 +1690,16 @@ class Receiver:
         by network delays) never finishes and is ignored for turn-taking."""
         lim = self.end + int(FRAME_MAX_S * FS)
         return any(c.get("need", 0) <= lim for c in self.cands)
+
+    BUSY_LINK = 2.7
+
+    def busy_link(self, weak=False):
+        """2.0.9: in a link: is a real HF Courier signal arriving? Voices on the frequency look a little like
+        one (44% of the time at the lowest score, 2% at this one), and they must not hold up a transfer.
+        weak: the other station is near the limit, so take the faint ones seriously too."""
+        lim = self.end + int(FRAME_MAX_S * FS)
+        th = 0.0 if weak else self.BUSY_LINK
+        return any(c.get("need", 0) <= lim and c["score"] >= th for c in self.cands)
 
     @property
     def busy_strong(self):
@@ -1773,17 +1844,37 @@ class Receiver:
             return None
         llr, P = cw_llr(x, cf, c["foff"])
         hb, segs = cw_decode(llr, cf, pid)
-        key = (pid, round(c["foff"] / 8))
-        if hb is None:
-            # H4: a repeat of a frame that failed a moment ago: add the soft values and retry
+        good = lambda h, sg: h is not None and all(ok for ok, _ in sg)
+        combined = False
+        if not good(hb, segs):
+            # 2.0.9: damaged. Try again without trusting the worst bursts, then together with earlier
+            # damaged copies of the same block. Before, a copy whose header was readable was thrown
+            # away, and a repeat's new header spoiled the sum.
+            rob = cw_llr_robust(P, cf)
+            h2, s2 = cw_decode(rob, cf, pid)
+            if h2 is not None and (hb is None or sum(ok for ok, _ in s2) > sum(ok for ok, _ in segs)):
+                hb, segs = h2, s2
             old = self.memo.get(pid)
-            if (old is not None and len(old[1]) == len(llr) and self.end - old[0] < 40 * FS
-                    and abs(old[2] - c["foff"]) < 15):
-                hb, segs = cw_decode(llr + old[1], cf, pid)
+            if old is not None and (len(old[1]) != len(rob) or self.end - old[0] > MEMO_S * FS
+                                    or abs(old[2] - c["foff"]) >= 15):
+                old = None
+            if old is not None and not good(hb, segs):
+                if hb is None:                          # an exact repeat (a call): add everything
+                    hb, segs = cw_decode(rob + old[1], cf, pid)
+                    combined = hb is not None
+                if cf["nseg"] and not good(hb, segs):   # a repeat with a new header: add the data only
+                    both = rob.copy()
+                    db = cw_data_bits(cf, pid)
+                    both[db] += old[1][db]
+                    h2, s2 = cw_decode(both, cf, pid)
+                    if h2 is not None and (hb is None or sum(ok for ok, _ in s2) > sum(ok for ok, _ in segs)):
+                        hb, segs, combined = h2, s2, True
+            if not good(hb, segs):
+                self.memo[pid] = (self.end, rob if old is None else rob + old[1], c["foff"])
             if hb is None:
-                self.memo[pid] = (self.end, llr, c["foff"])
                 return None
-        self.memo.pop(pid, None)
+        if good(hb, segs):
+            self.memo.pop(pid, None)
         htype, lf, sid, seq, plen, aux = struct.unpack(">BBBBHB", hb[:7])
         lvl, flags = lf >> 4, lf & 15
         bitmap = 0
@@ -1796,7 +1887,7 @@ class Receiver:
         ppos = cpos + cw_samples(cf)
         f = Frame(type=htype, lvl=lvl, flags=flags, sid=sid, seq=seq, plen=plen, aux=aux, snr=snr,
                   foff=c["foff"], ppos=ppos, bitmap=bitmap, chunks=[], o2snr=None, nsamp=0, payload=None,
-                  fmt=pid)
+                  fmt=pid, combined=combined)
         if "ofdm" in fm:
             L = LEVELS[fm["ofdm"]]
             f.lvl = fm["ofdm"]
@@ -1856,6 +1947,18 @@ def re_call(payload):
 def valid_call(c):
     c = c.strip().upper()
     return c if 3 <= len(c) <= 10 and all(ch.isalnum() or ch == "/" for ch in c) else None
+
+
+# 2.0.9: what an amateur callsign looks like: optional prefix/, prefix + digit(s) + suffix ending in a
+# letter, optional /suffix. Only used to tell a real check-in from noise that passed the error check.
+CALL_SHAPE = re.compile(r"^([A-Z0-9]{1,4}/)?([A-Z]{1,2}|[0-9][A-Z]{1,2}|[A-Z][0-9])[0-9]{1,3}[A-Z0-9]{0,3}[A-Z](/[A-Z0-9]{1,4})?$")
+
+
+NETNOW_LIST = "On the network now"
+
+
+def looks_like_call(c):
+    return bool(CALL_SHAPE.match(c or ""))
 
 
 class Engine:
@@ -1980,6 +2083,19 @@ class Engine:
         self.rc_pending = None
         self.rc_round = 0             # NCS: 0 = main roll call, 1-2 = second-chance groups
         self.checkin_tries = 0
+        # 2.0.9: fast roll call
+        self.rc_fast = 0              # NCS: spots in our roll call (14, or 7 on channel 2 only); 0 = the old kind
+        self.rc_told = set()          # stations already in a list we sent
+        self.rc_clash = 0             # spots where stations landed on each other in this group
+        self.rc_done_t = -1e9         # when our last roll call ended
+        self.rc_js8_until = None      # JS8 part of our roll call: collecting answers until this time
+        self._rc_js8_due = False
+        self._after_tx = []           # JS8 texts to send once our own signal has gone out
+        self.checkin_ch = 2
+        self.checkin_spot = None
+        self.logged_by = {}           # net control -> time it last logged us (so we answer once)
+        self.net_now = {}             # call -> dict(t, snr, via): on the network since the last roll call
+        self._nn_dirty = False
         # 1.9.9
         self.asks = {}                # key -> pending "Send now?" question for the operator
         self.tx_log = deque(maxlen=400)   # (start, end) of our key-ups, for the TX duty limit
@@ -1988,6 +2104,10 @@ class Engine:
         self.lim_override = False     # operator said "Send now anyway" (one file delivery)
         self._limit_state = None
         self.ch_link_seen = {c: -1e9 for c in CH_OFF}   # another HF Courier link decoded on this channel
+        self.link_who = {}                              # channel -> (call, call, time): whose link it is
+        self._op_press = -1e9                           # the operator last pressed something that transmits
+        self._busy_said = None
+        self._list_due = -1e9                           # a roll call's list is expected until this time
         self.rx_qids = {}             # queue IDs of messages delivered to us -> wall time (HAVE?)
         self.rx_partial = {}          # "QID|sha" -> cut-off incoming message we can resume
         self.rx_next_key = None
@@ -2039,6 +2159,7 @@ class Engine:
         self._unconf = None           # 2.0.6: we answered a call; the caller hasn't confirmed the link yet
         self._peer_last = 0.0         # last time anything came from the other station in this link
         self._low_turns = 0
+        self._naks = 0                # 2.0.9: damaged-data answers in a row
         self._wait_said = 0.0
         self._auto_answered = False
         self.delivered = deque(maxlen=32)
@@ -2052,7 +2173,7 @@ class Engine:
 
     def status(self):
         return dict(state=self.state, peer=self.peer, level=self.tx_level, ch=getattr(self, "sess_ch", 2),
-                    snr=self.link_snr, busy=self.channel_busy(), queued=len(self.msgq) + (1 if self.cur else 0) + len(self.fwdq),
+                    snr=self.link_snr, them=self.peer_report[0] if self.peer_report else None, busy=self.channel_busy(), queued=len(self.msgq) + (1 if self.cur else 0) + len(self.fwdq),
                     network=self.network_on)
 
     # ---------------------------------------------------------- channels (1.9.7)
@@ -2106,9 +2227,11 @@ class Engine:
 
     def channel_busy(self, ch=2):
         r = self.rxs.get(ch)
-        if r is not None and ch in self._fed and (r.busy if self._in_link() else r.busy_strong):
-            return True
         if self.js8 is not None and self.js8.ptt:      # JS8Call is transmitting on this radio
+            return True
+        if self._in_link():                 # 2.0.9: push through interference; wait only for HF Courier signals
+            return r is not None and ch in self._fed and self._frame_coming(ch)
+        if r is not None and ch in self._fed and r.busy_strong:
             return True
         if ch == 2:
             if not self.energy or self.noise_floor is None:
@@ -2116,6 +2239,31 @@ class Engine:
             return np.mean(self.energy) > 3.0 * self.noise_floor
         e, nf = self.ch_energy[ch], self.ch_noise[ch]
         return bool(e) and nf is not None and np.mean(e) > 3.0 * nf
+
+    def _frame_coming(self, ch):
+        return self.rxs[ch].busy_link(weak=self.link_snr is not None and self.link_snr < WEAK_LINK_SNR)
+
+    def _others_link(self, ch, now):
+        """2.0.9: other stations are in a transfer on this channel, even if we hear only one of them (its
+        answers): the other one may be sending right now without us hearing it. Returns who, or None."""
+        if now - self.ch_link_seen.get(ch, -1e9) >= LINK_HOLD_S:
+            return None
+        w = self.link_who.get(ch)
+        return ("%s and %s are in a transfer" % w[:2]) if w and now - w[2] < 1800 else "two stations are in a transfer"
+
+    def _busy_why(self, now):
+        """Why we shouldn't start something of our own now, or None."""
+        if self._in_link():
+            return "a signal is arriving" if self.channel_busy(self.sess_ch) else None
+        if now < self._list_due:
+            return "net control is about to send who checked in"
+        ch = (self._call_channel(now) or 2) if self.state == "connecting" else self._lbt_ch(now)
+        who = self._others_link(ch, now)
+        if who:
+            return who
+        if self.js8 is not None and self.js8.ptt:
+            return "JS8Call is transmitting"
+        return "something is on the frequency" if self.channel_busy(ch) else None
 
     def _lbt_ch(self, now):
         """The channel to listen to before talking: our session's, or the main channel - or,
@@ -2345,6 +2493,7 @@ class Engine:
         HF Courier's own reading wins: a JS8 report doesn't replace an HFC one from the last 30 min."""
         call = valid_call(call or "")
         if call and call != self.mycall:
+            self._net_add(call, now, snr=snr)
             self.heard_src = getattr(self, "heard_src", {})
             self.marks = getattr(self, "marks", {})
             if src == "HFC":
@@ -2474,23 +2623,25 @@ class Engine:
         tries = prev["tries"] + 1 if prev else 1
         self.find_pending[target] = dict(qid=qid, until=now + FIND_WAIT_S, answers=[], decide=None,
                                          tries=tries, fallback=prev.get("fallback") if prev else None)
-        if self.js8_no_group():
-            self.find_pending.pop(target, None)
-            return
         if tries == 1:
             self.cmd_suggest(target, now)
-        if self.js8_ok():
-            self.js8_send(self.js8_net("HC30 %s" % target), now)
-            self.js8_find[target] = qid
-            j = self.js8
-            fp = self.find_pending[target]
-            fp["air"] = (getattr(j, "tx_starts", 0), getattr(j, "tx_ends", 0))   # 2.0.4: wait from on-air
-            fp["until"] = now + JS8_AIR_MAX_S + FIND_WAIT_S
-            self.emit("log", text="Searching the network for %s through JS8Call..." % target)
-            return
+        if self.js8_ok():                   # 2.0.9: our own modem first; JS8 only if nobody answers there
+            self.find_pending[target].update(js8_next=True, until=now + FIND_FIRST_S)
         p = "%s|%s|%s|%d|" % (self.mycall, target, qid, hops)
         self.ctrlq.append((T_FIND, 1, p.encode()))
         self.emit("log", text="Searching the network for %s: stations with a path to it will answer..." % target)
+
+    def _find_js8(self, target, fp, now):
+        """2.0.9: nobody answered on our own modem: ask through JS8Call, which gets through on weaker paths."""
+        fp["js8_next"] = False
+        if not self.js8_ok() or not self.js8_send(self.js8_net("HC30 %s" % target), now):
+            return False
+        self.js8_find[target] = fp["qid"]
+        j = self.js8
+        fp["air"] = (getattr(j, "tx_starts", 0), getattr(j, "tx_ends", 0))   # 2.0.4: wait from on-air
+        fp["until"] = now + JS8_AIR_MAX_S + FIND_WAIT_S
+        self.emit("log", text="No answer yet - searching for %s through JS8Call too..." % target)
+        return True
 
     @staticmethod
     def pack_message(subject, text, files):
@@ -2521,6 +2672,20 @@ class Engine:
             item = dict(hdr=dict(src=self.mycall, dst=dst, id=q, hops=[]), inner=inner, tries=0,
                         not_before=now, desc="%s to %s" % (what, dst), oid=q, t0=self.wall(), next=dst,
                         done=False, answered=True)
+            tw, need = self.two_way(), self.lim("lim_path_snr")
+            if (self._item_is_file(item) and tw is not None and tw < need and not self.lim_override
+                    and self.peer_report is not None):
+                # 2.0.9: same rule as when HF Courier connects by itself: too weak one way to start a file
+                item["not_before"] = now + 300 + random.uniform(*WAKE_S)
+                item["snr_wait"] = now
+                item["lim_why"] = "path %+.1f dB, files need %+.1f dB to start" % (tw, need)
+                item.pop("answered", None)
+                self.fwdq.append(item)
+                self.emit("log", text="%s: we hear it at %+.1f dB, it hears us at %+.1f dB - too weak to start "
+                                      "%s (files need %+.1f dB both ways). It waits in the Outbox."
+                          % (dst, self.link_snr, self.peer_report[0], item["desc"], need))
+                self._outbox_changed()
+                return
             self.link_items.append(item)
             self._queue_msg(self._routed_body(item), item)
             return
@@ -2802,7 +2967,12 @@ class Engine:
 
     def has_own_traffic(self):
         return bool(self.msgq or self.cur or self.fwdq or self.ctrlq or self.state == "connecting"
-                    or self.want_disc)
+                    or self.want_disc or self.nb_txq)
+
+    def cmd_op_press(self):
+        """2.0.9: the operator pressed something that transmits: if the frequency is busy, ask right away."""
+        self._op_press = self.now_feed
+        self._prompted.discard("busy")
 
     def cmd_prompt_again(self):
         """2.0.8: the operator pressed something: if it can't go out yet, show the reminder again."""
@@ -3014,6 +3184,10 @@ class Engine:
                     if fp.get("decide") is not None:
                         fp["decide"] = max(fp["decide"], now + FIND_DECIDE_S)
         for target, fp in list(self.find_pending.items()):
+            if fp.get("js8_next") and not fp["answers"] and now > fp["until"]:
+                self._find_js8(target, fp, now)
+                if now <= fp["until"]:
+                    continue
             nbytes = max(500, sum(len(i["inner"]) for i in self.waiting.get(target, [])))
             if fp["answers"] and ((now >= fp["decide"] and not self.channel_busy()) or now > fp["until"]):
                 del self.find_pending[target]
@@ -3411,8 +3585,29 @@ class Engine:
             self.roster.remove(call)
             self.emit("roster", roster=list(self.roster))
 
-    def cmd_rollcall(self, text="", roster=None, reports=None):
+    def _ch1_ok(self):
+        return 1 in self.rx_channels()
+
+    def cmd_rollcall(self, text="", roster=None, reports=None, fast=True):
+        """2.0.9: fast by default (see RC_FAST_LEN). fast=False: the older kind, where everyone on the
+        list gets a turn (kept to test against older versions)."""
         if self.state != "idle" or self.rc_active or self.rc_pending:
+            return
+        if fast:
+            self.rc_roster = [c for c in (roster if roster is not None else self.roster) if c != self.mycall]
+            spots = 2 * NB_CHANNELS if self._ch1_ok() and not self._link_on(1, self.now_feed) else NB_CHANNELS
+            text = (text or "").replace("|", "/")[:60].strip()
+            if text == RC_TEXT:
+                text = ""                         # everyone knows the standard words: don't send them
+            self.rc_pending = (self.rc_roster, NB_CHANNELS, False, spots)
+            self.rc_start_at = self.now_feed
+            self.rc_heard, self.rc_told, self.rc_clash, self._rc_idle = {}, set(), 0, 0
+            self._net_reset(self.mycall)
+            p = ("%s|%d||%s|F%d,G00000" % (self.mycall, NB_CHANNELS, text, spots)).encode("utf-8")
+            self.ctrlq.append((T_ROLLCALL, 1 if len(p) <= 64 else CHECKIN_LEVEL, p))
+            self._rc_js8_due = self.js8_ok()
+            self.emit("log", text="Roll call: everyone on the air answers at once (%d spots%s)" % (
+                spots, "" if spots > NB_CHANNELS else ", channel 2 only"))
             return
         if reports is None:
             reports = bool(self.cfg.get("rc_reports", True))
@@ -3427,7 +3622,7 @@ class Engine:
         extra = [c for c, h in self.heard.items() if c not in roster and now_ - h[0] < HEARD_FRESH]
         if extra:
             nopen = max(nopen, min(ROSTER_MAX - len(roster), int(math.ceil(len(extra) * 1.5))))
-        text = (text or "Stations please check in").replace("|", "/")[:60]
+        text = (text or RC_TEXT).replace("|", "/")[:60]
         p = "%s|%d|%s|%s" % (self.mycall, nopen, ",".join(roster), text)
         # flags: S = HFC? (everyone also sends the last 3 HF Courier stations it heard);
         # G = ms from the end of this frame to group 1 (filled in when sent, so the groups
@@ -4127,8 +4322,7 @@ class Engine:
         if not text:
             return
         if self.js8_ok():
-            if self.js8_group() is not None:
-                self.js8_send(self.js8_net("HC20 %s" % text), now)
+            self.js8_send(self.js8_net("HC20 %s" % text), now)
         else:
             self.ctrlq.append((T_NOTE, 1, ("%s|%s" % (self.mycall, text)).encode()[:98]))
 
@@ -4768,11 +4962,28 @@ class Engine:
             return self.fill is not None and h.sid == self.fill.get("sid")
         return True
 
+    def _note_link(self, f, ch, now):
+        """A frame of someone else's link or file transfer."""
+        a = b = None
+        if f.type in (T_CONREQ, T_CONACK, T_DISC, T_DISCACK) and f.payload is not None:
+            a, b = self._parse_calls(f.payload)
+            b = valid_call((b or "").split("|")[0])
+            if b == self.mycall or a == self.mycall:
+                return                                # it's for us
+            if a and b:
+                self.link_who[ch] = (a, b, now)
+        self.ch_link_seen[ch] = now
+        if f.type == T_DISC:                          # ending: only its answer is still to come
+            self.ch_link_seen[ch] = now - LINK_HOLD_S + 6.0
+        elif f.type == T_DISCACK:
+            self.ch_link_seen[ch] = -1e9
+            self.link_who.pop(ch, None)
+
     def _on_frame(self, f, now):
         if f.type in SESSION_TYPES or f.type in (T_FILL, T_FDATA):
             ch = getattr(f, "ch", 2)
             if self.state == "idle" or f.sid != self.sid or ch != self.sess_ch:
-                self.ch_link_seen[ch] = now           # someone else's link is on this channel
+                self._note_link(f, ch, now)           # someone else's link is on this channel
         mine = self.state != "idle" and f.sid == self.sid and f.type in SESSION_TYPES
         who = dict(peer=self.peer if mine else None, ch=getattr(f, "ch", 2))
         if getattr(f, "skipped", False):
@@ -4995,9 +5206,12 @@ class Engine:
                     got = m["cov"].count(1) if m.get("cov") is not None else 0
                     if got:
                         tot = m.get("total")
-                        self.emit("log", text="Receiving from %s: %s%s bytes so far, HF%d, %+.1f dB" % (
+                        self.emit("log", text="Receiving from %s: %s%s bytes so far, HF%d, %+.1f dB%s%s%s" % (
                             self.peer, "{:,}".format(got), (" of %s" % "{:,}".format(tot)) if tot else "",
-                            f.lvl, f.snr))
+                            f.lvl, f.snr,
+                            (", it hears us at %+.1f dB" % self.peer_report[0]) if self.peer_report else "",
+                            (", %d of %d pieces lost" % (n - good, n)) if good < n else "",
+                            ", rebuilt from damaged copies" if getattr(f, "combined", False) else ""))
             else:
                 self.need_nak = True
                 self.need_ack = None
@@ -5013,6 +5227,7 @@ class Engine:
                 self.outstanding = {}
                 self.unacked = False
                 self.retries = 0
+                self._naks = 0
                 if good and self.cur.get("file"):
                     self.last_file_tx = now        # 2.0.6: the cooldown counts only file data that got through
                 rec = f.lvl if f.lvl in LEVELS else 1
@@ -5032,9 +5247,11 @@ class Engine:
                     got = sent - c.get("sent0", 0)
                     el = now - c.get("t0", now)
                     left = (total - sent) * el / got if got > 0 and el > 0 else None
-                    self.emit("log", text="Sending %s: %s of %s bytes (%d%%), HF%d%s" % (
+                    self.emit("log", text="Sending %s: %s of %s bytes (%d%%), HF%d%s%s%s" % (
                         c["item"]["desc"] if c.get("item") else "a message to %s" % self.peer,
                         "{:,}".format(sent), "{:,}".format(total), 100 * sent // total, self.tx_level,
+                        (", it hears us at %+.1f dB" % self.peer_report[0]) if self.peer_report else "",
+                        (", %d of %d pieces lost" % (len(blocks) - good, len(blocks))) if good < len(blocks) else "",
                         (", about %s left" % _mmss(left)) if left else ""))
                 tw, ks = self.two_way(), self.lim("lim_snr")
                 if (self.cur.get("file") and self.cur.get("item") is not None and sent < total and tw is not None
@@ -5060,6 +5277,25 @@ class Engine:
                     self.cur = None
         elif t == T_NAK:
             self.tx_level = max(1, self.tx_level - 1)
+            if self.unacked and self.cur is not None:
+                # 2.0.9: it answered, so the link is alive: this doesn't count toward giving up. The other
+                # station keeps the damaged copy and adds the next one to it.
+                self._naks += 1
+                self.retries = 0
+                self.emit("log", text="%s heard us, but the data was damaged%s - sending it again" % (
+                    self.peer, (" (it hears us at %+.1f dB)" % self.peer_report[0]) if self.peer_report else ""))
+                if self._naks >= NAK_MAX and not self.want_disc:
+                    why = "the data was damaged %d times in a row" % self._naks
+                    if self.cur.get("file") and self.cur.get("item") is not None:
+                        self._cut_off(now, why=why)
+                    else:
+                        self.emit("log", text="%s - ending the link" % why.capitalize())
+                        self.cur, self.unacked, self.outstanding = None, False, {}
+                        self.msgq.clear()
+                        self.want_disc = True
+                    self.reply_at = now + self.REPLY_DELAY
+                    self.emit("status", **self.status())
+                    return
         elif t == T_HAVE and ok:
             sha = f.payload[:8].decode("ascii", "replace")
             if self.have_contents(sha) is not None:
@@ -5105,37 +5341,69 @@ class Engine:
         parts = f.payload.decode("utf-8", "replace").split("|")
         ncs = parts[0].upper()
         calls = [c for c in (parts[1] if len(parts) > 1 else "").split(",") if c]
-        rnd, gap, ngr = 0, ROLLCALL_GAP, 1
+        rnd, gap, ngr, spots = 0, ROLLCALL_GAP, 1, 0
+        for c in calls:                             # 2.0.9: the net's list of who is on, for everyone who hears it
+            self._net_add(c, now, via=ncs)
+        if calls and ncs != self.mycall:
+            self.emit("net_list", ncs=ncs, calls=calls)
         for fl in (parts[2].split(",") if len(parts) > 2 else []):
             if fl.startswith("R") and fl[1:].isdigit():
                 rnd = int(fl[1:])
             elif fl.startswith("N") and fl[1:].isdigit():
                 ngr = max(1, min(4, int(fl[1:])))
+            elif fl.startswith("F") and fl[1:].isdigit():
+                spots = max(NB_CHANNELS, min(2 * NB_CHANNELS, int(fl[1:])))
             elif fl.startswith("G") and fl[1:].isdigit():
                 gap = int(fl[1:]) / 1000.0
+        self._list_due = -1e9
         mine = bool(self.checkin_ncs and ncs == self.checkin_ncs)
         logged = self.mycall in calls
+        if logged:
+            self.logged_by[ncs] = now
+        elif spots and rnd and not mine:            # the operator just said yes: use this group
+            q = next((q for q in self.nb_txq if q.get("ncs") == ncs), None)
+            if q is not None:
+                self.nb_txq.remove(q)
+                mine, self.checkin_ncs, self.checkin_tries = True, ncs, 0
         if ncs == self.mycall:
             return
         late = (not mine and not logged and rnd and self.cfg.get("auto_checkin", True) and self.network_on
-                and getattr(self, "late_rc", {}).get(ncs, -1e9) < now - 300)
+                and getattr(self, "late_rc", {}).get(ncs, -1e9) < now - 300
+                and now - self.logged_by.get(ncs, -1e9) > RC_LATE_S)      # 2.0.9: later lists carry only new names
         if not mine and not late:
             self.emit("log", text="%s logged check-ins: %s" % (ncs, ", ".join(calls) or "none"))
+            if spots and rnd and self.nb is None and self.state == "idle":     # 2.0.9: keep off its next group
+                self._nb_start(now + gap, ngr, ncs, glen=RC_FAST_LEN, chans=self._rc_chans(spots))
             return
         if logged:
             self.emit("rollack", ncs=ncs, logged=True, calls=calls)
             self.checkin_ncs = None
+            if spots and rnd and self.nb is None and self.state == "idle":
+                self._nb_start(now + gap, ngr, ncs, glen=RC_FAST_LEN, chans=self._rc_chans(spots))
             return
         if rnd and self.state == "idle" and self.cfg.get("auto_checkin", True) and (
-                late or self.checkin_tries < RC_EXTRA_ROUNDS):
+                late or self.checkin_tries < (RC_FAST_ROUNDS if spots else RC_EXTRA_ROUNDS)):
             if late:
                 self.late_rc = getattr(self, "late_rc", {})
                 self.late_rc[ncs] = now
                 self.checkin_tries = RC_EXTRA_ROUNDS - 1      # one try for a roll call we missed
             else:
                 self.checkin_tries += 1
-            g, k = divmod(random.randrange(ngr * NB_CHANNELS), NB_CHANNELS)
             t0 = now + gap
+            if spots:                               # 2.0.9: a different spot
+                n = spots * ngr
+                self.checkin_spot = self._rc_spot(n, self.checkin_tries, self.checkin_spot)
+                g, ch, k = self._rc_place(self.checkin_spot, spots)
+                self.checkin_at = t0 + g * NB_GROUP + 0.2
+                self.report_at = None
+                self.checkin_ch, self.checkin_chan, self.checkin_afc, self.checkin_ncs = ch, k, float(f.foff), ncs
+                self.rc_mygroup = set()
+                self._nb_start(t0, ngr, ncs, glen=RC_FAST_LEN, chans=self._rc_chans(spots))
+                self.emit("log", text="%s; checking in again in another spot" % (
+                    "%s is taking late check-ins" % ncs if late else "%s didn't get our check-in" % ncs))
+                return
+            g, k = divmod(random.randrange(ngr * NB_CHANNELS), NB_CHANNELS)
+            self.checkin_ch = 2
             self.checkin_at = t0 + g * NB_GROUP + 0.2
             self.report_at = None
             self.checkin_chan = k
@@ -5152,6 +5420,49 @@ class Engine:
         self.emit("rollack", ncs=ncs, logged=False, calls=calls)
         self.checkin_ncs = None
 
+    def _on_fast_rollcall(self, f, now, ncs, text, spots, gap):
+        """2.0.9: everyone answers at once, each in its own spot."""
+        self.learn(ncs)
+        self.emit("rollcall", ncs=ncs, text=text, roster=[], snr=f.snr)
+        t0 = now + gap
+        self.rc_calls = {ncs}
+        self.hidden_rc = None
+        self._hear(ncs, f.snr, now, ch=getattr(f, "ch", None))
+        if self.state != "idle" or ncs == self.mycall:
+            return
+        self.rc_seen = set()
+        self._nb_start(t0, 1, ncs, glen=RC_FAST_LEN, chans=self._rc_chans(spots))
+        if not self.cfg.get("auto_checkin", True):
+            return
+        self.checkin_spot = self._rc_spot(spots)
+        g, ch, k = self._rc_place(self.checkin_spot, spots)
+        self.checkin_tries = 0
+        self.report_at = None
+        self.rc_mygroup = set()
+        if not self.network_on:
+            self._ask_checkin(ncs, now, float(f.foff))
+            return
+        self.checkin_at = t0 + 0.2
+        self.checkin_ch, self.checkin_chan, self.checkin_afc, self.checkin_ncs = ch, k, float(f.foff), ncs
+        self.emit("log", text="Roll call from %s: checking in, spot %d (%.0f Hz)" % (
+            ncs, self.checkin_spot + 1, CENTER + CH_OFF[ch] + (k - 3) * NB_CH_SPACING))
+
+    def _ask_checkin(self, ncs, now, afc=0.0):
+        """Network OFF: nothing goes out by itself. If the operator says yes, the check-in goes out after
+        the roll call; net control still logs it."""
+        self.checkin_at = self.report_at = self.checkin_ncs = None
+        self._ask_op("checkin", "Roll call from %s. Check in now? (Network is OFF, so HF Courier only "
+                                "checks in when you say so.)" % ncs,
+                     lambda t_: self._late_checkin(ncs, t_, afc), title="Check in?", expires=now + 60)
+        self.emit("log", text="Roll call from %s: Network is OFF - waiting for you to click Check in" % ncs)
+
+    def _late_checkin(self, ncs, now, afc=0.0, why=""):
+        """2.0.9: a check-in outside the roll call's groups, on our own modem, when the channel is clear."""
+        st = str(self.cfg.get("checkin_text", ""))
+        k = random.randrange(NB_CHANNELS)
+        self.nb_txq.append(dict(at=now + random.uniform(0.3, 3.0), audio=nb_build(self.mycall, st, k, afc),
+                                label="CHECKIN", ncs=ncs, text="Checked in with %s%s" % (ncs, why)))
+
     def _on_rollcall(self, f, now):
         try:
             parts = f.payload.decode("utf-8", "replace").split("|", 4)
@@ -5166,6 +5477,11 @@ class Engine:
             if fl.startswith("G") and fl[1:].isdigit():
                 gap = int(fl[1:]) / 1000.0
         ncs = ncs.upper()
+        spots = next((int(fl[1:]) for fl in flags if fl.startswith("F") and fl[1:].isdigit()), 0)
+        self._net_reset(ncs)
+        if spots:
+            self._on_fast_rollcall(f, now, ncs, text or RC_TEXT, max(NB_CHANNELS, min(2 * NB_CHANNELS, spots)), gap)
+            return
         roster = [c for c in lst.split(",") if c]
         self.learn(ncs)
         for c in roster:
@@ -5195,6 +5511,7 @@ class Engine:
         # but that doesn't mean the caller can't (don't rank them as 'far' in our report)
         self.rc_mygroup = set(roster[g * NB_CHANNELS:(g + 1) * NB_CHANNELS])
         at = t0 + g * NB_GROUP + 0.2
+        self.checkin_ch = 2
         self.checkin_chan = k
         self.checkin_afc = float(f.foff)     # pre-correct so we land on the NCS's grid
         self.checkin_tries = 0
@@ -5216,8 +5533,97 @@ class Engine:
         self.emit("log", text="Roll call from %s: checking in as %s, group %d channel %d (%.0f Hz), in %.0f s"
                   % (ncs, how, g + 1, k + 1, CENTER + (k - 3) * NB_CH_SPACING, self.checkin_at - now))
 
-    def _nb_start(self, t0, groups, ncs, is_ncs=False):
-        self.nb = dict(t0=t0, groups=groups, next=0, ncs=ncs, is_ncs=is_ncs,
+    def _rc_chans(self, spots):
+        return [2, 1] if spots > NB_CHANNELS and self._ch1_ok() else [2]
+
+    def _rc_spot(self, spots, tries=0, prev=None):
+        """2.0.9: our spot in a fast roll call: by our place in the group roster (the same list at every
+        station), else from our callsign. After landing on someone: a different one at random."""
+        if tries >= 1 and (prev is None or spots <= 2 * NB_CHANNELS or tries >= 2):
+            return random.choice([k for k in range(spots) if k != prev] or [0])
+        calls = [valid_call(d.get("call", "")) for d in (self.cfg.get("group") or [])]
+        i = calls.index(self.mycall) if self.mycall in calls else zlib.crc32(self.mycall.encode())
+        return i % spots
+
+    def _rc_place(self, spot, spots):
+        """spot -> (group, channel, narrow position). Spots 0-6 are on channel 2, 7-13 on channel 1."""
+        g, k = divmod(spot, spots)
+        ch = 2
+        if k >= NB_CHANNELS:
+            k -= NB_CHANNELS
+            ch = 1 if self._ch1_ok() else 2
+        return g, ch, k
+
+    def _rc_fast_tick(self, now):
+        """2.0.9 net control: one group of answers is over (or nobody started). Send who was logged, open
+        another group only while it's needed, else finish. Returns the frame to send, if any."""
+        nb = self.nb
+        if nb is not None:
+            if (nb.get("is_ncs") and nb["groups"] == 1 and not nb.get("chk") and now >= nb["t0"] + RC_QUIET_S):
+                nb["chk"] = True
+                if self._nb_quiet(nb):
+                    self.nb = None
+                    return self._rc_finish(now)
+            return None
+        if now < self.rc_until:
+            return None
+        calls = list(self.rc_heard)
+        new = [c for c in calls if c not in self.rc_told]
+        everyone = bool(self.rc_roster) and set(self.rc_roster) <= set(calls)
+        # clashes with nobody new logged twice in a row: it's interference, not stations
+        self._rc_idle = 0 if new else getattr(self, "_rc_idle", 0) + 1
+        more = (self.rc_round < RC_FAST_ROUNDS and
+                ((self.rc_clash > 0 and self._rc_idle < 2) or (self.rc_round == 0 and calls and not everyone)))
+        if not more:
+            return self._rc_finish(now)
+        self.rack_groups = 1 if self.rc_clash <= 2 or self._rc_idle else 2 if self.rc_clash <= 5 else 4
+        self.emit("log", text="Logged %d so far%s; one more chance for anyone missed" % (
+            len(calls), (" (%d spot%s had stations on top of each other)" % (
+                self.rc_clash, "" if self.rc_clash == 1 else "s")) if self.rc_clash else ""))
+        self.rc_active = False
+        self._rack_more = True
+        return [self._rc_list(calls, new, "|R%d,N%d,F%d,G00000" % (self.rc_round + 1, self.rack_groups, self.rc_fast))]
+
+    def _rc_list(self, calls, new, flags):
+        """The list of who was logged: everyone while it's short, else only the new ones."""
+        send = calls if len(calls) <= 5 else new
+        self.rc_told |= set(send)
+        p = ("%s|%s%s" % (self.mycall, ",".join(send), flags)).encode("utf-8")
+        return (T_ROLLACK, 1 if len(p) <= 64 else CHECKIN_LEVEL, 0, 0, 0, p)
+
+    def _rc_finish(self, now):
+        self.rc_active = False
+        self.rc_done_t = now
+        calls = list(self.rc_heard)
+        if not calls:
+            self.emit("log", text="Roll call: nobody checked in%s" % (
+                " on our own modem" if self._rc_js8_due else " - ending it early"))
+        new = [c for c in calls if c not in self.rc_told]
+        self.emit("rollcall_done", heard=dict(self.rc_heard), missing=[c for c in self.rc_roster if c not in self.rc_heard],
+                  js8=bool(self._rc_js8_due))
+        return [self._rc_list(calls, new, "")] if new else None
+
+    def _nb_quiet(self, nb):
+        """Has nobody started to answer? Compares each spot's band noise with the gaps between and beside
+        the channels. Anything stronger than noise (a voice too) means: keep listening."""
+        a = int((nb["t0"] + 1.0 - nb["buf_t0"]) * FS)
+        x = nb["buf"][max(0, a):]
+        if len(x) < 2 * FS:
+            return False
+        S = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+        f = np.fft.rfftfreq(len(x), 1 / FS)
+        pw = lambda lo, hi: float(S[(f >= lo) & (f < hi)].mean())
+        ref = float(np.median([pw(CENTER - 335, CENTER - 295), pw(CENTER - 295, CENTER - 255),
+                               pw(CENTER + 260, CENTER + 300), pw(CENTER + 300, CENTER + 340)]))
+        for ch in nb["chans"]:
+            for k in range(NB_CHANNELS):
+                b = nb_channel_base(k) + CH_OFF[ch]
+                if pw(b - 4, b + NB_TONES * NB_SPACING) > 1.4 * ref + 1e-9:
+                    return False
+        return True
+
+    def _nb_start(self, t0, groups, ncs, is_ncs=False, glen=NB_GROUP + 0.8, chans=(2,)):
+        self.nb = dict(t0=t0, groups=groups, next=0, ncs=ncs, is_ncs=is_ncs, glen=glen, chans=list(chans),
                        buf_t0=t0 - 1.5, buf=np.zeros(0, np.float32))
 
     def _nb_feed(self, x, now):
@@ -5232,13 +5638,19 @@ class Engine:
             nb["buf"] = np.concatenate([nb["buf"], np.zeros(gap, np.float32)])
         nb["buf"] = np.concatenate([nb["buf"], x])
         g = nb["next"]
-        g_end = nb["t0"] + (g + 1) * NB_GROUP
-        if now >= g_end + 0.8:
+        g_end = nb["t0"] + g * NB_GROUP + nb["glen"]
+        if now >= g_end:
             a = int(max(0.0, nb["t0"] + g * NB_GROUP - 1.2 - nb["buf_t0"]) * FS)
-            b = int((g_end + 0.8 - nb["buf_t0"]) * FS)
-            for r in nb_decode(nb["buf"][a:b]):
-                self._nb_result(r)
+            b = int((g_end - nb["buf_t0"]) * FS)
+            for ch in nb["chans"]:
+                info = {}
+                for r in nb_decode(nb["buf"][a:b], center=CENTER + CH_OFF[ch], info=info):
+                    self._nb_result(r)
+                if nb["is_ncs"]:
+                    self.rc_clash += info.get("clash", 0)
             nb["next"] += 1
+            if not nb["is_ncs"] and nb["next"] >= nb["groups"] and nb["glen"] == RC_FAST_LEN:
+                self._list_due = now + RC_QUIET_S     # net control's list comes now: keep off it
             # drop audio we no longer need
             keep_from = nb["t0"] + nb["next"] * NB_GROUP - 1.5
             cut = int((keep_from - nb["buf_t0"]) * FS)
@@ -5251,35 +5663,15 @@ class Engine:
                     self.emit("log", text="Roll call check-in window from %s is over" % nb["ncs"])
 
     def js8_ok(self):
+        """May we send through JS8Call? (2.0.9: HF Courier listens to it whenever it runs; the setting only
+        decides about sending.)"""
         j = getattr(self, "js8", None)
-        return bool(j is not None and j.connected)
-
-    def js8_groups(self):
-        """2.0.2: the operator's JS8 groups (Settings > JS8Call), e.g. ['@MYNET', '@WAEMCOMM'].
-        @ALLCALL is never used: groups don't use it."""
-        return js8_group_list(self.cfg)
-
-    def js8_group(self):
-        """JS8 group for net-wide commands (HFC?, Call Out, Find): the one picked on the main window,
-        else the first on the list. None = no group yet (nothing net-wide goes out through JS8Call).
-        Always addressed: JS8Call only puts our callsign in front of an addressed message."""
-        gs = self.js8_groups()
-        if not gs:
-            return None
-        g = "@" + str(self.cfg.get("js8_group", "") or "").strip().upper().lstrip("@")
-        return g if g in gs else gs[0]
+        return bool(j is not None and j.connected and self.cfg.get("js8_enabled", True))
 
     def js8_net(self, text):
-        g = self.js8_group()
-        return ("%s %s" % (g, text)) if g else None
-
-    def js8_no_group(self):
-        """True (and says so) when JS8Call is connected but no JS8 group is set."""
-        if self.js8_ok() and self.js8_group() is None:
-            self.emit("log", text="Add your JS8 group first: Settings > JS8Call > JS8 groups "
-                                  "(HF Courier doesn't use @ALLCALL)")
-            return True
-        return False
+        """Net-wide commands (HFC?, Call Out, Find) go to @HFC, the group every HF Courier station answers.
+        Always addressed: JS8Call only puts our callsign in front of an addressed message."""
+        return "%s %s" % (HFC_GROUP, text)
 
     # ---------------------------------------------------------- JS8Call relay of short texts
     JS8_RELAY_MAX = 200
@@ -5516,8 +5908,9 @@ class Engine:
                 self.set_band(keep, quiet=True)
 
     def _js8_cmd(self, frm, to, cmd, args, snr, now):
-        if str(to).startswith("@") and cmd in ("HFC?", "HC20", "HC30") and to.upper() not in self.js8_groups():
-            return                          # 2.0.2: sent to @ALLCALL or a group that isn't ours
+        if str(to).upper() == "@ALLCALL" and cmd in ("HFC?", "HC20", "HC30"):
+            return                          # never answered. 2.0.9: any other group is fine (older versions
+                                            # still call their own group); only HF Courier uses these words
         self._hear(frm, snr, now, src="JS8")
         self.js8_hfl = getattr(self, "js8_hfl", {})
         self.js8_hfl[frm] = (snr, now)
@@ -5527,6 +5920,16 @@ class Engine:
             self.js8_queries[frm] = now
             self.js8_last_hfl = now
             self.emit("log", text="%s asked HFC? (JS8, %+.0f dB)" % (frm, snr))
+            if now - self.logged_by.get(frm, -1e9) < RC_LATE_S:
+                self.emit("log", text="%s already logged us in this roll call - no second answer" % frm)
+                return
+            if not self.js8_ok():
+                # 2.0.9: we hear JS8 but don't send through it: answer on our own modem, either way
+                if not self.network_on:
+                    self._ask_checkin(frm, now)
+                elif self.cfg.get("auto_hfl", True):
+                    self._late_checkin(frm, now + random.uniform(0, 20), why=" on our own modem (JS8 sending is off)")
+                return
             if not self.network_on:
                 # 2.0.4: same as HF Courier's own roll call - ask, and check in (marked NET:OFF, no heard
                 # list) only if the operator says Yes. Before, a Network OFF station just stayed silent.
@@ -5562,11 +5965,17 @@ class Engine:
                                                   ", ".join("%s %+d (%s)" % (c, x, fmt_age(a)) for c, x, a in ents)
                                                   or "(nobody yet)", "  [Network OFF]" if off else ""))
             if cmd == "HC20":
+                self.co_calls = getattr(self, "co_calls", {})
+                if now - self.co_calls.get(frm, -1e9) < 120:
+                    return                             # 2.0.9: the JS8 copy of a Call Out we just heard
+                self.co_calls[frm] = now
                 self.emit("callout", call=frm, snr=snr)
                 self._heard_callout(frm, snr, now)
             else:
                 self.js8_last_hfl = now
                 q = valid_call(to)
+                if q == self.mycall and now - self.rc_done_t < RC_LATE_S:
+                    self._late_logged(frm, "", snr, how="JS8")
                 if q and q != self.mycall and now - self.js8_queries.get(q, -1e9) > 180:
                     self.js8_hidden = now          # answers to an HFC? we never heard
         elif cmd == "HC30" and args:
@@ -5677,17 +6086,27 @@ class Engine:
             self.cmd_unproto(call, "HC41")
 
     def cmd_hfl(self, now=None):
-        """HFC?: every HF Courier station that hears it answers with the last 3 HF Courier stations it
-        heard. Through JS8Call when it's running, otherwise HF Courier's own roll call."""
-        now = self.now_feed if now is None else now
-        if self.js8_no_group():
-            return
-        if self.js8_ok():
-            self.js8_queries[self.mycall] = now
-            self.js8_send(self.js8_net("HFC?"), now)
-            self.emit("log", text="HFC? sent through JS8Call: HF Courier stations will answer over the next minute")
-            return
-        self.cmd_rollcall(text="HFC?", reports=True)
+        """HFC?: who's on? 2.0.9: the same roll call everywhere: our own modem first, then JS8 if it's running."""
+        self.cmd_rollcall()
+
+    def _rc_js8_tick(self, now):
+        """2.0.9: the JS8 part of our roll call, once our own part is completely over."""
+        if self._rc_js8_due and now - max(self.rc_done_t, self.rc_start_at) > 300:
+            self._rc_js8_due = False
+        if self._rc_js8_due and not self._busy_why(now) and not (self.rc_active or self.rc_pending or self.nb is not None or self.tx_busy
+                                     or self.ctrlq or getattr(self, "_rack_more", False)
+                                     or getattr(self, "_rc_sending", None)):
+            self._rc_js8_due = False
+            if self.state == "idle" and self.js8_ok():
+                self.js8_queries[self.mycall] = now
+                if self.js8_send(self.js8_net("HFC?"), now):
+                    self.rc_done_t = now
+                    self.rc_js8_until = now + JS8_PERIOD + RC_JS8_S
+                    self.emit("log", text="Now asking through JS8Call too: weaker stations answer over the next minute")
+        if self.rc_js8_until is not None and now >= self.rc_js8_until:
+            self.rc_js8_until = None
+            self.emit("rollcall_done", heard=dict(self.rc_heard), js8=False, final=True,
+                      missing=[c for c in getattr(self, "rc_roster", []) if c not in self.rc_heard])
 
     def rc_timing(self):
         """1.9.9: roll calls (and their check-in groups) always run on JS8 periods."""
@@ -5712,21 +6131,17 @@ class Engine:
         """Call Out: tell everyone listening that we're here and who we hear (last 3 HF Courier
         stations, SNR and time). One short transmission; everyone who decodes it learns the links."""
         now = self.now_feed if now is None else now
-        if self.js8_no_group():
-            return
         ents = self.last_heard(now)
         self.last_callout = now
         notes = self.notes_text(now)
-        if self.js8_ok():
-            self.js8_send(self.js8_net(("HC20 %s %s" % (js8_entries(ents), notes)).strip()), now)
-            self.emit("log", text="Call Out sent through JS8Call%s" % (" (%s)" % why if why else ""))
-            return
+        # 2.0.9: our own modem first, so stations without JS8Call hear it; then the same through JS8Call
+        js8 = self.js8_net(("HC20 %s %s" % (js8_entries(ents), notes)).strip()) if self.js8_ok() else None
         if notes:                       # the notes ride along with this Call Out (one short frame)
             self._send_notes(now, notes)
         a, b = random.sample(range(NB_CHANNELS), 2)
         sig = 0.7 * nb_build(self.mycall, "CO", a) + 0.7 * nb_build(
             self.mycall, "", b, coded=nb_pack_report(self.mycall, ents))
-        self.nb_txq.append(dict(at=now + self.period_wait(), audio=sig.astype(np.float32), label="CALLOUT",
+        self.nb_txq.append(dict(at=now + self.period_wait(), audio=sig.astype(np.float32), label="CALLOUT", js8=js8,
                                 text="Call Out: %s" % (", ".join("%s %+d" % (c, round(x)) for c, x, _ in ents)
                                                        or "no stations heard yet")))
         self.emit("log", text="Call Out queued for the next %s period%s" % (
@@ -5745,6 +6160,8 @@ class Engine:
             return
         m["last"] = now
         res = nb_decode(m["buf"])
+        if self._ch1_ok():
+            res += nb_decode(m["buf"], center=CENTER + CH_OFF[1])     # 2.0.9: answers come on channel 1 too
         res.sort(key=lambda r: bool(r.get("report")))       # check-ins first: they name the caller
         for r in res:
             self._nb_result(r, via_monitor=True)
@@ -5763,8 +6180,62 @@ class Engine:
         """HFC? answer: the last 3 HF Courier stations we heard, with SNR and time."""
         return self.last_heard(now, exclude=(getattr(self, "checkin_ncs", None),))
 
+    def _late_logged(self, call, status, snr, how=""):
+        """A station answered our roll call after its groups were over (through JS8, or its operator said yes)."""
+        if call in self.rc_heard:
+            return
+        self.rc_heard[call] = (status, snr)
+        self.emit("rollcall_late", call=call, how=how, heard=list(self.rc_heard))
+
+    # ---- 2.0.9: who is on the network now. Starts fresh with every roll call; for the operator to see, and
+    # nothing else goes by it (a direct path still needs our own reading).
+    def _net_reset(self, ncs):
+        self.net_now = {}
+        self._nn_dirty = True
+        if ncs != self.mycall:
+            self._net_add(ncs, self.now_feed)
+
+    def _net_add(self, call, now, snr=None, via=None):
+        call = valid_call(call or "")
+        if not call or call == self.mycall:
+            return
+        o = self.net_now.get(call)
+        if via and o and not o["via"]:
+            o["t"] = now                                    # we hear it ourselves: that says more
+        else:
+            self.net_now[call] = dict(t=now, snr=snr if snr is not None or not o else o["snr"], via=via)
+        self._nn_dirty = True
+
+    def net_now_rows(self, now):
+        """[(call, snr or None, via or None, seconds ago)]: heard directly first, best signal first."""
+        for c in [c for c, d in self.net_now.items() if now - d["t"] > HEARD_FRESH]:
+            del self.net_now[c]
+        return sorted(((c, d["snr"], d["via"], now - d["t"]) for c, d in self.net_now.items()),
+                      key=lambda r: (r[2] is not None, -(r[1] if r[1] is not None else -99), r[0]))
+
+    def _nb_real(self, r):
+        """2.0.9: is this narrow signal real? Now and then plain noise passes the error check (about once in
+        two months of listening) and showed up as a station like K43MEK6M97. Real check-ins don't decode
+        below about -19 dB, and they carry a callsign."""
+        if r.get("snr") is not None and r["snr"] < NB_MIN_SNR:
+            return False
+        c = r.get("call")
+        return (c is None or looks_like_call(c) or c in self.roster or c in self.heard
+                or any(c == valid_call(d.get("call", "")) for d in (self.cfg.get("group") or [])))
+
+    def _hidden_checkin(self, call, now):
+        """2.0.9: check-ins of a roll call whose start we missed. One unknown station alone isn't enough to
+        make us send a Call Out by ourselves: it takes a station we know, or two different ones."""
+        self._hid = {c: t for c, t in getattr(self, "_hid", {}).items() if now - t < 60}
+        self._hid[call] = now
+        known = call in self.heard or any(call == valid_call(d.get("call", "")) for d in (self.cfg.get("group") or []))
+        if known or len(self._hid) >= 2:
+            self.hidden_rc = now
+
     def _nb_result(self, r, via_monitor=False):
         now = self.now_feed
+        if not self._nb_real(r):
+            return
         key = ("R", r["rep"], tuple(e[0] for e in r["entries"])) if r.get("report") else ("C", r["call"], r["status"])
         for k in [k for k, t in self.nb_seen.items() if now - t > 40]:
             del self.nb_seen[k]
@@ -5806,11 +6277,14 @@ class Engine:
             self._heard_callout(call, r["snr"], now)
             return
         self.rc_seen.add(call)
-        if via_monitor and not in_rc:
-            self.hidden_rc = now
         logged = bool(self.nb and self.nb["is_ncs"] and self.rc_active)
         if logged:
             self.rc_heard[call] = (r["status"], r["snr"])
+        elif now - self.rc_done_t < RC_LATE_S:              # 2.0.9: just after our roll call: it still counts
+            logged = True
+            self._late_logged(call, r["status"], r["snr"])
+        elif via_monitor and not in_rc:
+            self._hidden_checkin(call, now)
         self._hear(call, r["snr"], self.now_feed)
         self.learn(call)
         self.emit("checkin", call=call, text=r["status"], snr=r["snr"], logged=logged, freq=r["freq"])
@@ -5906,6 +6380,7 @@ class Engine:
         if c is not None and c.get("item") is not None and c.get("file"):
             c["item"]["sent_frac"] = c["done"].count(1) / max(1, len(c["data"]))
         self._last_answered = self._auto_answered
+        self.ch_link_seen[self.sess_ch] = -1e9        # that link was ours
         self._reset_session()
         self.msgq.clear()
         self.state = "idle"
@@ -6125,6 +6600,9 @@ class Engine:
         if self.tx_busy:
             return None
         self._link_watch(now)
+        if (self._nn_dirty and now - getattr(self, "_nn_t", -1e9) >= 1.0) or now - getattr(self, "_nn_t", -1e9) > 60:
+            self._nn_dirty, self._nn_t = False, now
+            self.emit("netnow", rows=self.net_now_rows(now))
         pol, why = self.policy(now) if self.policy else ("ok", "")
         if why != self._last_why:
             self._last_why = why
@@ -6184,6 +6662,7 @@ class Engine:
             st = str(self.cfg.get("checkin_text", ""))
             audio = nb_build(self.mycall, st, self.checkin_chan, self.checkin_afc)
             self._expect = False
+            self._tx_off = CH_OFF.get(self.checkin_ch, 0.0)       # 2.0.9: channel 1 or 2
             self.tx_busy = True
             self.last_id = now
             self.emit("tx_frame", type="CHECKIN", lvl=0, plen=0)
@@ -6209,6 +6688,10 @@ class Engine:
         # 2.0.8: every check-in position has passed, nobody checked in and the channel stayed quiet:
         # stop here. No waiting for heard lists nobody will send, no second round, nothing transmitted.
         # Anything heard at all (two check-ins on top of each other) and it runs in full, as before.
+        if self.rc_active and self.rc_fast:
+            fr = self._rc_fast_tick(now)
+            if fr:
+                return self._render(fr)
         me = getattr(self, "rc_main_end", None)
         if (self.rc_active and me is not None and now >= me and self.rc_round == 0 and not self.rc_heard
                 and not self.rc_seen and self.ch_last_busy[2] < self.rc_t0):
@@ -6255,10 +6738,14 @@ class Engine:
             self.hidden_rc = None
             if now - self.last_callout > 300:
                 self.cmd_callout(now, why="heard a roll call we missed the start of")
+        busy_block = self._busy_wait(now)
         due = [q for q in self.nb_txq if q["at"] <= now]
-        if due and self.state == "idle" and not rx_busy and not self.channel_busy():
+        if due and self.state == "idle" and not busy_block:
+            self.force_tx = False
             q = due[0]
             self.nb_txq.remove(q)
+            if q.get("js8"):
+                self._after_tx.append(q["js8"])
             self.tx_busy = True
             self.last_id = now
             self.emit("tx_frame", type=q["label"], lvl=0, plen=0)
@@ -6268,12 +6755,12 @@ class Engine:
         elif due and now - due[0]["at"] > 1.0:          # channel busy: try the next period
             due[0]["at"] = now + ((self.period_wait() or JS8_PERIOD) if self.cfg.get("js8_timing", False)
                                   else random.uniform(1.0, 3.0))
+        self._rc_js8_tick(now)
         self._net_tick(now)
         # automatic delivery link: everything sent -> disconnect
         if (self.auto_batch is not None and self.state == "connected" and not self.msgq and self.cur is None
                 and not self.unacked and not self.want_disc and self.have_wait is None):
             self.want_disc = True
-        busy_block = self._busy_wait(now)
         # 1) our reply turn after the peer finished
         if self.reply_at is not None and now >= self.reply_at:
             # 2.0.4: wait only for something a real frame could be (busy_real): a never-finishing
@@ -6281,7 +6768,7 @@ class Engine:
             # the answer until the caller had given up
             # While two stations are connecting (our CONACK), no waiting at all: just answer.
             connecting = any(c[0] == T_CONACK for c in self.pending_ctrl)
-            if not connecting and getattr(self.rx, "busy_real", rx_busy):
+            if not connecting and self._frame_coming(self.sess_ch):
                 if getattr(self, "_hold_t0", None) is None:
                     self._hold_t0 = now
                 elif now - self._hold_t0 > FRAME_MAX_S and not getattr(self, "_hold_said", False):
@@ -6300,7 +6787,7 @@ class Engine:
         elif self.await_until is not None and now >= self.await_until:
             # 2.0.4: wait only for something that could be a real frame arriving (an answer coming in);
             # a stuck "maybe a frame" that no real frame could be no longer holds a retry
-            if getattr(self.rx, "busy_real", rx_busy):
+            if self._frame_coming(self.sess_ch):
                 self.await_until = now + 1.0
             else:
                 self.await_until = None
@@ -6320,8 +6807,10 @@ class Engine:
                     self.id_pending = True          # identify at the end of the communication
                     return None
                 self.tx_level = max(1, self.tx_level - 1)
+                # 2.0.9: goes by how the other station hears us (our data is what may be lost), not how we hear it
+                them = self.peer_report[0] if self.peer_report else self.link_snr
                 if (self.state == "connected" and self.unacked and self.outstanding and self.retries == 1
-                        and not self._polled and (self.link_snr is None or self.link_snr >= POLL_MIN_SNR)):
+                        and not self._polled and (them is None or them >= POLL_MIN_SNR)):
                     # 2.0.1: first silence after DATA on a decent link: a short "are you there?" before
                     # resending it all. If only the answer was lost, the peer just repeats it. On a weak
                     # link the frame itself is the likely loss, so it's resent straight away (no extra turn).
@@ -6358,6 +6847,7 @@ class Engine:
                 due = [tm for tm in self.timed if tm[0] <= now]
                 for tm in due:
                     self.timed.remove(tm)
+                due = [tm for tm in due if now - tm[0] < 60]     # 2.0.9: held too long to be of use
                 for tm in due:
                     fr = tm[1]
                     frames.append((fr[0], fr[1], 0, 0, 0, fr[2]))
@@ -6399,19 +6889,30 @@ class Engine:
             self.emit("log", text="Waiting for %s: nothing heard for %.0f s" % (self.peer, heard))
 
     def _busy_wait(self, now):
-        """Listen before talk. If our own traffic has waited 60 s for a busy channel, ask the
-        operator; 'Transmit anyway' (force_tx) skips the wait once."""
-        busy = self.channel_busy(self._lbt_ch(now))
-        if not busy or self.force_tx:
-            self.busy_since = None
+        """Listen before talk, for anything of our own we'd start now. 2.0.9: if the operator just pressed a
+        button, ask right away (Transmit anyway / Keep waiting); otherwise after 60 s, as before. The log says
+        what we're waiting for. 'Transmit anyway' (force_tx) skips the wait once."""
+        why = None if self.force_tx else self._busy_why(now)
+        if why is None:
+            if "busy" in self._prompted:
+                self.emit("busy_clear")
+            self.busy_since = self._busy_said = None
             self._prompted.discard("busy")
             return False
-        if self.has_own_traffic():
+        if self.has_own_traffic() and (self.state != "idle" or self.ctrlq or self.nb_txq or self._fwd_ready(now)):
             if self.busy_since is None:
                 self.busy_since = now
-            elif now - self.busy_since > 60:
-                self._prompt_once("busy", "busy_wait", secs=int(now - self.busy_since))
+            waited = now - self.busy_since
+            if self._busy_said != why and waited >= (3.0 if self._in_link() else 1.0):
+                self._busy_said = why
+                self.emit("log", text="Waiting: %s" % why)
+            pressed = now - self._op_press < 10.0 and waited >= 0.5
+            if (pressed or waited > 60) and not self._in_link():
+                self._prompt_once("busy", "busy_wait", secs=int(waited), why=why)
         return True
+
+    def _fwd_ready(self, now):
+        return any(i["not_before"] <= now and not i.get("lim_why") for i in self.fwdq)
 
     def _render(self, frames, now=None):
         now = self.now_hint if now is None else now
@@ -6424,7 +6925,7 @@ class Engine:
             t, lvl, fl, sq, ax, p = frames[0]
             L = len(build_frame(t, lvl, fl, 0, sq, ax, p)) / FS + 0.04 + float(self.cfg.get("txdelay", 0.15))
             end_wall = self.wall() + L
-            if self.rc_timing() or self.cfg.get("js8_timing", False):
+            if (self.rc_timing() and len(self._rc_sending) < 4) or self.cfg.get("js8_timing", False):
                 t0_wall = math.ceil((end_wall + ROLLCALL_GAP) / JS8_PERIOD) * JS8_PERIOD
             else:
                 t0_wall = end_wall + ROLLCALL_GAP
@@ -6435,7 +6936,8 @@ class Engine:
             L = len(build_frame(t, lvl, fl, 0, sq, ax, p)) / FS + 0.04 + float(self.cfg.get("txdelay", 0.15))
             end_wall = self.wall() + L
             t0_wall = (math.ceil((end_wall + ROLLCALL_GAP) / JS8_PERIOD) * JS8_PERIOD
-                       if (self.rc_timing() or self.cfg.get("js8_timing", False)) else end_wall + ROLLCALL_GAP)
+                       if ((self.rc_timing() and not self.rc_fast) or self.cfg.get("js8_timing", False))
+                       else end_wall + ROLLCALL_GAP)
             self.rack_gap = t0_wall - end_wall
             frames[0] = (t, lvl, fl, sq, ax, p.replace(b"G00000", b"G%05d" % int(self.rack_gap * 1000)))
         # station ID (FCC 97.119) while connected - interval chosen by the operator (0 = off)
@@ -6553,10 +7055,26 @@ class Engine:
             self.rc_active = True
             t0 = now + getattr(self, "rack_gap", ROLLCALL_GAP)
             ng = getattr(self, "rack_groups", 1)
-            self._nb_start(t0, ng, self.mycall, is_ncs=True)
-            self.rc_until = t0 + ng * NB_GROUP + 1.0
+            if self.rc_fast:
+                self.rc_clash = 0
+                self._nb_start(t0, ng, self.mycall, is_ncs=True, glen=RC_FAST_LEN, chans=self._rc_chans(self.rc_fast))
+                self.rc_until = t0 + (ng - 1) * NB_GROUP + RC_FAST_LEN + 0.1
+            else:
+                self._nb_start(t0, ng, self.mycall, is_ncs=True)
+                self.rc_until = t0 + ng * NB_GROUP + 1.0
         rc = getattr(self, "_rc_sending", None)
-        if rc:
+        if rc and len(rc) == 4:                      # 2.0.9: fast roll call: one group, everyone at once
+            self._rc_sending = None
+            self.rc_roster, _, _, self.rc_fast = rc
+            self.rc_active = True
+            self.rc_seen = set()
+            self.rc_t0 = now + self.rc_gap
+            self.rc_main_end = None
+            self.rc_round = 0
+            self._nb_start(self.rc_t0, 1, self.mycall, is_ncs=True, glen=RC_FAST_LEN, chans=self._rc_chans(self.rc_fast))
+            self.rc_until = self.rc_t0 + RC_FAST_LEN + 0.1
+        elif rc:
+            self.rc_fast = 0
             self._rc_sending = None
             roster, nopen, reports = rc
             self.rc_roster = roster
@@ -6570,6 +7088,10 @@ class Engine:
             self.rc_main_end = t0 + (groups // 2 if reports else groups) * NB_GROUP + 1.0
             self.rc_round = 0
             self.rc_count_before = 0
+        while self._after_tx and not self.rc_active:     # 2.0.9: the JS8 copy of what we just sent
+            text = self._after_tx.pop(0)
+            if self.js8_ok():
+                self.js8_send(text, now)
 
 
 # ------------------------------------------------------------------ JS8Call
@@ -6595,7 +7117,7 @@ YESNO_KEYS = ("show_tips", "upd_auto", "wf_marks", "test_log", "wl_on", "auto_ch
 # sound card, flrig, a serial port or JS8Call checks it.
 SIM_LOCK = False
 SIM_LOCKED_KEYS = ("audio_mode", "in_dev", "out_dev", "rate", "ptt", "flrig_host", "flrig_port", "port",
-                   "txdelay", "freq_unknown", "js8_enabled", "js8_group", "js8_groups", "js8_port", "net_snr", "net_peers",
+                   "txdelay", "freq_unknown", "js8_enabled", "js8_port", "net_snr", "net_peers",
                    "net_port")
 
 
@@ -6796,8 +7318,10 @@ class JS8Link:
                 continue
             sk.settimeout(1.0)
             self.sock, self.connected, warned = sk, True, False
-            self.log("JS8Call connected (%s:%d): HFC?, Call Out, Find and the HC buttons now go through JS8Call"
-                     % (host, port))
+            self.log("JS8Call connected (%s:%d): %s"
+                     % (host, port, "roll calls, Call Outs and Find go out on our own modem first, then through JS8Call"
+                        if self.cfg.get("js8_enabled", True) else
+                        "listening to it only (sending through it is off in Settings > JS8Call)"))
             self._raw({"type": "STATION.GET_CALLSIGN", "value": "", "params": {}})
             buf = b""
             while not self._closing:
@@ -8475,11 +8999,11 @@ DEFAULTS = dict(call="N0CALL", in_dev=None, out_dev=None, rate=48000, ptt="auto"
                 txdelay=0.15, tail=0.05, tx_level=0.5, start_level=2, max_level=8, levels_version=2, ptt_ok=False,
                 flrig_autostart=True, flrig_path="",
                 resp_timeout=5.0, idle_disc_min=15, auto_checkin=True, rc_reports=True, checkin_text="",
-                id_interval_min=10, id_at_end=True, freqs="", js8_enabled=True, js8_group="", js8_groups="", share_files=True,
+                id_interval_min=10, id_at_end=True, freqs="", js8_enabled=True, share_files=True,
                 js8_host="127.0.0.1", js8_port=2442, auto_hfl=True, js8_timing=False, callout_remind_min=0,
                 callout_auto_min=0, ask_callout_qsy=True, callout_after_missed=False, hold_hours=24,
                 auto_pickup=False, wl_on=False, wl_extra="",
-                rollcall_text="Stations please check in", open_slots=7, roster=[],
+                rollcall_text=RC_TEXT, open_slots=7, roster=[],
                 audio_mode="card", net_snr="10", net_peers="", net_port=47011,
                 license_class="General", freq_unknown="block",
                 emergency_until=0, arbiter_on=False, arbiter_port=7390,
@@ -8515,18 +9039,6 @@ def load_cfg():
     return cfg
 
 
-def js8_group_list(cfg):
-    """2.0.2: cfg['js8_groups'] ('@MYNET, @WAEMCOMM' or 'mynet waemcomm') -> ['@MYNET', '@WAEMCOMM'].
-    With no list yet, an older single 'js8_group' setting is the list. @ALLCALL is dropped."""
-    raw = str(cfg.get("js8_groups", "") or "").strip() or str(cfg.get("js8_group", "") or "")
-    out = []
-    for g in re.split(r"[,\s;]+", raw):
-        g = g.strip().upper().lstrip("@")
-        if g and g != "ALLCALL" and re.fullmatch(r"[A-Z0-9/]{1,12}", g) and "@" + g not in out:
-            out.append("@" + g)
-    return out
-
-
 def _wl_migrate(cfg):
     """2.0.4: the white list is a checkbox. An old explicit 'roster' choice keeps it on; the old
     'auto' (which switched on by itself when a roster was imported) and 'everyone' leave it off."""
@@ -8552,16 +9064,14 @@ TIPS = {
     "Abort": ("Stops what HF Courier is transmitting or trying to send, right now.", ""),
     "HFC? Roll Call": ("Asks which HF Courier stations are on the air. Stations check in, and you get a list with "
                        "their signals.",
-                       "Through JS8Call when it's open (HFC?, on the next JS8 period), since your group already "
-                       "holds roll calls on JS8 and it copies weak signals. Otherwise HF Courier's own roll call: up "
-                       "to 7 check-ins at once, no clock timing."),
+                       "On HF Courier's own signal first (about 30 seconds, up to 14 answers at once), so every "
+                       "station can answer. If JS8Call is open it asks there too, for weaker stations."),
     "Call Out": ("Tells HF Courier stations you're on the air and which stations you hear. Sends once.",
-                 "Through JS8Call when it's open (HC20), so more stations copy it and learn the paths. "
-                 "Otherwise on HF Courier's own signal."),
+                 "On HF Courier's own signal first, then through JS8Call if it's open, so everyone can hear it."),
     "Find": ("Searches the network for a path to the station in the Call box. Only stations that can reach it "
              "answer.",
-             "Through JS8Call when it's open (HC30, answers HC31), so a weak station can still be found. "
-             "Otherwise on HF Courier's own signal."),
+             "On HF Courier's own signal first. If nobody answers and JS8Call is open, it asks there too, so a "
+             "weak station can still be found."),
     "EMERGENCY": ("Puts your station first in line to transmit. It still waits for whoever is sending now to finish. "
                   "Stays on until you turn it off or restart HF Courier.", ""),
     "Forms": ("FLMSG forms you've received. Open one in FLMSG.", ""),
@@ -8603,7 +9113,7 @@ TIPS = {
     "Radio meters": ("S-meter on receive; power out, SWR and ALC while transmitting, if your radio reports "
                      "them through flrig. SWR turns amber above 2:1 and red above 3:1; ALC turns amber above 0. "
                      "Off in Low power.", "Display only. Read from flrig."),
-    "Roll call list": ("Choose who's in the roll call: heard stations or your imported roster.", ""),
+    "Roll call list": ("What this list shows: who is on the network now, every station heard, or your roster. A roll call asks everyone on the air, whatever is picked here.", ""),
     "Import CSV": ("Load your group's roster file. It stays on your computer only.", ""),
     "Forget selected": ("Removes the selected station from this list.", ""),
     "Move up": ("Changes the station's turn in the roll call.", ""),
@@ -9113,9 +9623,6 @@ class App:
         self._rounded = not self.cfg.get("low_power")
         if self._rounded:
             tk.Button = ttk.Button = self.RB
-        if self.cfg.get("js8_group") == "@HFLINK" and not self.cfg.get("js8_bare"):
-            self.cfg["js8_group"] = ""     # 1.9.4: bare commands (JS8Call already sends our callsign)
-        self.cfg["js8_bare"] = True
         if sim_locked(self.cfg):           # from the Virtual Net: simulation only, always
             self.cfg.update(sim_lock=True, audio_mode="lan", js8_enabled=False, auto_setup_done=True)
         self._last_user = time.monotonic()
@@ -9340,12 +9847,8 @@ class App:
         self._freq_values()
         self.js8_l = lab(st, "", color=P["muted"])
         self.js8_l.pack(side="right", padx=(2, 8))
-        self.grp_v = tk.StringVar(value="")              # 2.0.2: JS8 group for HFC? / Call Out / Find
-        self.grp_cb = k.option(st, ["-"], lambda v: self._pick_group(), width=110, variable=self.grp_v)
-        self.grp_cb.pack(side="right", padx=(8, 0))
         self.tlog_l = lab(st, "", color=RED)             # 2.0.3: shows while the on-air test log is on
         self.tlog_l.pack(side="right", padx=(8, 0))
-        self._group_values()
         self.cpu_l = lab(st, "", color=P["muted"])
         self.cpu_l.pack(side="right", padx=6)
         self.root.after(3000, self._cpu_tick)
@@ -9429,7 +9932,7 @@ class App:
 
         lf = k.clear(right)
         lf.pack(fill="x", padx=14, pady=(12, 4))
-        lab(lf, "Roll call list:", color=P["muted"]).pack(side="left")
+        lab(lf, "Show:", color=P["muted"]).pack(side="left")
         self.list_v = tk.StringVar(value=self.cfg.get("rc_list", "Heard stations"))
         self.list_cb = k.option(lf, ["Heard stations"], lambda v: self._list_changed(), width=130, variable=self.list_v)
         self.list_cb.pack(side="left", padx=6)
@@ -9566,15 +10069,8 @@ class App:
         self._freq_values()
         self.js8_l = ttk.Label(st, text="", style="Dim.TLabel")
         self.js8_l.pack(side="right", padx=(2, 8))
-        self.grp_v = tk.StringVar(value="")              # 2.0.2: JS8 group for HFC? / Call Out / Find
-        _go, _gi = self._panel(st, "ENTRY", 10, 3)
-        self.grp_cb = ttk.Combobox(_gi, textvariable=self.grp_v, width=11, state="readonly")
-        self.grp_cb.pack()
-        _go.pack(side="right", padx=(8, 0))
-        self.grp_cb.bind("<<ComboboxSelected>>", lambda e: self._pick_group())
         self.tlog_l = ttk.Label(st, text="", foreground=RED, font=("Segoe UI", 9, "bold"))
         self.tlog_l.pack(side="right", padx=(8, 0))
-        self._group_values()
         self.cpu_l = ttk.Label(st, text="", style="Dim.TLabel")
         self.cpu_l.pack(side="right", padx=6)
         self.root.after(3000, self._cpu_tick)
@@ -9662,7 +10158,7 @@ class App:
 
         lf = ttk.Frame(right)
         lf.pack(fill="x")
-        ttk.Label(lf, text="Roll call list:", style="Dim.TLabel").pack(side="left")
+        ttk.Label(lf, text="Show:", style="Dim.TLabel").pack(side="left")
         self.list_v = tk.StringVar(value=self.cfg.get("rc_list", "Heard stations"))
         _po, _pi = self._panel(lf, "ENTRY", 10, 3)
         self.list_cb = ttk.Combobox(_pi, textvariable=self.list_v, state="readonly", width=16)
@@ -9695,9 +10191,15 @@ class App:
         self._draw_roster()
 
     # ---------------------------------------------------------- helpers
+    # commands that transmit when the operator presses the button
+    TX_CMDS = {"callout", "connect", "find", "forward", "get_file", "get_missing", "meet", "pickup", "retry",
+               "rollcall", "send_file", "send_msg", "send_net", "send_text", "unproto"}
+
     def cmd(self, name, *args):
         if name not in ("prompt_again", "js8_resend"):
             self.cmd_q.put(("prompt_again", ()))
+        if name in self.TX_CMDS:
+            self.cmd_q.put(("op_press", ()))
         self.cmd_q.put((name, args))
 
     NOFILE_PREFIX = ("NOT TRANSMITTING", "Transmit blocked", "Can't transmit")
@@ -9782,7 +10284,7 @@ class App:
         self.driver = cls(self.engine, self.cfg, self.ui_q, self.cmd_q)
         if self.cfg.get("audio_mode") == "lan":
             self.engine.set_band(str(self.cfg.get("lan_band") or "LAN"))
-        elif self.cfg.get("js8_enabled", True):
+        else:                                    # 2.0.9: always listen to JS8Call; the setting is about sending
             self.js8 = JS8Link(self.cfg, log=lambda t: self.ui_q.put(("log", dict(text=t))))
             self.engine.js8 = self.js8
         if old is not None:
@@ -10528,7 +11030,9 @@ class App:
                     "disconnecting": "DISCONNECTING from"}[state]
             bits = ["Ch %s" % st.get("ch", 2)]
             if st.get("snr") is not None:
-                bits.append("%+.0f dB" % st["snr"])
+                bits.append("You hear them %+.0f dB" % st["snr"])     # 2.0.9: both directions
+                if st.get("them") is not None:
+                    bits.append("They hear you %+.0f dB" % st["them"])
             bits.append("HF%d" % max(1, min(NLEVELS, int(st.get("level") or 1))))
             if self._link_since is not None:
                 bits.append(_mmss(time.monotonic() - self._link_since))
@@ -11190,7 +11694,7 @@ class App:
 
     def _list_values(self):
         regs = sorted({d.get("region", "") for d in self.cfg.get("group", []) if d.get("region")})
-        vals = ["Heard stations"] + (["Whole group"] if self.cfg.get("group") else []) + regs
+        vals = ["Heard stations", NETNOW_LIST] + (["Whole group"] if self.cfg.get("group") else []) + regs
         self.list_cb.configure(values=vals)
         if self.list_v.get() not in vals:
             self.list_v.set("Heard stations")
@@ -11204,6 +11708,8 @@ class App:
         sel = self.list_v.get()
         if sel == "Heard stations":
             return list(self.cfg.get("roster", []))
+        if sel == NETNOW_LIST:                      # 2.0.9
+            return [r[0] for r in getattr(self, "_netnow", [])]
         g = self.cfg.get("group", [])
         if sel != "Whole group":
             g = [d for d in g if d.get("region") == sel]
@@ -11222,8 +11728,11 @@ class App:
     def _draw_roster(self):
         sel = self._sel_call()
         self.heard.delete(0, "end")
+        now_ = {r[0]: r for r in getattr(self, "_netnow", [])} if self.list_v.get() == NETNOW_LIST else {}
         for i, c in enumerate(self.current_list()):
             t, s, m = self.heard_calls.get(c, ("--:--", None, ""))
+            if c in now_ and now_[c][2]:            # not heard by us: net control hears it
+                t, s, m = "     ", None, "via %s" % now_[c][2]
             snr = "%+5.1f dB" % s if s is not None else "        "
             d = self._info(c)
             nm = (d.get("name", "")[:7] if d else "")
@@ -11341,23 +11850,6 @@ class App:
             return
         self.cmd("send_net", c, "F", p, data, time.monotonic())
         self.write("Queued file %s for %s via network (%d bytes)" % (os.path.basename(p), c, len(data)), "me")
-
-    def _group_values(self):
-        gs = js8_group_list(self.cfg)
-        self.grp_cb.configure(values=gs or ["(add a JS8 group)"])
-        cur = self.engine.js8_group() if getattr(self, "engine", None) else (gs[0] if gs else None)
-        self.grp_v.set(cur or "(add a JS8 group)")
-
-    def _pick_group(self):
-        g = self.grp_v.get().strip()
-        if not g.startswith("@"):
-            self.write("Add your JS8 group in Settings > JS8Call > JS8 groups.", "sys")
-            self.grp_v.set("(add a JS8 group)")
-            return
-        self.cfg["js8_group"] = g
-        self.engine.cfg["js8_group"] = g
-        save_cfg(self.cfg)
-        self.write("HFC?, Call Out and Find now go to %s through JS8Call." % g, "sys")
 
     def _freq_values(self):
         vals = ["%s  %s" % (fmt_mhz(f), d) if d else fmt_mhz(f) for f, d in freq_table(self.cfg)]
@@ -12221,11 +12713,6 @@ class App:
         if not self.engine or self.engine.state != "idle":
             self.write("Roll call is only available when not connected.", "err")
             return
-        if self.engine.js8_ok():
-            self.cmd("hfl")
-            self.write("HFC? sent through JS8Call: every HF Courier station will answer with the last 3 HF Courier "
-                       "stations it heard.", "me")
-            return
         text = self.msg_e.get().strip() or self.cfg.get("rollcall_text", "")
         self.msg_e.delete(0, "end")
         for c in list(self.heard_calls):
@@ -12234,7 +12721,7 @@ class App:
         self._draw_roster()
         lst = self.current_list()
         self.cmd("rollcall", text, lst)
-        self.write("HFC? roll call (%s, %d stations): %s" % (self.list_v.get(), len(lst), text), "me")
+        self.write("Roll call%s" % (": " + text if text and text != RC_TEXT else ""), "me")
 
     # ---------------------------------------------------------- event pump
     def _poll(self):
@@ -12297,9 +12784,24 @@ class App:
                                "ok" if kw["logged"] else "sys")
                 elif ev == "rollcall_done":
                     h, miss = kw["heard"], kw["missing"]
-                    self.write("Roll call finished: %d checked in%s%s" % (
+                    # 2.0.9: a short "not heard" only (most of a roster isn't on at any one time)
+                    miss = miss if len(miss) <= 5 and not kw.get("js8") else []
+                    self.write("%s: %d checked in%s%s%s" % (
+                        "Roll call finished" if not kw.get("final") else "Roll call with JS8 finished",
                         len(h), (": " + ", ".join(h)) if h else "",
-                        ("   not heard: " + ", ".join(miss)) if miss else ""), "ok")
+                        ("   not heard: " + ", ".join(miss)) if miss else "",
+                        "   (now asking through JS8Call too)" if kw.get("js8") else ""), "ok")
+                elif ev == "rollcall_late":
+                    self.write("%s checked in%s: %d on now: %s" % (
+                        self._who(kw["call"]), " through JS8" if kw["how"] == "JS8" else "",
+                        len(kw["heard"]), ", ".join(kw["heard"])), "ok")
+                elif ev == "net_list":
+                    self.write("On the network now, from %s: %s" % (kw["ncs"], ", ".join(kw["calls"])), "sys")
+                elif ev == "netnow":
+                    self._netnow = kw["rows"]
+                    self._netnow_t = time.monotonic()
+                    if self.list_v.get() == NETNOW_LIST:
+                        self._draw_roster()
                 elif ev == "rollack":
                     if kw["logged"]:
                         self.write("%s logged your check-in." % kw["ncs"], "ok")
@@ -12376,10 +12878,17 @@ class App:
                         self._ask("blocked", "Friendly reminder", why[:1].upper() + why[1:] + ".",
                                   [go, ("Open Settings", self.settings), ("Cancel", None)])
                 elif ev == "busy_wait":
-                    self._ask("busy", "Channel busy",
-                              "The frequency has been busy for %d seconds and your traffic is waiting.\n\n"
-                              "Transmitting over another station causes interference. Send anyway?" % kw["secs"],
+                    self._ask("busy", "Frequency busy",
+                              "%s%s.%s\n\nTransmit anyway?" % (
+                                  kw["why"][:1].upper() + kw["why"][1:],
+                                  (" (for %d seconds)" % kw["secs"]) if kw["secs"] >= 5 else "",
+                                  "" if "transfer" in kw["why"] else " HF Courier can't tell interference from "
+                                  "someone using the frequency - you can, by listening."),
                               [("Transmit anyway", lambda: self.cmd("force_tx", 0)), ("Keep waiting", None)])
+                elif ev == "busy_clear":               # it cleared by itself: the question is moot
+                    w = getattr(self, "_asks", {}).pop("busy", None)
+                    if w is not None and w.winfo_exists():
+                        w.destroy()
                 elif ev == "rc_hold":
                     self.write("Roll call in progress: your traffic is queued and goes out when it ends.", "sys")
                 elif ev == "relay_sent":
@@ -12742,9 +13251,7 @@ class App:
             "fldigi_port": ("fldigi XML-RPC port", "entry", None),
             "flmsg_path": ("FLMSG program (blank = find it)", "entry", None),
             "flmsg_copy": ("Also copy received forms to FLMSG's folder (NBEMS.files/WRAP/recv)", "combo", yesno),
-            "js8_enabled": ("Use JS8Call when it's running", "combo", yesno),
-            "js8_groups": ("JS8 groups (separate with commas, e.g. @MYNET, @COUNTYNET) - HF Courier doesn't "
-                           "use @ALLCALL", "entry", None),
+            "js8_enabled": ("Send through JS8Call too (HF Courier always listens to it)", "combo", yesno),
             "js8_port": ("JS8Call TCP API port", "entry", None),
             "auto_hfl": ("Answer HFC? automatically (Network ON only)", "combo", yesno),
             "js8_timing": ("Start announcements on JS8 periods (15 s)", "combo", yesno),
@@ -12763,10 +13270,8 @@ class App:
             "resp_timeout": ("Response timeout (s)", "entry", None),
             "idle_disc_min": ("Idle disconnect (min, 0=off)", "entry", None),
             "auto_checkin": ("Answer roll calls automatically (Network ON; with Network OFF HF Courier asks)", "combo", yesno),
-            "rc_reports": ("My roll calls ask HFC? (heard lists)", "combo", yesno),
             "checkin_text": ("My check-in status (max 8)", "entry", None),
             "rollcall_text": ("My roll call message", "entry", None),
-            "open_slots": ("Open positions for new stations", "combo", ["1", "2", "4", "7", "10", "14"]),
             "max_hops": ("Max relays for Find (1-4)", "combo", ["1", "2", "3", "4"]),
             "share_files": ("Send my Received files when someone asks (Get file)", "combo", yesno),
             "wl_on": ("White list: only roster stations and the callsigns below can use my station", "check", None),
@@ -12805,10 +13310,10 @@ class App:
                          "test_log", "upd_auto"]),
             ("Radio & Audio", ["audio_mode", "in_dev", "out_dev", "rate", "ptt", "flrig_host", "flrig_port",
                                "port", "txdelay", "freq_unknown"]),
-            ("JS8Call", ["js8_enabled", "js8_groups", "js8_port"]),
+            ("JS8Call", ["js8_enabled", "js8_port"]),
             ("Arbiter", ["arbiter_on", "arbiter_port"]),
             ("Shared files", ["courier_dir", "flamp_dir", "flmsg_dir", "share_files"]),
-            ("Roll call & Call Out", ["auto_checkin", "checkin_text", "rollcall_text", "rc_reports", "open_slots",
+            ("Roll call & Call Out", ["auto_checkin", "checkin_text", "rollcall_text",
                                       "auto_hfl", "js8_timing", "callout_remind_min", "callout_auto_min",
                                       "ask_callout_qsy", "callout_after_missed"]),
             ("Station ID", ["id_interval_min", "id_at_end"]),
@@ -13006,11 +13511,6 @@ class App:
                 save_cfg(self.cfg)
                 if self.cfg.get("theme") != old_theme:
                     self.apply_theme()
-                try:
-                    self.engine.cfg["js8_groups"] = self.cfg.get("js8_groups", "")
-                    self._group_values()                 # 2.0.2: refresh the main-window group list
-                except Exception:
-                    pass
             win.destroy()
             if want_wizard[0] and save:
                 self.root.after(200, self.ptt_wizard)

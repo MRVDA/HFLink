@@ -1,5 +1,40 @@
 HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
 
+2.0.9-dev  (2026-12-27)
+  Put it on every station. Works with 2.0.8, but both ends need it for the best of it.
+
+  Getting files through
+  - Damaged copies of a block are combined with the next copy instead of being thrown away, and bursts of
+    interference count for less. Simulated voice 12 dB over the signal: about 90% of blocks through in 5 sends
+    (was about 30%). Files of 700 bytes with a voice 11 dB over the signal: 15 of 16 in one link (was 5 of 16).
+  - "Heard you, but the data was damaged" no longer counts toward giving up. 8 in a row pauses the file.
+  - "Are you still there?" goes by how the other station hears us, not how we hear it.
+  - A file sent in an open link follows the both-ways minimum too.
+  - The banner and the log show both directions: how you hear them and how they hear you.
+
+  Roll call
+  - Fast: the call carries no names, everyone on the air answers at once in 14 spots on channels 1 and 2.
+    Two stations: about 30 s, whatever the size of the roster (was 4-5 min with a long one).
+  - "On the network now" list: who is on, shared by net control's list at the end of each roll call.
+  - Network OFF: a yes up to a minute later still counts.
+  - Heard lists are no longer part of the roll call; Call Outs and JS8 answers carry them.
+
+  JS8Call
+  - Roll call, Call Out and Find go out on our own modem first, then through JS8Call. Stations answer once.
+  - One group for everyone: @HFC. No group settings. HFC? to another group is answered too (not @ALLCALL).
+  - Always listens to JS8Call when it runs; the setting is only about sending.
+
+  Not walking on each other
+  - In a link, interference no longer holds up a transfer: waits only for HF Courier signals (a voice looked
+    like one 44% of the time; now 2% or less).
+  - Hearing one side of someone's transfer counts as busy until it ends.
+  - Busy when you press a button: asks right away (Transmit anyway / Keep waiting), says why, and closes by
+    itself when the frequency clears. The log says what it's waiting for.
+
+  Fixed
+  - Noise showing up as a station (K43MEK6M97): check-ins below -22 dB or without a callsign are ignored, and
+    one unknown check-in alone no longer causes an automatic Call Out.
+
 2.0.8-dev  (2026-12-26)  Updates button, EMERGENCY and reminder made simple
   Updates
   - Updates button at the right end of the TX drive row: looks on GitHub, then asks "HF Courier 2.0.9

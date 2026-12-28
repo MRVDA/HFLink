@@ -2,7 +2,23 @@
 
 *HF Courier used to be called HFLink (up to 1.9.17). Same program, new name. Your settings come over by themselves.*
 
-*For version 2.0.8 (development). The full manual is README.md.*
+*For version 2.0.9 (development). The full manual is README.md.*
+
+## New in 2.0.9, in plain words
+
+**Put 2.0.9 on every station.** It still works with 2.0.8, but both ends need 2.0.9 for the best of it.
+
+* **Gets files through more interference.** When a piece arrives damaged, your station keeps it and adds the next copy to it, instead of starting over. Bursts of interference count for less.
+* **Doesn't give up too soon.** "I heard you, but it was damaged" no longer counts as no answer.
+* **Shows both directions.** While you're linked you see how you hear them **and** how they hear you.
+* **Fast roll call.** Everyone on the air answers at once, in one of 14 spots. Two stations take about half a minute, however long your roster is.
+* **On the network now.** A new choice in the list on the right: who is on, from the last roll call and from what you hear yourself.
+* **Works with or without JS8Call.** Roll calls, Call Outs and Find go out on HF Courier's own signal first, then through JS8Call if it's running. Your station hears JS8Call whenever it's running, and answers either way.
+* **One JS8 group for everyone: @HFC.** There are no group settings any more.
+* **Interference doesn't hold up a transfer.** While you're linked, HF Courier waits only for other HF Courier signals.
+* **Stations don't walk on each other.** If your station hears only one side of someone's transfer, it still waits until it's over.
+* **Asks right away.** Press a button on a busy frequency and you get **Transmit anyway / Keep waiting** at once, not after a minute. The log says what it's waiting for.
+* **No more made-up stations** like K43MEK6M97. That was noise that looked like a check-in.
 
 ## New in 2.0.8, in plain words
 
@@ -105,7 +121,7 @@ To update later: press **Updates** on the main window. No internet? **Settings >
 |---|---|
 | **Send / New Message** | Send a text, a file, or a form to a station. HF Courier connects by itself. |
 | **Call Out** | Says "I'm here" to the net. Nobody needs to answer. |
-| **HFC? Roll Call** | Net control asks everyone to check in. Stations answer 7 at a time. |
+| **HFC? Roll Call** | Net control asks everyone to check in. Everyone answers at once; about half a minute for a small net. |
 | **Find** | Looks for a station and the best path to it. |
 | **Get file** | Asks the net for a file. Up to 4 stations can send it at once. |
 | **Connect** | Manual connection, if you want one. It turns into a red **Disconnect** while you're linked, and a green **CONNECTED** banner shows who you're connected to. |
@@ -124,7 +140,7 @@ To update later: press **Updates** on the main window. No internet? **Settings >
 * **It listens before it talks.** It never transmits on top of another station.
 * **It's quick.** On a quiet channel it keys up right away when you press a button. If someone is talking, it waits for them, then a few seconds at most.
 * **It stays quiet.** It only transmits to move traffic someone asked for. A Call Out heard by ten stations doesn't make ten radios answer. If one of them holds traffic for you, it sends it within a few seconds.
-* **You decide.** HF Courier listens first and waits for a clear channel, but it never stops you from transmitting. After 60 seconds of a busy channel, **Transmit anyway** lets you go.
+* **You decide.** HF Courier listens first and waits for a clear channel, but it never stops you from transmitting. If the frequency is busy when you press a button, it asks right away: **Transmit anyway** or **Keep waiting**.
 * **Through JS8Call:** HF Courier checks that the frequency is inside your band privileges before sending anything to JS8Call. If it isn't, a friendly reminder shows: **Send anyway** or **Cancel**.
 
 * **Colors:** Settings > Station > Theme has ten dark, low-glare color themes.
@@ -133,7 +149,7 @@ To update later: press **Updates** on the main window. No internet? **Settings >
 
 With Network OFF, HF Courier never transmits on its own. When it would have, a small window asks you:
 
-* **Check in?** when a roll call starts (it closes when your turn has passed).
+* **Check in?** when a roll call starts (you have a minute to say yes).
 * **Send now?** when a station you hold traffic for asks for it or is heard on the air.
 * **Resume?** when a file was cut off part way.
 

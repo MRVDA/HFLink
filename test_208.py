@@ -107,9 +107,9 @@ def talk(tag_b):
         A.cmd_connect("W7BBB", ms.t); ms.run(60, stop=lambda: A.state == "connected")
         A.cmd_disconnect(ms.t); ms.run(90, stop=lambda: A.state == "idle" and B.state == "idle")
     return [l for l in logs(ms, "W7AAA") if "Use the same version" in l]
-l1, l2 = talk(b""), talk(b"|V2.0.9")
+l1, l2 = talk(b""), talk(b"|V2.1.0")
 chk("older station (says nothing): one line, once", len(l1) == 1 and "before 2.0.8" in l1[0], l1)
-chk("newer station: one line, once", len(l2) == 1 and "2.0.9" in l2[0], l2)
+chk("newer station: one line, once", len(l2) == 1 and "2.1.0" in l2[0], l2)
 
 # ---- 5. a file it has under another name
 with tempfile.TemporaryDirectory() as d:

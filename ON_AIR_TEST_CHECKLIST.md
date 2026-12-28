@@ -16,7 +16,7 @@ A short, shared test so every tester tries the same things. Two stations are eno
 |---|---|---|---|
 | 1 | A | **Call Out** | B's Stations heard shows A with an SNR (HFC) |
 | 2 | B | **Call Out** | A's Stations heard shows B |
-| 3 | A | **HFC? Roll Call** | B checks in (Network ON) |
+| 3 | A | **HFC? Roll Call** | B checks in (Network ON) within about 20 s; the roll call ends in about 35 s |
 | 4 | A | Type a short text to B, **Send** | B gets it; A sees delivered |
 | 5 | A | **New Message**: a 1-2 KB text file to B | The estimate line shows a time; B gets the file exact |
 | 6 | B | **Find** A | A answers; B sees the path |

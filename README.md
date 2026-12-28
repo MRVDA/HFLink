@@ -94,7 +94,7 @@ In **Settings > Country rules**, choose **Canada**, then your qualification unde
 ## Prompts instead of silent waits
 HF Courier never just sits there without telling you why:
 * **Friendly reminder** (outside your band privileges, wrong mode, frequency unknown): **Send anyway** or **Cancel**. After Send anyway it stays quiet until you change frequency (2.0.8).
-* **Channel busy for 60 s** while your traffic waits: **Transmit anyway** or **Keep waiting**.
+* **The frequency is busy when you press a button (2.0.9):** it asks right away, and says why (for example *W7AAA and W7BBB are in a transfer*): **Transmit anyway** or **Keep waiting**. Your own queued traffic asks after 60 s, as before.
 * **Network OFF** and HF Courier would otherwise send something by itself: **Send now? / Check in? / Resume?** (see New in 1.9.9).
 * **Roll call in progress**: a note that your traffic will go out when it ends.
 
@@ -182,8 +182,9 @@ Rest the mouse on any main-window button for a moment and a small box says what 
 ## HFC? roll call, Call Out and JS8Call
 **HFC?** asks "which HF Courier stations are out there, and who do you hear?". Every HF Courier station that decodes it answers with **the last 3 HF Courier stations it heard, with their SNR and the time**. Every machine on frequency learns from all the answers, so the whole network knows who can reach whom.
 
-* **With JS8Call running** (Settings: *Use JS8Call when it's running*; in JS8Call enable the TCP Server API under Settings > Reporting), the **HFC? Roll Call** button sends just `HFC?` through JS8Call. It goes to your JS8 group so JS8Call puts your callsign in front: `W7ABC: @MYNET HFC?`. (JS8Call adds the callsign only to addressed messages.) Add your groups in Settings > JS8Call > JS8 groups (separate with commas) and pick one from the group dropdown on the main window. HF Courier never uses @ALLCALL, and it only answers HFC?, Call Out and Find sent to a group on your list. Until you add a group, HFC?, Call Out and Find don't go out through JS8Call. HF Courier stations answer as ordinary JS8 messages, spread over the next minute, e.g. `W7MID: W7ABC HFC W7XYZ +08 1830 K7AAA -02 1822` (call, SNR, UTC time). JS8Call does the transmitting and timing. HF Courier reads JS8 signals anywhere on the waterfall; its own signals use the 600 and 1200 Hz channels (and 1800 / 2400 Hz only if you turn on Ch 3-4).
-* **Without JS8Call**, the same button runs HF Courier's own roll call (below), with the same answers sent on the narrow channels.
+* **Our own signal first, then JS8 (2.0.9).** The **HFC? Roll Call** button runs the roll call below on HF Courier's own signal, so every HF Courier station can answer. If JS8Call is running it then sends `@HFC HFC?` through JS8Call, for weaker stations; their answers join the same list over the next minute. A station that was already logged doesn't answer twice. Call Out goes out both ways too. Find uses JS8 only if nobody answers on our own signal.
+* **@HFC (2.0.9)** is the one JS8 group every HF Courier station answers. There are no group settings. `HFC?` to any other group is answered too (older versions still use their own group), except @ALLCALL.
+* **HF Courier always listens to JS8Call when it runs** (in JS8Call enable the TCP Server API under Settings > Reporting). Settings > JS8Call > *Send through JS8Call too* decides only about sending: with No, a JS8 roll call is answered on HF Courier's own signal.
 * **Only HF Courier stations count.** Stations heard and the routing map only include stations that send HF Courier commands or HF Courier signals. Plain JS8 traffic is ignored, so every path HF Courier knows can carry HF Courier traffic.
 * **Missed the HFC? itself?** A station that hears the answers but never heard the HFC? waits until they're over, then sends a **Call Out** so it's heard too (Settings: *Call Out after hearing a roll call I missed*).
 
@@ -216,38 +217,30 @@ Keep your HF Courier frequencies in the **frequency table** (**Edit** next to th
 
 **Stations heard is kept per band.** A station heard on 40 m doesn't count on 20 m: propagation differs by band and time of day, and distance alone says little (20 m works long-haul by day and dies at night; 80 m at night and 40 m by day are regional). When you change bands, HF Courier switches to that band's list.
 
-## Roll Call (parallel check-ins, WSJT-X style)
-Without JS8Call, **HFC? Roll Call** runs this roll call (anything typed in the message box is sent as the roll-call text). Every listening station with Network ON that isn't connected checks in automatically (Network OFF: it asks **Check in?**), and **up to 7 stations check in at the same time**:
+## Roll Call (everyone answers at once, 2.0.9)
+Press **HFC? Roll Call** (anything typed in the message box is sent with it). Every listening station with Network ON that isn't connected answers by itself; with Network OFF it asks **Check in?** first, and a yes within a minute still counts.
 
-* **The 500 Hz is split into 7 narrow check-in channels,** 62 Hz wide and 70 Hz apart (1290–1710 Hz). Each check-in is a robust 8-FSK signal (11.4 s) carrying the callsign and up to 8 characters of status. Net control decodes every one it finds in the passband at once, like WSJT-X.
-* **Roster stations get a fixed position.** The roll call carries net control's roster in order. Position 1–7 is group 1, channels 1–7; position 8–14 is group 2; and so on. Groups follow one after another, 15 s each (one JS8 period). Known stations never double.
-* **New stations pick a random free position** from the open positions (7 by default, set in Settings). Net control adds them to its roster, so next time they have a fixed position.
-* **No clock sync is needed to take part.** Each station counts its slot from the end of the roll-call frame itself. Net control starts the roll call on a JS8 period and sends the gap to group 1 in the frame, so the groups line up with JS8 periods, but nobody's clock has to be right.
-* **Automatic frequency correction:** each station measures how far off frequency net control sounds and corrects its own check-in to match, so the radios' dials can be off by ±40 Hz and check-ins still land on the right channel.
-* **Confirmation:** at the end, net control sends the list of stations it logged. Each station sees either "logged your check-in" or "did NOT log your check-in".
-* **Second chance.** If a roster station is missing or new stations checked in (two new stations can pick the same channel and step on each other), the list also opens one more group: every station that wasn't logged checks in again on a new random channel, and so does a station that missed the roll call itself but hears the list. One extra round; a crowd of newcomers gets 2 groups (14 channels) to spread out in.
-* **Enough open positions:** net control opens at least 1.5 positions for every HF Courier station it has heard lately that isn't on its roster.
-* Every station on frequency also decodes the check-ins and sees who checked in. No one starts other transmissions until the roll call is over.
-* **HFC? answers.** By default the roll call is an HFC? (Settings: *My roll calls ask HFC?*): after the check-ins, each station sends a second short signal in its own slot with the last 3 HF Courier stations it heard, their SNRs and how long ago. All 7 stations of a group still send at once. **Every station on frequency** learns these links. This roughly doubles the roll-call time, so turn it off if you only want attendance.
-* **A weak check-in next to a strong one is still found:** after decoding, HF Courier subtracts the signals it found and decodes again.
+* **The call carries no names,** so it takes about 5 seconds and doesn't depend on how long your roster is. Stations that aren't on cost no time.
+* **14 spots at once:** 7 narrow signals on channel 2 and 7 on channel 1, each 62.5 Hz wide. A station's spot comes from its place in the group roster (the same list at every station), or from its callsign. Each answer carries the callsign. A *Slow PC*, or a transfer already running on channel 1, leaves the 7 spots on channel 2.
+* **The list:** net control sends who it logged. Anyone missing gets another chance in a different spot. More spots open when many stations landed on each other.
+* **It ends by itself** when nobody starts answering within 5 seconds.
+* **On the network now:** every station that hears the list shows who is on. Stations only net control hears are marked *via* net control: that isn't a direct path from you.
+* **Older versions:** 2.0.8 stations answer a 2.0.9 roll call (on channel 2), and 2.0.9 answers theirs.
+* Nobody starts other transmissions until the roll call is over.
+* **Heard lists** (who hears whom) are no longer part of the roll call. Call Outs and JS8 answers carry them.
 
-How long it takes, and how weak a signal works (from simulation):
-
-| Net size | Time |
+| Roll call (simulated) | Time |
 |---|---|
-| up to 7 stations (+7 open) | ~45 s (~75 s with HFC? answers) |
-| 13 stations | ~65 s (~127 s with HFC? answers) |
-| 20 stations | ~80 s (~140 s with HFC? answers) |
+| Nobody on | ~11 s |
+| 1 to 3 stations, any roster size | ~25-45 s |
+| 10 stations | ~1 min |
+| 20 stations | ~1.7 min |
 
-* Check-ins decode down to about **−15 dB SNR** (all 7 at once).
-* The roll-call frame and the confirmation list are reliable down to about −6 dB, so net control should be the best-equipped station.
-* The status text uses letters, numbers, space and `/ . -` only, up to 8 characters (e.g. `PWR OK`, `QRV`, `NEED HLP`).
-* The roster on the right shows each station's position. **Move up / Move down** changes the order, and **Forget selected** removes a station.
 
 ## Group roster (CSV import)
 * In the right panel, click **Import CSV** and choose your group's roster file. The file needs a `Callsign` column; Region, Name, Role, Tier, State and GRID6 are used when present. Duplicates and blank rows are skipped.
-* **Roll call list** picks who gets fixed check-in positions: *Heard stations* (learned on the air), *Whole group*, or one region (from the file's Region column). Your own region is selected after import.
-* In each region, Hub and Alt-Hub stations come first, then the rest in file order. One roll call holds up to 49 stations.
+* **The list on the right** (*Show*) has *On the network now*, *Heard stations* (learned on the air), *Whole group*, or one region (from the file's Region column). Your own region is selected after import.
+* In each region, Hub and Alt-Hub stations come first, then the rest in file order.
 * Names and regions show up next to callsigns in check-ins and messages.
 
 ## Sending messages and files (no manual connect)
@@ -258,7 +251,7 @@ How long it takes, and how weak a signal works (from simulation):
 
 ## New in 1.9.9
 **Network OFF means nothing goes out by itself.** With Network OFF, HF Courier only transmits when you press something. Where it used to act on its own, it now asks with a small pop-up that doesn't stop anything else:
-* a roll call: **Check in?** (the question closes when your check-in moment has passed). No HFC? heard-list answers in this mode.
+* a roll call: **Check in?** (you have a minute to say yes). No HFC? heard-list answers in this mode.
 * a station asks for traffic you hold, or you hear its Call Out: **Send now?**
 * a station offers to carry traffic you hold (missing link): **Send now?**
 * someone holds traffic for you: **Get your traffic?**
@@ -297,7 +290,7 @@ The optional automatic Call Out timer becomes a reminder pop-up.
 
 **Find searches once.** One search, 45 s for answers; if none, the message is held and your next Call Out tells the net you hold it.
 
-**Roll calls run on JS8 periods again**, so the check-in groups line up. Everything else still keys up right away (4 s at most).
+Roll calls no longer wait for JS8 periods (2.0.9). Everything still keys up right away (4 s at most).
 
 **Also:** waterfall smoothing (Settings > Station: Off / Low / Medium / High, default Medium); the new globe icon on the window, the taskbar and a desktop shortcut (Windows: made once on first start, and by the installer); and **Report a problem** (top bar).
 
@@ -313,7 +306,7 @@ Click **Report a problem**, write a few lines about what happened, and click **S
 * **Settings > Station > Theme** picks the colors: Olive drab (default), Desert, Maritime, Brass, Hunter green, Mahogany, Rose, Lavender dusk, Teal garden, or Night (red). All are dark and low-glare. The new colors show at once, with no restart. The main window now has the same look as UVLink (CustomTkinter 5.2.2, in `ui_kit.py` and `themes.py`): UVLink's rounded look: buttons, entry boxes, dropdowns and panels. The layout and every button's place are the same as before, all on one screen. Settings and the other windows keep the older, simpler look. If CustomTkinter isn't installed, HF Courier still starts with the older look: run the installer again, or `pip install customtkinter==5.2.2`.
 
 ## Transmitting is always your call (1.9.12)
-* HF Courier never stops you from transmitting when you decide to. It listens first and waits for a clear channel; if the channel stays busy for 60 seconds, **Transmit anyway** lets you go ahead. It does not try to recognize other programs' signals, and nothing switches your transmitter off.
+* HF Courier never stops you from transmitting when you decide to. It listens first and waits for a clear channel; if the frequency is busy when you press a button, it asks right away and **Transmit anyway** lets you go ahead (2.0.9). In a link it pushes through interference and waits only for HF Courier signals. Hearing just one side of someone's transfer counts as busy. It does not try to recognize other programs' signals, and nothing switches your transmitter off.
 
 ## Transmitting through JS8Call: frequency check (1.9.12)
 * JS8Call transmits wherever your radio's dial is. Before HF Courier sends anything through JS8Call (a roll call, a relay, a command), it runs the same frequency check it uses for its own signals, over the whole 300-2700 Hz span of the JS8 passband.
@@ -385,7 +378,7 @@ For stations that run several programs on one radio, WM8Q's **Arbiter** lets the
 
 **Find:** type a callsign in the Call box and press **Find**. Only stations with a measured path transmit:
 1. HF Courier first suggests a path from **recent SNRs** it already knows on this band: everything it heard, HFC? answers, Call Outs, links and other stations' search answers.
-2. It sends one search (through JS8Call as `HC30 CALL` when JS8Call is running).
+2. It sends one search on its own signal, then through JS8Call (`HC30 CALL`) if nobody answers and JS8Call is running.
 3. **The target answers first**, within a couple of seconds, and repeats its answer once about 12 s later in case the first one was lost.
 4. **Stations with Network ON answer only if they have a measured path** to the target on this band (every hop −8 dB or better, from their own Stations heard; a hop heard in one direction only counts 3 dB weaker). They answer strongest-path first, after the target's quiet window. A station that hears an equal or better answer stays quiet. **Stations without a path don't transmit at all**: nothing is passed on blindly, so the band doesn't flood.
 5. HF Courier waits 4.5 s after the last answer, then picks the path with the shortest estimated delivery time for your message (every hop's speed plus link setup), using its own Stations heard for the first hop. It searches only once. If nothing answers and its own Stations heard and HFC? answers still show a path that should carry data (every hop −9 dB or better), it tries that path. Only if there's none does it tell you nobody reported a path: run an **HFC?** roll call or ask that station to **Call Out**.

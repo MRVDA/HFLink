@@ -34,16 +34,20 @@ class FakeJ:
     def __init__(s): s.sent = []
     def send(s, t): s.sent.append(t)
 logs = []
-c2 = dict(call="W7QQQ", license_class="General", country="US", js8_groups="@TESTNET")
+c2 = dict(call="W7QQQ", license_class="General", country="US")
 e = H.Engine(c2, lambda a, **k: logs.append(k.get("text")))
 e.js8 = FakeJ()
 e.policy = lambda now, span=None: H.tx_check(c2, 7.078e6, "USB", True, span=span)
 e.cmd_hfl(0.0)
-sent = " ".join(e.js8.sent)
+def outgoing_js8():                     # 2.0.9: JS8 goes out after our own signal
+    e._rc_js8_due = False
+    return " ".join(e.js8.sent + [q.get("js8") or "" for q in e.nb_txq])
+e.js8_send(e.js8_net("HFC?"), 0.0)
+sent = outgoing_js8()
 chk("roll call goes out as HFC?", "HFC?" in sent and "HFL" not in sent)
 e.js8.sent.clear()
 e.cmd_callout(0.0)
-sent = " ".join(e.js8.sent)
+sent = outgoing_js8()
 chk("Call Out goes out as HC20", "HC20" in sent and "HL20" not in sent)
 # an old HFLink station asks HFL? through JS8Call
 e._js8_msg({"text": "W7BBB: @TESTNET HFL?", "frm": "W7BBB", "snr": -5, "dial": 7078000}, 100.0)
