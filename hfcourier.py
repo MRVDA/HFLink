@@ -57,7 +57,7 @@ import numpy as np
 from reedsolo import RSCodec, ReedSolomonError
 
 APP = "HF Courier"
-VERSION = "2.0.9-dev"
+VERSION = "2.0.10-dev"
 
 # ------------------------------------------------------------------ modem constants
 FS = 8000                  # internal modem sample rate
@@ -238,6 +238,13 @@ FILE_MIN_BYTES = 300        # a delivery with an attachment, or bigger than this
 HAVE_WAIT_S = 60.0          # HAVE? not answered in this long (older version): send everything
 RESUME_AUTO_S = 15.0        # Network ON: a cut-off file resumes by itself if nobody answers the pop-up
 DUTY_WINDOW_S = 600.0       # TX duty limit: share of the last 10 minutes spent transmitting
+RIG_OTHER_S = 6.0           # 2.0.10: flrig said "keyed by another program" this recently (asked every 2-5 s)
+
+
+def now_mono():
+    return time.monotonic()
+
+
 LINK_HOLD_S = 25.0          # 2.0.9: heard one side of someone's transfer this recently: it's still going on
 WEAK_LINK_SNR = -7.0        # a link this weak: even a faint "maybe a signal" may be the other station
 LINK_SEEN_S = 20.0          # a channel with another HF Courier link decoded this recently is in use
@@ -2107,6 +2114,8 @@ class Engine:
         self.link_who = {}                              # channel -> (call, call, time): whose link it is
         self._op_press = -1e9                           # the operator last pressed something that transmits
         self._busy_said = None
+        self.rig_other = -1e9                           # 2.0.10: another program had the radio keyed (flrig) just now
+        self.force_rig = False                          # Transmit anyway: also over another program
         self._list_due = -1e9                           # a roll call's list is expected until this time
         self.rx_qids = {}             # queue IDs of messages delivered to us -> wall time (HAVE?)
         self.rx_partial = {}          # "QID|sha" -> cut-off incoming message we can resume
@@ -2229,6 +2238,8 @@ class Engine:
         r = self.rxs.get(ch)
         if self.js8 is not None and self.js8.ptt:      # JS8Call is transmitting on this radio
             return True
+        if now_mono() - self.rig_other < RIG_OTHER_S:  # 2.0.10: so is some other program
+            return True
         if self._in_link():                 # 2.0.9: push through interference; wait only for HF Courier signals
             return r is not None and ch in self._fed and self._frame_coming(ch)
         if r is not None and ch in self._fed and r.busy_strong:
@@ -2253,6 +2264,8 @@ class Engine:
 
     def _busy_why(self, now):
         """Why we shouldn't start something of our own now, or None."""
+        if now_mono() - self.rig_other < RIG_OTHER_S and not (self.js8 is not None and self.js8.ptt):
+            return "another program is transmitting on this radio"
         if self._in_link():
             return "a signal is arriving" if self.channel_busy(self.sess_ch) else None
         if now < self._list_due:
@@ -2964,6 +2977,7 @@ class Engine:
 
     def cmd_force_tx(self, now=0):
         self.force_tx = True
+        self.force_rig = now_mono() - self.rig_other < 2 * RIG_OTHER_S    # 2.0.10: yes, also over that program
 
     def has_own_traffic(self):
         return bool(self.msgq or self.cur or self.fwdq or self.ctrlq or self.state == "connecting"
@@ -7292,9 +7306,22 @@ class JS8Link:
         self.spots = deque()               # 1.9.14: RX.SPOT (heard stations)
         self.act = {}                 # band activity being put together, per audio offset
         self.sock = None
+        self.refusing = False         # 2.0.10: JS8Call accepts us and hangs up again
         self._closing = False
         self._lock = threading.Lock()
         threading.Thread(target=self._run, daemon=True).start()
+
+    STAY_S = 20.0                     # connected this long = a good connection
+    WAITS = (5, 10, 30)               # seconds to wait after the 1st, 2nd, 3rd... quick drop
+
+    def _rest(self, secs):
+        """Wait, but stop at once when HF Courier closes. True = go on."""
+        t = time.monotonic() + secs
+        while time.monotonic() < t:
+            if self._closing:
+                return False
+            time.sleep(0.2)
+        return not self._closing
 
     def _run(self):
         import socket
@@ -7303,28 +7330,39 @@ class JS8Link:
         host = str(self.cfg.get("js8_host", "127.0.0.1") or "127.0.0.1")
         port = int(self.cfg.get("js8_port", 2442) or 2442)
         warned = False
+        quick = 0                     # drops in a row soon after connecting
         while not self._closing:
             try:
                 sk = socket.create_connection((host, port), timeout=3)
             except OSError:
+                self.refusing, quick = False, 0
                 if not warned:
                     self.log("JS8Call not found at %s:%d - HF Courier uses its own narrow channels. (In JS8Call: "
                              "Settings > Reporting > enable the TCP Server API.) Will keep looking." % (host, port))
                     warned = True
-                for _ in range(10):
-                    if self._closing:
-                        return
-                    time.sleep(1)
+                if not self._rest(10):
+                    return
                 continue
             sk.settimeout(1.0)
-            self.sock, self.connected, warned = sk, True, False
-            self.log("JS8Call connected (%s:%d): %s"
-                     % (host, port, "roll calls, Call Outs and Find go out on our own modem first, then through JS8Call"
-                        if self.cfg.get("js8_enabled", True) else
-                        "listening to it only (sending through it is off in Settings > JS8Call)"))
+            t0 = time.monotonic()
+            said = False
+
+            def up():
+                self.connected, self.refusing = True, False
+                self.log("JS8Call connected (%s:%d): %s"
+                         % (host, port, "roll calls, Call Outs and Find go out on our own modem first, then through "
+                            "JS8Call" if self.cfg.get("js8_enabled", True) else
+                            "listening to it only (sending through it is off in Settings > JS8Call)"))
+            self.sock, warned = sk, False
+            if not quick:
+                up()
+                said = True
             self._raw({"type": "STATION.GET_CALLSIGN", "value": "", "params": {}})
             buf = b""
             while not self._closing:
+                if not said and time.monotonic() - t0 > self.STAY_S:
+                    up()                              # 2.0.10: it holds now: say so, once
+                    said, quick = True, 0
                 try:
                     chunk = sk.recv(65536)
                     if not chunk:
@@ -7347,8 +7385,25 @@ class JS8Link:
                 sk.close()
             except OSError:
                 pass
-            if not self._closing:
+            if self._closing:
+                return
+            # 2.0.10: never reconnect at once. JS8Call hangs up right away when it has all the connections it
+            # allows; HF Courier used to come back thousands of times a second and froze.
+            if time.monotonic() - t0 > self.STAY_S:
+                quick = 0
                 self.log("JS8Call disconnected - back to HF Courier's own narrow channels")
+                wait = 2
+            else:
+                quick += 1
+                wait = self.WAITS[min(quick, len(self.WAITS)) - 1]
+                if quick == 1:
+                    self.log("JS8Call hung up right after we connected - trying again, more slowly each time")
+                elif quick == 3:
+                    self.refusing = True
+                    self.log("JS8Call is turning us away. In JS8Call: Settings > Reporting > raise TCP Max Connections "
+                             "(10 works well), then restart JS8Call. HF Courier tries again every 30 seconds.")
+            if not self._rest(wait):
+                return
 
     def _handle(self, o):
         t = o.get("type", "")
@@ -7585,6 +7640,67 @@ def mode_warning(mode):
     return None
 
 
+SERIAL_BY_ID = "/dev/serial/by-id"
+
+
+def port_id(port):
+    """2.0.10, Linux: the lasting name of a USB serial port (/dev/serial/by-id/...). /dev/ttyUSB0 and ttyUSB1
+    can change places at every start or replug. None when there is none (Windows, Mac, built-in ports)."""
+    if not sys.platform.startswith("linux") or not port or not os.path.isdir(SERIAL_BY_ID):
+        return None
+    try:
+        real = os.path.realpath(port)
+        for n in sorted(os.listdir(SERIAL_BY_ID)):
+            p = os.path.join(SERIAL_BY_ID, n)
+            if os.path.exists(p) and os.path.realpath(p) == real:
+                return p
+    except OSError:
+        pass
+    return None
+
+
+def ptt_port(cfg, log=print):
+    """2.0.10: the serial port that keys the radio, found again by its lasting name if Linux renumbered it."""
+    port = cfg.get("port") or ""
+    pid = cfg.get("port_id") or ""
+    if pid and cfg.get("port_was") == port:
+        if os.path.exists(pid):
+            now = os.path.realpath(pid)
+            if now != os.path.realpath(port):
+                log("PTT port: the same USB device is now %s (was %s)" % (now, port))
+                cfg["port"] = cfg["port_was"] = now
+            return now
+        return port
+    pid = port_id(port) if os.path.exists(port) else None      # new, or changed by hand: remember which device it is
+    cfg["port_id"], cfg["port_was"] = pid or "", port
+    return port
+
+
+def port_from_source(cfg, line, log=print):
+    """2.0.10, Linux: the saved port is gone, but the program its setting was copied from knows the new one."""
+    port = cfg.get("port") or ""
+    if not sys.platform.startswith("linux") or not port or os.path.exists(port) or os.path.exists(
+            cfg.get("port_id") or "/nowhere"):
+        return
+    for d in detect_station_setup():
+        if d["source"] == cfg.get("ptt_from") and d["ptt"] == line and d["port"] and os.path.exists(d["port"]):
+            log("PTT port: %s is gone; %s uses %s now, so HF Courier does too" % (port, d["source"], d["port"]))
+            cfg["port"] = d["port"]
+            return
+    log("WARNING: PTT port %s is gone (unplugged or renumbered). Settings > Radio & Audio: enter the new one if the radio "
+        "doesn't key." % port)
+
+
+def old_flrig(proxy):
+    """2.0.10: flrig's version if it's older than 2.0.10 (2.0.05 left a radio stuck in transmit), else None."""
+    try:
+        v = str(proxy.main.get_version())
+        n = tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+    except Exception:
+        return None
+    return v if n and n < (2, 0, 10) else None
+
+
 def open_serial_quiet(port):
     """Open a serial port WITHOUT raising RTS/DTR (many interfaces key the radio on RTS/DTR)."""
     import serial
@@ -7729,6 +7845,25 @@ def auto_setup(cfg, log=print):
     return changed
 
 
+RIG_HOLD_MAX = 180               # 2.0.10: wait this long (s) for another program to stop transmitting
+LOG_FILE_MAX = 5_000_000         # 2.0.10: a day's log file starts over at this size (the part before is kept once)
+POLL_MAX = 400                   # events the window deals with before it draws again
+
+
+def set_changed(w, **kw):
+    """2.0.10: configure a widget only where something really changed (every configure redraws it)."""
+    new = {}
+    for k, v in kw.items():
+        try:
+            if str(w.cget(k)) == str(v):
+                continue
+        except Exception:
+            pass
+        new[k] = v
+    if new:
+        w.configure(**new)
+
+
 class PTT:
     """Keys the radio.
     'auto' (default): through flrig (like other digital programs) PLUS, if the station's other
@@ -7745,6 +7880,8 @@ class PTT:
         self.ser = None
         self.line = None
         self.flrig = None
+        self.keyed = False            # 2.0.10: HF Courier itself has the radio keyed
+        self.rig_zero = False         # flrig has said "receiving" since our last transmission (so a "keyed" is news)
         self._closing = False
         if self.mode in ("auto", "flrig"):
             # connect in the background so audio/receive start right away even if flrig is busy
@@ -7753,6 +7890,9 @@ class PTT:
             self.line = cfg["ptt_line"]
         elif self.mode in ("RTS", "DTR"):
             self.line = self.mode
+        if self.line:
+            port_from_source(cfg, self.line, log)
+            ptt_port(cfg, log)            # 2.0.10: remember which device it is while the name is right
 
     def _connect(self):
         while not self._closing and self.flrig is None:
@@ -7764,6 +7904,10 @@ class PTT:
                 warn = mode_warning(info.get("mode"))
                 if warn:
                     self.log("WARNING: " + warn)
+                old = old_flrig(p)
+                if old:
+                    self.log("flrig here is version %s. If the radio ever sticks in transmit, update flrig to 2.0.10 "
+                             "or newer." % old)
                 return
             self.log("WARNING: flrig not reachable at %s:%s - will keep trying every 30 s." % (
                 self.cfg.get("flrig_host", "127.0.0.1"), self.cfg.get("flrig_port", 12345)))
@@ -7772,7 +7916,33 @@ class PTT:
                     return
                 time.sleep(1)
 
+    def other_tx(self):
+        """2.0.10: is another program transmitting on this radio? Asks flrig, so it only sees programs that
+        key through flrig (or a radio that reports it). Some setups always answer "keyed" or never notice
+        the end of our own transmission: it counts only after flrig has said "receiving" since then."""
+        if self.keyed or self.flrig is None:
+            return False
+        try:
+            on = bool(int(self.flrig.rig.get_ptt()))
+        except Exception:
+            return False
+        if self.keyed:
+            return False
+        if not on:
+            self.rig_zero = True
+        return on and self.rig_zero
+
     def set(self, on):
+        if not on and not self.keyed:
+            return                    # 2.0.10: not ours: never unkey the radio under another program
+        self.keyed, self.rig_zero = True, False
+        self._bad = False
+        try:
+            self._set(on)
+        finally:
+            self.keyed = bool(on) or self._bad        # couldn't unkey: still ours, so closing tries again
+
+    def _set(self, on):
         if self.flrig is not None:
             try:
                 self.flrig.rig.set_ptt(1 if on else 0)
@@ -7787,6 +7957,7 @@ class PTT:
                 except Exception as e2:
                     e = e2
                 if not ok:
+                    self._bad = True
                     answers = flrig_probe(self.cfg, timeout=2.0)[0] is not None
                     if answers:
                         self.log("flrig answered but did not %s the radio (%s). Check flrig's PTT setting: "
@@ -7798,7 +7969,7 @@ class PTT:
         if self.line:
             try:
                 if on:
-                    self.ser = open_serial_quiet(self.cfg["port"])
+                    self.ser = open_serial_quiet(ptt_port(self.cfg, self.log))
                     setattr(self.ser, self.line.lower(), True)
                 elif self.ser is not None:
                     self.ser.rts = False
@@ -7902,6 +8073,16 @@ def list_audio_devices(kind, rate=48000, refresh=True):
     return [(("Default: " if isd else "") + n, n) for isd, n in out]
 
 
+_HW_NR = re.compile(r"\s*\((plug)?hw:\d+,(\d+)\)\s*$")
+
+
+def _card_name(n):
+    """2.0.10, Linux: a sound card's name without its card number ("USB Audio Device: - (hw:1,0)"), which
+    changes when cards are found in another order. The device on the card stays part of the name."""
+    m = _HW_NR.search(n or "")
+    return (n[:m.start()], m.group(2)) if m else None
+
+
 def resolve_device(name, kind, rate=48000, refresh=False):
     """Find a working PortAudio device for a saved device name.
     Returns (index, extra_settings) or None.  name None/'' = system default."""
@@ -7929,6 +8110,9 @@ def resolve_device(name, kind, rate=48000, refresh=False):
             # MME converts sample rates by itself, so on Windows it is the safest to open
             rank = {"MME": 0, "Windows DirectSound": 1, "Windows WASAPI": 2}.get(a, 0)
             cands.append((rank, i, a))
+    if not cands and _card_name(name):               # 2.0.10: the same card under another number
+        cands = [(0, i, apis[d["hostapi"]]["name"]) for i, d in enumerate(devs)
+                 if d[key] >= 1 and _card_name(d["name"].strip()) == _card_name(name)]
     for _, i, a in sorted(cands):
         extra = None
         if a == "Windows WASAPI":
@@ -8197,6 +8381,30 @@ class AudioDriver(threading.Thread):
         self._held_kind = None
         self._arb_shown = False
         self.job = None               # "alc" = Auto ALC adjust, started by the operator (2.0.2: no tuner jobs)
+        self._rig_x = None            # 2.0.10: a transmission waiting while another program has the radio keyed
+        self._rig_t = self._rig_look = 0.0
+
+    def _rig_hold(self, now):
+        """2.0.10: another program is transmitting: wait for it. True = the waiting transmission may go now.
+        Send now and EMERGENCY don't wait; after RIG_HOLD_MAX it is dropped (the other end asks again)."""
+        if self.arb.go_now or self.cfg.get("emergency_until"):
+            with self.arb.lock:
+                self.arb.go_now = False
+            self._arb_ui(False)
+            return True
+        if now - self._rig_look < 0.5:
+            return False
+        self._rig_look = now
+        if not (self.ptt and self.ptt.other_tx()):
+            self._arb_ui(False)
+            return True
+        if now - self._rig_t > RIG_HOLD_MAX:
+            self.log("Another program kept the radio in transmit for %d minutes - this transmission was skipped"
+                     % (RIG_HOLD_MAX / 60))
+            self._rig_x = None
+            self._arb_ui(False)
+            self.engine.tx_done(now)
+        return False
 
     def tune(self, on):
         self.tune_on = bool(on)
@@ -8207,6 +8415,11 @@ class AudioDriver(threading.Thread):
         eng = self.engine
         if eng.state != "idle" or eng.tx_busy:
             self.log("Tune: wait until HF Courier is idle (not connected or transmitting)")
+            self.tune_on = False
+            self.ui_q.put(("tune", dict(on=False)))
+            return
+        if self.ptt and self.ptt.other_tx():                 # 2.0.10
+            self.log("Tune: another program is transmitting on this radio - try again when it's done")
             self.tune_on = False
             self.ui_q.put(("tune", dict(on=False)))
             return
@@ -8272,6 +8485,9 @@ class AudioDriver(threading.Thread):
         eng = self.engine
         if eng.state != "idle" or eng.tx_busy:
             self.log("%s: wait until HF Courier is idle (not connected or transmitting)" % what)
+            return False
+        if self.ptt and self.ptt.other_tx():                 # 2.0.10
+            self.log("%s: another program is transmitting on this radio - try again when it's done" % what)
             return False
         if self.ptt and self.ptt.flrig is not None:
             f = self.ptt.frequency()
@@ -8461,6 +8677,10 @@ class AudioDriver(threading.Thread):
                                    blocksize=self.rate // 50, dtype="float32", callback=self._out_cb)
             self.log("Audio in:  %s" % sd.query_devices(ri[0])["name"])
             self.log("Audio out: %s" % sd.query_devices(ro[0])["name"])
+            if sys.platform.startswith("linux") and str(sd.query_devices(ro[0])["name"]).strip().lower() in (
+                    "default", "pulse", "pipewire"):
+                self.log("Audio out follows the computer's default sound card. If the radio keys but sends nothing, "
+                         "open the system's Sound settings and pick the radio's card, Analog Stereo (not Digital).")
             ins.start()
             outs.start()
         except Exception as e:
@@ -8544,7 +8764,11 @@ class AudioDriver(threading.Thread):
                 self.job = None
                 continue
             try:
-                if self._held is not None:
+                if self._rig_x is not None:
+                    if self._rig_hold(now):
+                        x, self._rig_x = self._rig_x, None
+                        self._transmit(x, asked=True)
+                elif self._held is not None:
                     if self._arb_go(now):
                         x, self._held, self._held_kind = self._held, None, None
                         self._transmit(x)
@@ -8558,7 +8782,7 @@ class AudioDriver(threading.Thread):
                             self._transmit(tx)
             except Exception as e:
                 self._error(e)
-                self._held, self._held_kind = None, None
+                self._held, self._held_kind, self._rig_x = None, None, None
                 if self.ptt:
                     self.ptt.set(False)
                 self.engine.tx_busy = False
@@ -8608,6 +8832,7 @@ class AudioDriver(threading.Thread):
             if self.tx_on_air():
                 return                       # while keyed, _transmit's own check owns dial/mode
             self.dial, self.mode = f, mode
+            self.engine.rig_other = (time.monotonic() if self.ptt.other_tx() else -1e9)      # 2.0.10
             if f:
                 self.ui_q.put(("freq", dict(hz=f, mode=mode or "")))
             w = mode_warning(mode)
@@ -8622,8 +8847,17 @@ class AudioDriver(threading.Thread):
     def tx_on_air(self):
         return bool(self.engine.tx_busy or self.tune_on or self.job)
 
-    def _transmit(self, x8k):
+    def _transmit(self, x8k, asked=False):
         from scipy.signal import resample_poly
+        if not asked and not self.cfg.get("emergency_until") and not self.engine.force_rig \
+                and self.ptt and self.ptt.other_tx():
+            self.log("Waiting: another program is transmitting on this radio")      # 2.0.10
+            self._rig_x, self._rig_t, self._rig_look = x8k, time.monotonic(), time.monotonic()
+            with self.arb.lock:
+                self.arb.go_now = False
+            self._arb_ui(True)                       # WAIT, with Send now
+            return
+        self.engine.force_rig = False
         # last check right before keying: the dial may have just been moved (FCC 97.305)
         if self.ptt and self.ptt.flrig is not None:
             f = self.ptt.frequency()
@@ -9100,7 +9334,7 @@ TIPS = {
                         "changes - nothing in the radio. Press again to stop.",
                         "HF Courier's own tone. Needs a radio whose ALC HF Courier can read through flrig; "
                         "if it can't, it tells you and nothing is sent."),
-    "Send now": ("The Arbiter (the program that shares this radio between programs) hasn't said go yet. "
+    "Send now": ("Another program is transmitting on this radio, or the Arbiter hasn't said go yet. "
                  "Click to transmit right away anyway.", ""),
     "Radio frequency": ("Your radio's frequency, read from flrig. Click the top half of a digit to go up, the "
                         "bottom half to go down, or scroll over it. Click a digit, then use the arrow keys. The "
@@ -9851,7 +10085,7 @@ class App:
         self.tlog_l.pack(side="right", padx=(8, 0))
         self.cpu_l = lab(st, "", color=P["muted"])
         self.cpu_l.pack(side="right", padx=6)
-        self.root.after(3000, self._cpu_tick)
+        self._cpu_later()
         self.prog = KitProgress(k.progress(st, 160))
         self.prog.pack(side="right", padx=10)
 
@@ -10073,7 +10307,7 @@ class App:
         self.tlog_l.pack(side="right", padx=(8, 0))
         self.cpu_l = ttk.Label(st, text="", style="Dim.TLabel")
         self.cpu_l.pack(side="right", padx=6)
-        self.root.after(3000, self._cpu_tick)
+        self._cpu_later()
         self.prog = ttk.Progressbar(st, length=180, mode="determinate")
         self.prog.pack(side="right", padx=10)
 
@@ -10207,13 +10441,19 @@ class App:
     def _file_log(self, kind, text):
         """What's shown is also saved: HF Courier/logs/YYYY-MM-DD.txt (local time). Never saved: anything
         while the EMERGENCY override is on, and HF Courier's notes about transmissions it refused."""
-        if emergency_active(self.cfg) or str(text).startswith(self.NOFILE_PREFIX):
+        if emergency_active(self.cfg):
+            return
+        lines = [t for t in (text if isinstance(text, list) else [text]) if not str(t).startswith(self.NOFILE_PREFIX)]
+        if not lines:
             return
         try:
             d = os.path.join(app_home(self.cfg), "logs")
             os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, time.strftime("%Y-%m-%d") + ".txt"), "a", encoding="utf-8") as f:
-                f.write("%s %s %s\n" % (time.strftime("%H:%M:%S"), kind, text))
+            fn = os.path.join(d, time.strftime("%Y-%m-%d") + ".txt")
+            if os.path.exists(fn) and os.path.getsize(fn) > LOG_FILE_MAX:      # 2.0.10: the newest part is kept
+                os.replace(fn, fn[:-4] + "-earlier.txt")
+            with open(fn, "a", encoding="utf-8") as f:
+                f.write("".join("%s %s %s\n" % (time.strftime("%H:%M:%S"), kind, t) for t in lines))
         except OSError:
             pass
 
@@ -10241,20 +10481,66 @@ class App:
         except OSError:
             pass
 
+    LOG_SAME = 20           # the same line this often within a minute, or...
+    LOG_ALL = 400           # ...this many lines in a minute: the rest is only counted
+    LOG_KEEP = 600          # lines the Log box keeps
+    CHAT_KEEP = 5000        # lines the Messages box keeps (the log file has them all)
+
     def write(self, text, tag="sys"):
+        self._log_flush()
         self._file_log("MSG", text)
         self.chat.configure(state="normal")
         self.chat.insert("end", time.strftime("%H:%M ") + text + "\n", tag)
+        if int(self.chat.index("end").split(".")[0]) > self.CHAT_KEEP:
+            self.chat.delete("1.0", "%d.0" % (self.CHAT_KEEP // 10))
         self.chat.see("end")
         self.chat.configure(state="disabled")
 
     def log(self, text):
-        self._file_log("LOG", text)
+        """2.0.10: lines are shown in batches, and a flood (the same line over and over) is counted, not shown."""
+        text = str(text)
+        now = time.monotonic()
+        lf = self.__dict__.setdefault("_lf", dict(t=now, n=0, same={}, skip={}))
+        if now - lf["t"] >= 60:
+            self._log_minute(now)
+        lf["n"] += 1
+        k = lf["same"][text] = lf["same"].get(text, 0) + 1 if len(lf["same"]) < 2000 or text in lf["same"] else 1
+        if k > self.LOG_SAME or lf["n"] > self.LOG_ALL:
+            key = text if k > self.LOG_SAME else "other lines"
+            lf["skip"][key] = lf["skip"].get(key, 0) + 1
+            return
+        self._log_put(text)
+        if not getattr(self, "_in_poll", False):
+            self._log_flush()
+
+    def _log_put(self, text):
+        self.__dict__.setdefault("_log_new", []).append(time.strftime("%H:%M:%S ") + text)
+        self.__dict__.setdefault("_log_file", []).append(text)
+
+    def _log_minute(self, now):
+        """A minute is over: say what was left out, and start counting again."""
+        lf = self._lf
+        skip = sorted(lf["skip"].items(), key=lambda kv: -kv[1])
+        lf.update(t=now, n=0, same={}, skip={})
+        for text, n in skip[:5]:
+            line = "(repeated %s times in the last minute) %s" % ("{:,}".format(n), text)
+            if text.startswith(self.NOFILE_PREFIX):        # never in the file, repeated or not
+                self.__dict__.setdefault("_log_new", []).append(time.strftime("%H:%M:%S ") + line)
+            else:
+                self._log_put(line)
+
+    def _log_flush(self):
+        new, files = self.__dict__.get("_log_new"), self.__dict__.get("_log_file")
+        if not new:
+            return
+        self._log_new, self._log_file = [], []
+        self._file_log("LOG", files)
         self.log_t.configure(state="normal")
-        self.log_t.insert("end", time.strftime("%H:%M:%S ") + text + "\n")
+        self.log_t.insert("end", "\n".join(new) + "\n")
+        n = int(self.log_t.index("end").split(".")[0])
+        if n > self.LOG_KEEP:
+            self.log_t.delete("1.0", "%d.0" % (n - self.LOG_KEEP + 100))
         self.log_t.see("end")
-        if int(self.log_t.index("end").split(".")[0]) > 600:
-            self.log_t.delete("1.0", "100.0")
         self.log_t.configure(state="disabled")
 
     def attended(self):
@@ -10433,9 +10719,9 @@ class App:
         if lw and lw["n"] and lw["why"]:
             left = lw["until"] - time.monotonic()
             if left > 0:
-                self.fwd_b.configure(text="Forward %d  %s" % (n, _mmss(left)), bg="#7a4a12", fg="white")
+                set_changed(self.fwd_b, text="Forward %d  %s" % (n, _mmss(left)), bg="#7a4a12", fg="white")
                 return
-        self.fwd_b.configure(text="Forward %d" % n, bg="#e0342c" if n else PANEL, fg="white" if n else DIM)
+        set_changed(self.fwd_b, text="Forward %d" % n, bg="#e0342c" if n else PANEL, fg="white" if n else DIM)
 
     def _fwd_click(self):
         lw = getattr(self, "_lim_wait", None)
@@ -10586,7 +10872,16 @@ class App:
         except Exception:
             self.cpu_l.configure(text="(install psutil for CPU/RAM)")
             return
-        self.root.after(3000, self._cpu_tick)
+        self._cpu_later()
+
+    def _cpu_later(self):
+        """2.0.10: one CPU timer, however often a theme change rebuilds the window."""
+        if getattr(self, "_cpu_job", None) is not None:
+            try:
+                self.root.after_cancel(self._cpu_job)
+            except Exception:
+                pass
+        self._cpu_job = self.root.after(3000, self._cpu_tick)
 
     def partials_window(self):
         tk, ttk = self.tk, self.ttk
@@ -11798,6 +12093,8 @@ class App:
         """Low power mode for slow PCs: waterfall off, simpler (square) buttons and panels in pop-up windows,
         the screen updated 5 times a second instead of 10, flrig asked for the frequency every 5 s instead of 2.
         Everything on the air works normally (decoding, sending, relaying, roll calls, Network)."""
+        if time.monotonic() - getattr(self, "_lp_t", -9.0) < 1.0:
+            return                           # 2.0.10: a second click on a slow computer undid the first
         self.cfg["low_power"] = not bool(self.cfg.get("low_power", False))
         save_cfg(self.cfg)
         self._net_look()
@@ -11810,6 +12107,7 @@ class App:
                                             "updates, flrig asked less often. Everything on the air works "
                                             "normally. For even less load: Settings > Channels > Slower computer"
                                             if self.cfg["low_power"] else "OFF"), "sys")
+        self._lp_t = time.monotonic()        # counted from when this click was dealt with
 
     def toggle_net(self):
         self.cfg["network"] = not bool(self.cfg.get("network", False))
@@ -12374,10 +12672,10 @@ class App:
                 show(None)
             mode = getattr(d, "mode", "") if d is not None else ""
             band = band_of(hz) if hz else ""
-            self.rc_mode.configure(text=("%s  %s" % (mode or "mode ?", band or "")).strip(),
+            set_changed(self.rc_mode, text=("%s  %s" % (mode or "mode ?", band or "")).strip(),
                                    fg="#e2b04a" if (mode and not is_data_mode(mode)) else DIM)
             desc = next((dd for f, dd in freq_table(self.cfg) if hz and abs(f * 1e6 - hz) < 50), "")
-            self.rc_desc.configure(text=desc[:28])
+            set_changed(self.rc_desc, text=desc[:28])
             m = self._rad.get("m") or {}
             # TX/RX
             j = getattr(d, "job", None) if d is not None else None
@@ -12402,45 +12700,44 @@ class App:
                     txt, col = " TX · other program ", RED
                 else:
                     txt, col = " RX ", GREEN
-            self.rc_pill.configure(text=txt, bg=col)
+            set_changed(self.rc_pill, text=txt, bg=col)
             # power setting
             if rc["P"]["job"] is None and self._rad.get("power") is not None and                     time.monotonic() > self._rad.get("pwr_hold", 0):
                 rc["P"]["pending"] = None
-                self.rc_pwr.configure(text=" %d W " % round(self._rad["power"]))
+                set_changed(self.rc_pwr, text=" %d W " % round(self._rad["power"]))
             # meters
             tx = m.get("tx")
             for k, (c, v) in bars.items():
-                c.delete("all")
+                frac, col, txt = None, GREEN, ""
                 if self.cfg.get("low_power"):
-                    v.configure(text="off")
-                    continue
-                if m.get("err") or not self._rad.get("ok"):
-                    v.configure(text="--")
-                    continue
-                if (k == "s") == bool(tx):
-                    v.configure(text="")
-                    continue
-                if k == "swr" and k not in m and "swrm" in m:
-                    x = m["swrm"]
-                    c.create_rectangle(0, 0, int(70 * max(0.0, min(1.0, x / 100.0))), 7, fill=GREEN, outline="")
-                    v.configure(text="%.0f" % x)
-                    continue
-                if k not in m:
-                    v.configure(text="n/a")
-                    continue
-                x = m[k]
-                if k == "swr":
-                    frac = (x - 1.0) / 2.0
-                    col = RED if x > 3.0 else "#e2b04a" if x > 2.0 else GREEN
-                    txt = "%.1f:1" % x
-                elif k == "alc":
-                    frac, col, txt = x / 100.0, ("#e2b04a" if x > ALC_STEP_THR else GREEN), "%.0f" % x
-                elif k == "s":
-                    frac, col, txt = x / 100.0, GREEN, "%.0f" % x
+                    txt = "off"
+                elif m.get("err") or not self._rad.get("ok"):
+                    txt = "--"
+                elif (k == "s") == bool(tx):
+                    txt = ""
+                elif k == "swr" and k not in m and "swrm" in m:
+                    frac, txt = m["swrm"] / 100.0, "%.0f" % m["swrm"]
+                elif k not in m:
+                    txt = "n/a"
                 else:
-                    frac, col, txt = x / 100.0, BLUE, "%.0f" % x
-                c.create_rectangle(0, 0, int(70 * max(0.0, min(1.0, frac))), 7, fill=col, outline="")
-                v.configure(text=txt)
+                    x = m[k]
+                    if k == "swr":
+                        frac = (x - 1.0) / 2.0
+                        col = RED if x > 3.0 else "#e2b04a" if x > 2.0 else GREEN
+                        txt = "%.1f:1" % x
+                    elif k == "alc":
+                        frac, col, txt = x / 100.0, ("#e2b04a" if x > ALC_STEP_THR else GREEN), "%.0f" % x
+                    elif k == "s":
+                        frac, col, txt = x / 100.0, GREEN, "%.0f" % x
+                    else:
+                        frac, col, txt = x / 100.0, BLUE, "%.0f" % x
+                px = None if frac is None else int(70 * max(0.0, min(1.0, frac)))
+                if getattr(c, "_hfc_bar", 0) != (px, col):       # 2.0.10: redraw a bar only when it moved
+                    c._hfc_bar = (px, col)
+                    c.delete("all")
+                    if px is not None:
+                        c.create_rectangle(0, 0, px, 7, fill=col, outline="")
+                set_changed(v, text=txt)
         except Exception:
             pass
         if not once:
@@ -12725,9 +13022,18 @@ class App:
 
     # ---------------------------------------------------------- event pump
     def _poll(self):
-        wf_dirty = False
         try:
-            while True:
+            self._poll_once()
+        except Exception as e:           # 2.0.10: one bad event no longer stops the window for good
+            self._in_poll = False
+            self.log("INTERNAL ERROR in the window (please report): %r" % e)
+        self.root.after(200 if self.cfg.get("low_power") else 100, self._poll)
+
+    def _poll_once(self):
+        wf_dirty = False
+        self._in_poll = True
+        try:
+            for _ in range(POLL_MAX):        # 2.0.10: a flood can't keep the window from drawing
                 ev, kw = self.ui_q.get_nowait()
                 if ev == "wf":
                     raw = np.asarray(kw["row"][:self.wf.shape[1]], float)
@@ -12882,7 +13188,7 @@ class App:
                               "%s%s.%s\n\nTransmit anyway?" % (
                                   kw["why"][:1].upper() + kw["why"][1:],
                                   (" (for %d seconds)" % kw["secs"]) if kw["secs"] >= 5 else "",
-                                  "" if "transfer" in kw["why"] else " HF Courier can't tell interference from "
+                                  "" if "something" not in kw["why"] else " HF Courier can't tell interference from "
                                   "someone using the frequency - you can, by listening."),
                               [("Transmit anyway", lambda: self.cmd("force_tx", 0)), ("Keep waiting", None)])
                 elif ev == "busy_clear":               # it cleared by itself: the question is moot
@@ -13001,13 +13307,18 @@ class App:
             self._limit_look()
             j = getattr(self, "js8", None)
             if hasattr(self, "tlog_l"):
-                self.tlog_l.configure(text="TEST LOG" if self.cfg.get("test_log") else "")
-            self.js8_l.configure(text="JS8Call: connected" if j and j.connected
-                                 else ("JS8Call: not running" if j else ""))
+                set_changed(self.tlog_l, text="TEST LOG" if self.cfg.get("test_log") else "")
+            set_changed(self.js8_l, text="JS8Call: connected" if j and j.connected
+                        else "JS8Call: turning us away" if j and j.refusing
+                        else ("JS8Call: not running" if j else ""))
         if wf_dirty and not self.cfg.get("low_power") and time.monotonic() - self._last_wf > 0.25:
             self._last_wf = time.monotonic()
             self._draw_wf()
-        self.root.after(200 if self.cfg.get("low_power") else 100, self._poll)
+        self._in_poll = False
+        lf = getattr(self, "_lf", None)
+        if lf and lf["skip"] and time.monotonic() - lf["t"] >= 60:
+            self._log_minute(time.monotonic())
+        self._log_flush()
 
     def _got_message(self, kw):
         via = kw.get("via") or []
@@ -13094,13 +13405,21 @@ class App:
         return row
 
     def _draw_wf(self):
-        w = max(256, self.wf_c.winfo_width())
+        """2.0.10: one picture item stays on the canvas and only its image is swapped. Removing and re-creating
+        it at every redraw made each redraw on Linux (Xorg) a little slower than the last, for hours."""
+        c = self.wf_c
+        w = max(256, c.winfo_width())
         img = self._wf_image(w)
         h, ww = img.shape[:2]
         ppm = b"P6 %d %d 255\n" % (ww, h) + img.tobytes()
-        self.wf_img = self.tk.PhotoImage(data=ppm, format="PPM")
-        self.wf_c.delete("all")
-        self.wf_c.create_image(0, 0, anchor="nw", image=self.wf_img)
+        new = self.tk.PhotoImage(data=ppm, format="PPM")
+        if c.find_withtag("wf_img"):
+            c.itemconfigure("wf_img", image=new)
+            c.delete("!wf_img")
+        else:
+            c.delete("all")
+            c.create_image(0, 0, anchor="nw", image=new, tags="wf_img")
+        self.wf_img = new
         if self.cfg.get("wf_marks", True):
             try:
                 self._wf_marks(ww, h)

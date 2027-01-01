@@ -95,6 +95,7 @@ In **Settings > Country rules**, choose **Canada**, then your qualification unde
 HF Courier never just sits there without telling you why:
 * **Friendly reminder** (outside your band privileges, wrong mode, frequency unknown): **Send anyway** or **Cancel**. After Send anyway it stays quiet until you change frequency (2.0.8).
 * **The frequency is busy when you press a button (2.0.9):** it asks right away, and says why (for example *W7AAA and W7BBB are in a transfer*): **Transmit anyway** or **Keep waiting**. Your own queued traffic asks after 60 s, as before.
+* **Another program is transmitting on your radio (2.0.10):** HF Courier asks flrig and waits. The radio panel shows **WAIT** and **Send now**. After 3 minutes that transmission is skipped. It only sees programs that key through flrig (JS8Call and the Arbiter tell it themselves).
 * **Network OFF** and HF Courier would otherwise send something by itself: **Send now? / Check in? / Resume?** (see New in 1.9.9).
 * **Roll call in progress**: a note that your traffic will go out when it ends.
 
@@ -185,6 +186,7 @@ Rest the mouse on any main-window button for a moment and a small box says what 
 * **Our own signal first, then JS8 (2.0.9).** The **HFC? Roll Call** button runs the roll call below on HF Courier's own signal, so every HF Courier station can answer. If JS8Call is running it then sends `@HFC HFC?` through JS8Call, for weaker stations; their answers join the same list over the next minute. A station that was already logged doesn't answer twice. Call Out goes out both ways too. Find uses JS8 only if nobody answers on our own signal.
 * **@HFC (2.0.9)** is the one JS8 group every HF Courier station answers. There are no group settings. `HFC?` to any other group is answered too (older versions still use their own group), except @ALLCALL.
 * **HF Courier always listens to JS8Call when it runs** (in JS8Call enable the TCP Server API under Settings > Reporting). Settings > JS8Call > *Send through JS8Call too* decides only about sending: with No, a JS8 roll call is answered on HF Courier's own signal.
+* **"JS8Call is turning us away" (2.0.10):** JS8Call has all the connections it allows. In JS8Call: Settings > Reporting > raise **TCP Max Connections** (10 works well), then restart JS8Call.
 * **Only HF Courier stations count.** Stations heard and the routing map only include stations that send HF Courier commands or HF Courier signals. Plain JS8 traffic is ignored, so every path HF Courier knows can carry HF Courier traffic.
 * **Missed the HFC? itself?** A station that hears the answers but never heard the HFC? waits until they're over, then sends a **Call Out** so it's heard too (Settings: *Call Out after hearing a roll call I missed*).
 

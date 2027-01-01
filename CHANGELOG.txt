@@ -1,5 +1,25 @@
 HF Courier change log  (formerly HFLink; dev versions: install each one over the last; settings are kept)
 
+2.0.10-dev  (2026-12-31)
+  Fixes only. Works with 2.0.9 on the other stations.
+
+  - The window got slower the longer it ran on Linux: each waterfall redraw cost the screen (Xorg) a little more
+    than the last, up to 63% of a processor core after 13 hours. The picture now stays in place and only its image
+    is swapped. The waterfall looks the same.
+  - Froze when JS8Call hung up on it: HF Courier reconnected thousands of times a second. It now waits 5, 10, then
+    30 seconds, and says what to change in JS8Call (Settings > Reporting > TCP Max Connections).
+  - Waits while another program (fldigi and others) transmits through flrig, instead of keying on top of it, and
+    never unkeys the radio under another program. WAIT shows in the radio panel, with Send now. After 3 minutes that
+    transmission is skipped. EMERGENCY doesn't wait.
+  - Log floods: a line repeated over and over is counted, not shown each time; the window stays usable; a day's log
+    file is limited to 5 MB, with the part before it kept once.
+  - Linux: the PTT serial port and the sound card are found again when Linux gives them new numbers.
+  - Linux: a note in the log when audio goes to the computer's default sound card.
+  - A note in the log when flrig is older than 2.0.10.
+  - Low power: a second click within a second is ignored (on a slow computer it undid the first).
+  - The radio meters and labels are redrawn only when they change. Theme changes no longer add a timer each time.
+  - An error in one event no longer stops the window for good.
+
 2.0.9-dev  (2026-12-27)
   Put it on every station. Works with 2.0.8, but both ends need it for the best of it.
 

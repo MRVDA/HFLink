@@ -167,6 +167,7 @@ def freq_failure():
     class FakePTT:
         flrig = object()
         def frequency(self): return None
+        def other_tx(self): return False
         def mode_now(self): return None
         def set(self, on): calls.append(on)
     calls = []

@@ -2,7 +2,17 @@
 
 *HF Courier used to be called HFLink (up to 1.9.17). Same program, new name. Your settings come over by themselves.*
 
-*For version 2.0.9 (development). The full manual is README.md.*
+*For version 2.0.10 (development). The full manual is README.md.*
+
+## New in 2.0.10, in plain words
+
+Fixes only. It works with 2.0.9 on the other stations.
+
+* **No more slowing down on Linux.** The waterfall made the screen work harder every hour. It doesn't any more.
+* **No more freezing when JS8Call hangs up.** HF Courier waits a little longer each time, and tells you what to change.
+* **Waits for your other programs.** If fldigi or another program is transmitting through flrig, HF Courier waits. Click **Send now** if you don't want to wait.
+* **Linux finds your radio again.** If the radio's cable or sound card gets a new number, HF Courier still finds it.
+* **Low power** ignores an accidental second click.
 
 ## New in 2.0.9, in plain words
 
